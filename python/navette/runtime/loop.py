@@ -11,7 +11,8 @@ One process owns everything. Threads:
 Run folder (written here; the adapter adds its own recordings next to them, see its module):
   meta.json      clock, config, "args" (behaviour, forward_v, dry_run, base: whether there is one), "session"
                  (the recording session's name, or null), "robot" (the adapter's data, refreshed at the end),
-                 frames (count)
+                 frames (count), "record" ("all": the adapter saves every frame, the run replays; "keyframes":
+                 only the frames a KeyframeSelector keeps, through Camera.save, no replay), keyframes (count)
   steps.csv      one row per navigation step, STEP_COLS + LIVE_COLS + ATT_COLS (a replay follows frame, run,
                  v_prev, state, and in a teleop run v_req, w_req)
   commands.csv   every call the controller made to the base (or would have: no base / dry run)
@@ -252,7 +253,8 @@ def write_meta(out_dir, meta):
 
 
 def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_up_filter, behaviour=None,
-        forward_v=None, dry_run=False, web_app=None, on_controller=None, log=print, session=None, on_joystick=None):
+        forward_v=None, dry_run=False, web_app=None, on_controller=None, log=print, session=None, on_joystick=None,
+        keyframes=None):
     """The robot loop until stop_event.
 
     robot: navette.interfaces.Robot (already open). out_dir: the run folder (exists).
@@ -263,7 +265,10 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
     web_app: a FastAPI app to add the page routes to (served by the caller), or None.
     on_controller(ctrl): called once the Controller exists (other START / STOP sources); on_joystick(joystick):
     likewise for the teleop Joystick (other request sources, tests).
-    session: a recording session's name, stored in meta.json ("session") for the dataset import."""
+    session: a recording session's name, stored in meta.json ("session") for the dataset import.
+    keyframes: a navette.runtime.keyframes.KeyframeSelector, or None (the adapter saves every frame). Asked at
+    every navigation step while the controller is DRIVING (not the glance's frames); the frames it keeps go to
+    camera.save(frame), which a camera opened for keyframes has."""
     camera, imu, base = robot.camera, robot.imu, robot.base
     fs = free_space(camera)
     behaviour = behaviour or cfg.behaviour.default
@@ -271,7 +276,7 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
             "args": {"behaviour": behaviour,
                      "forward_v": cfg.behaviour.forward_v if forward_v is None else forward_v,
                      "dry_run": dry_run, "base": base is not None},
-            "session": session, "robot": robot.meta()}
+            "session": session, "robot": robot.meta(), "record": "all" if keyframes is None else "keyframes"}
     write_meta(out_dir, meta)
     status = Status(behaviour)
     joystick = Joystick() if behaviour == "teleop" else None
@@ -418,6 +423,10 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
                                       ((c1 - c0) * 1e3, (c2 - c1) * 1e3, (c3 - c2) * 1e3))
                              + [ctrl.state, nav_run, f"{v_prev:.4f}", imu.name, f"{lat_ms:.1f}"] + ms_tail
                              + [f"{preview_ms:.1f}"] + attitude_row(up_c))
+            # keyframes only while the base drives: before START, after a STOP or a fault the robot may be
+            # carried (odometry moves, the camera looks anywhere)
+            if keyframes is not None and ctrl.state == ctl.DRIVING and keyframes.want(t, pose):
+                camera.save(frame)
             n_steps += 1
             if t_prev is not None and t > t_prev:
                 status.hz = 0.9 * status.hz + 0.1 / (t - t_prev)
@@ -447,6 +456,8 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
         for f in files:
             f.close()
         meta.update(frames=status.frames, steps=n_steps, robot=robot.meta())
+        if keyframes is not None:
+            meta["keyframes"] = keyframes.n
         write_meta(out_dir, meta)
         log(f"run folder {out_dir}: {status.frames} frames, {n_steps} steps, IMU {imu.name}")
 

@@ -9,13 +9,15 @@ On the robot: a run folder RUNS/<YYYYmmdd-HHMMSS>/ (navette.runtime.loop + the a
 page on page.port. Nothing moves before START on the page. --dry-run: everything runs, nothing moves the base
 (the adapter's base only reads); --no-base: no base at all, the commands are only logged. --behaviour teleop:
 the page shows a joystick, whose requests go through the collision monitor; --session: a name for the
-recording session, kept in the run's meta.json.
+recording session, kept in the run's meta.json; --record keyframes: keep only frames for a floor dataset
+(navette.runtime.keyframes), the run then cannot be replayed.
 --replay also takes a folder of runs (each replayed in its own output folder).
 The other options override the robot config for this run.
 """
 import argparse
 import glob
 import importlib
+import json
 import os
 import re
 import signal
@@ -25,6 +27,7 @@ from datetime import datetime
 
 from navette import config
 from navette.runtime import loop
+from navette.runtime.keyframes import KeyframeSelector
 
 
 def _interrupt(signum, frame):
@@ -63,6 +66,10 @@ def build_parser():
     rob = ap.add_argument_group("robot")
     rob.add_argument("--session", type=session_name,
                      help="recording session name ([a-z0-9][a-z0-9_-]{0,31}), stored in the run's meta.json")
+    rob.add_argument("--record", choices=["all", "keyframes"], default="all",
+                     help="all: every frame saved (~1.4 GB/h, the run replays); keyframes: only frames 0.5 m / 20 deg "
+                          "apart, none while turning (navette.runtime.keyframes; ~0.1 GB/h, no replay), for a "
+                          "floor dataset")
     rob.add_argument("--dry-run", action="store_true", help="nothing moves the base: commands are logged, not sent")
     rob.add_argument("--no-base", action="store_true", help="do not connect to the base")
     rob.add_argument("--v-max", type=float, help="speed cap (m/s), after the collision monitor")
@@ -97,10 +104,13 @@ def run_robot(args, stop_event, web_app=None, log=print, **adapter_kw):
     os.makedirs(out_dir)
     log(f"run folder {out_dir}")
     adapter = importlib.import_module(cfg.robot.adapter)
-    robot = adapter.open(cfg, out_dir, dry_run=args.dry_run, use_base=not args.no_base, log=log, **adapter_kw)
+    record = args.record
+    robot = adapter.open(cfg, out_dir, dry_run=args.dry_run, use_base=not args.no_base, log=log, record=record,
+                         **adapter_kw)
     try:
         loop.run(robot, cfg, out_dir, stop_event, make_navigator, behaviour=behaviour, forward_v=forward_v,
-                 dry_run=args.dry_run, web_app=web_app, log=log, session=args.session)
+                 dry_run=args.dry_run, web_app=web_app, log=log, session=args.session,
+                 keyframes=KeyframeSelector() if record == "keyframes" else None)
     finally:
         robot.close()
 
@@ -135,6 +145,15 @@ def main_robot(args):
         web.join(3.0)
 
 
+def recorded_keyframes_only(run_dir):
+    """The run kept only its keyframes (meta.json "record"; runs from before have none: every frame)."""
+    try:
+        with open(os.path.join(run_dir, "meta.json")) as f:
+            return json.load(f).get("record") == "keyframes"
+    except (OSError, ValueError):
+        return False
+
+
 def main_replay(args):
     from navette.runtime.replay import replay
 
@@ -151,6 +170,9 @@ def main_replay(args):
     runs = [args.replay] if os.path.exists(os.path.join(args.replay, "frames.csv")) else \
         sorted(d for d in glob.glob(os.path.join(args.replay, "*")) if os.path.exists(os.path.join(d, "frames.csv")))
     for run_dir in runs:
+        if recorded_keyframes_only(run_dir):
+            print(f"{run_dir}: recorded with --record keyframes (not every frame): cannot be replayed, skipped")
+            continue
         out = args.out if len(runs) == 1 else os.path.join(args.out, os.path.basename(run_dir))
         robot = adapter.open_replay(cfg, run_dir)
         try:

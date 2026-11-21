@@ -11,7 +11,9 @@ them: this module imports on a laptop without them.
 
 Recordings, in the run folder (the replay reads them: recording.py):
   frames/NNNNNN.jpg, frames.csv   every frame read, at half size; idx, t = arrival time (capture + the
-                                  camera's lag, adapter.camera_latency_s)
+                                  camera's lag, adapter.camera_latency_s). With record="keyframes" only the
+                                  frames the loop keeps (Camera.save; the run does not replay). Below
+                                  MIN_FREE_GB of free disk no frame is saved (the run goes on)
   state.jsonl                     SDK IMU / head pose / joints, changed samples only, polled at 200 Hz
   imu_fifo.jsonl, imu_fifo.out    the FIFO reader's log and its stdout
   base.jsonl                      every line received from / sent to the base (poussah_link.LoggedTransport)
@@ -33,6 +35,8 @@ from navette.robots.reachy_poussah.imu import ImuSource
 
 SCALE = 0.5             # frames saved and processed at half size (1280x720 -> 640x360)
 JPEG_QUALITY = 90
+MIN_FREE_GB = 1.0       # free disk below which frames are no longer saved (a frame: ~52 kB; all frames ~1.4 GB/h)
+DISK_CHECK_EVERY = 100  # frames saved between two free-disk checks
 STATE_POLL_HZ = 200.0
 GLANCE_MOVE_S = 0.5     # head move duration of a glance (each way)
 ANTENNA_REST = [-0.1745, 0.1745]  # rad, the SDK's rest position of the antennas
@@ -81,20 +85,52 @@ def load_calib(adapter):
     return R_cam_imu, X, mask_rays(adapter["calib"], MASK_W, MASK_H), mask_rays(adapter["calib"], MASK_W, MASK_H, dv=0.5)
 
 
+def free_gb(path):
+    """Free disk space (GB) of the file system holding path."""
+    import shutil
+
+    return shutil.disk_usage(path).free / 1e9
+
+
 class ReachyCamera:
     """Camera contract on the Mini's camera. read(): the frame, stamped at its arrival, the measured head
-    pose, and the frame saved (every frame read is saved: the run replays on a laptop). segment(): the floor
-    model."""
+    pose, and with save_all the frame saved (every frame read: the run replays on a laptop). save(frame): save
+    one frame (keyframes, save_all off). segment(): the floor model."""
 
     mask_shape = (MASK_H, MASK_W)
 
-    def __init__(self, mini, model, X, rays, rays_low, out_dir, latency_s):
+    def __init__(self, mini, model, X, rays, rays_low, out_dir, latency_s, save_all=True, log=print):
         self.mini, self.model, self.X, self.rays, self.rays_low = mini, model, X, rays, rays_low
-        self.out_dir, self.latency_s, self.idx = out_dir, latency_s, 0
+        self.out_dir, self.latency_s, self.idx, self.save_all, self.log = out_dir, latency_s, 0, save_all, log
+        self.n_saved, self.disk_full = 0, False
         os.makedirs(os.path.join(out_dir, "frames"))
         self.frames_f = open(os.path.join(out_dir, "frames.csv"), "w", newline="", buffering=1)
         self.frames_w = csv.writer(self.frames_f)
         self.frames_w.writerow(["idx", "t"])
+        self._check_disk()
+
+    def _check_disk(self):
+        """Stop saving frames for good once the free disk is below MIN_FREE_GB."""
+        free = free_gb(self.out_dir)
+        if free < MIN_FREE_GB and not self.disk_full:
+            self.disk_full = True
+            self.log(f"WARNING: {free:.2f} GB free on the disk (< {MIN_FREE_GB} GB): frames are no longer saved")
+
+    def _write(self, idx, t, bgr):
+        """frames/NNNNNN.jpg + its frames.csv row, unless the disk is (nearly) full."""
+        import cv2
+
+        if self.disk_full:
+            return
+        cv2.imwrite(os.path.join(self.out_dir, "frames", f"{idx:06d}.jpg"), bgr, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
+        self.frames_w.writerow([idx, f"{t:.6f}"])
+        self.n_saved += 1
+        if self.n_saved % DISK_CHECK_EVERY == 0:
+            self._check_disk()
+
+    def save(self, frame):
+        """Save a frame read earlier (its arrival time: capture + latency, as frames.csv has it)."""
+        self._write(frame.index, frame.t + self.latency_s, frame.image)
 
     def read(self):
         import cv2
@@ -107,8 +143,8 @@ class ReachyCamera:
         T_head = np.asarray(self.mini.get_current_head_pose(), float)
         w1 = time.perf_counter()
         bgr = cv2.resize(raw, None, fx=SCALE, fy=SCALE, interpolation=cv2.INTER_AREA)
-        cv2.imwrite(os.path.join(self.out_dir, "frames", f"{self.idx:06d}.jpg"), bgr, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
-        self.frames_w.writerow([self.idx, f"{t:.6f}"])
+        if self.save_all:
+            self._write(self.idx, t, bgr)
         w2 = time.perf_counter()
         frame = Frame(t - self.latency_s, self.idx, T_head @ self.X, image=bgr,
                       ms={"head": (w1 - w0) * 1e3, "save": (w2 - w1) * 1e3})
@@ -337,9 +373,10 @@ class ReachyPoussah:
             self._close_mini()
 
 
-def open_robot(cfg, out_dir, dry_run=False, use_base=True, log=print, mini=None):
+def open_robot(cfg, out_dir, dry_run=False, use_base=True, log=print, mini=None, record="all"):
     """The live robot. mini: a connected ReachyMini (the Reachy Mini app passes its own), or None: one is
-    opened here and closed by close(). ROBOT MOTION: the head goes to its navigation pose, also in a dry run.
+    opened here and closed by close(). record: "all" (every frame saved) or "keyframes" (only Camera.save).
+    ROBOT MOTION: the head goes to its navigation pose, also in a dry run.
     Must be called on the thread that runs the loop (ImuSource: the IMU reader is tied to that thread's life)."""
     a = cfg.adapter
     # model and calibration first: a bad path fails before anything moves
@@ -355,7 +392,8 @@ def open_robot(cfg, out_dir, dry_run=False, use_base=True, log=print, mini=None)
     recorder = imu = base = None
     try:
         meta = {"script": "navette.robots.reachy_poussah", **sdk_meta(mini)}
-        camera = ReachyCamera(mini, model, X, rays, rays_low, out_dir, a["camera_latency_s"])
+        camera = ReachyCamera(mini, model, X, rays, rays_low, out_dir, a["camera_latency_s"],
+                              save_all=record == "all", log=log)
         recorder = StateRecorder(mini, out_dir, log)
         recorder.start()
         imu = ImuSource(out_dir, recorder, log, R=R_cam_imu, python=a["daemon_python"])
