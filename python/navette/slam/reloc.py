@@ -75,9 +75,11 @@ def _check(res, p):
     return None
 
 
-def local(map_points, map_observed, query, guess, params=None):
+def local(map_points, map_observed, query, guess, params=None, floor_at_guess=False):
     """The query points (anchor frame) matched in one window (local_xy_m, local_th_deg) around guess (map pose),
-    with the loop-closure checks."""
+    with the loop-closure checks. floor_at_guess: the observed-score floor is also the fraction observed at the
+    guess (as the loop closures, frontend._match_run): a pose that moves points out of the mapped area then no
+    longer scores higher for it."""
     from navette import LikelihoodGrid, match_points
 
     p = params or RelocParams()
@@ -85,8 +87,12 @@ def local(map_points, map_observed, query, guess, params=None):
         return RelocResult(False, f"points: query {len(query)}, map {len(map_points)}")
     lg = LikelihoodGrid(map_points, res=p.match_res, sigma=p.match_sigma, margin=3 * p.match_sigma,
                         observed=map_observed if len(map_observed) else None)
+    frac = p.min_observed_frac
+    if floor_at_guess and map_observed is not None and len(map_observed):
+        at = match_points(lg, query, tuple(float(v) for v in guess), dx=0.0, dy=0.0, dtheta=0.0, min_observed_frac=0.0)
+        frac = max(frac, at["observed"] / max(at["n"], 1))
     r = match_points(lg, query, tuple(float(v) for v in guess), dx=p.local_xy_m, dy=p.local_xy_m,
-                     dtheta=math.radians(p.local_th_deg), min_observed_frac=p.min_observed_frac)
+                     dtheta=math.radians(p.local_th_deg), min_observed_frac=frac)
     why = _check(r, p)
     cov = np.asarray(r["covariance"], float)
     return RelocResult(why is None, why or "ok", tuple(float(v) for v in r["pose"]), "scan", float(r["score"]),

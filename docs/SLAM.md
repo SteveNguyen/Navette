@@ -339,13 +339,16 @@ every other press): the controller now retries a transient refusal for 2 s (STAR
 Done after it (9cbc38d): vote margin (best cluster > 2x the next: the 4 vs 2 case is rejected), median pose, the
 reference = saved map + every located chunk, inspection files (look views, votes.json, chunk maps with T).
 
-Offline on that run (reloc_eval, its 18 spins vs the rest of the run): 9 within 0.3 m, 8 off by 0.7-2.8 m (most
-1.2-1.8 m), 1 rejected; with the truth's surroundings removed (1.5 m), 7 relocalised 1.5-2.8 m away, often 9-10
-of 12 views agreeing. Cause: the explorer's looks put ~12 images at one spot every 2.5 m; a look 1-2 m from such
-a spot matches it with all its views (the same scene from nearby), and every vote puts the robot AT that spot
-(the floor relative pose corrects < 0.3 m only). The place is right, the position is off by the distance to the
-nearest stored look: the votes' metric relative pose for far pairs is now the blocking item (essential matrix
-bearings + a scale: the floor's or several keyframes' intersection), before step 2.
+Offline on that run, CHUNK 1 ONLY (the frames before the first carry: one consistent odometry frame. A first
+analysis over the whole run reported 8 wrong and 7 false relocalisations at 1.2-2.8 m: an artefact, the odometry
+keeps integrating while the robot is carried, so spins of one chunk were judged against map parts of others in
+shifted frames; corrected 2026-11-22): image vote, 6 of 9 looks relocalised, all right (median 0.30 m, max
+0.65 m, heading up to 18 deg), 0 of 9 false with the truth's surroundings removed.
+Fine-tune (reloc.local around the vote, +-2 m / +-30 deg, observed-score floor at the vote's count as the loop
+closures): the look alone median 0.11 m (5 of 6 within 0.3 m), with the next 1 m driven 0.07 m and ~1 deg; but
+its sigma check accepts only 1 of the 6 good fits, and 2 fits jumped away (2.2 m with +1 m driven, 1.0 m with the
+look alone). Next: an acceptance rule for the fine-tune (consistency of the look-only and +1 m fits, distance to
+the vote, score gain over the vote's pose), calibrated on consistent chunks of all recorded runs.
 
 Order: offline kidnap tests on recorded runs (global matcher + ratio test), map save / load, lift detection
 (adapter), runtime integration behind a flag (default off); then robot tests, each with a go: deliberate lifts
