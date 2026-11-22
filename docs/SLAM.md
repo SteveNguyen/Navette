@@ -336,9 +336,16 @@ Scan check of the looks (local match, +-1 m): ill-conditioned (sigma 0.3-0.5 m):
 Also: the base's ready-to-stand bit flickers several times a second with the robot still (START refused about
 every other press): the controller now retries a transient refusal for 2 s (START_RETRY_S).
 
-Next: a clearer vote margin (best cluster >= 2 x the next), the cluster's heading as a robust median (and the
-floor relative pose's), the reference = every chunk with a known place, each chunk saved with its T and the
-look's images + matches in the run folder (inspection); then step 2 (the navigator in the map frame).
+Done after it (9cbc38d): vote margin (best cluster > 2x the next: the 4 vs 2 case is rejected), median pose, the
+reference = saved map + every located chunk, inspection files (look views, votes.json, chunk maps with T).
+
+Offline on that run (reloc_eval, its 18 spins vs the rest of the run): 9 within 0.3 m, 8 off by 0.7-2.8 m (most
+1.2-1.8 m), 1 rejected; with the truth's surroundings removed (1.5 m), 7 relocalised 1.5-2.8 m away, often 9-10
+of 12 views agreeing. Cause: the explorer's looks put ~12 images at one spot every 2.5 m; a look 1-2 m from such
+a spot matches it with all its views (the same scene from nearby), and every vote puts the robot AT that spot
+(the floor relative pose corrects < 0.3 m only). The place is right, the position is off by the distance to the
+nearest stored look: the votes' metric relative pose for far pairs is now the blocking item (essential matrix
+bearings + a scale: the floor's or several keyframes' intersection), before step 2.
 
 Order: offline kidnap tests on recorded runs (global matcher + ratio test), map save / load, lift detection
 (adapter), runtime integration behind a flag (default off); then robot tests, each with a go: deliberate lifts
