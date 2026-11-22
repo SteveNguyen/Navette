@@ -12,8 +12,12 @@ The reference to relocalise against: the saved map of the home, else (no map yet
 first chunk. On exit (save): chunks with a T are merged into the home map (their submaps and keyframe images
 moved by T); the others are saved apart (<home>.unmerged-<date>.npz) for later analysis, never forced in.
 
-Keyframe images: navette.runtime.keyframes.KeyframeSelector's rule (0.5 m / 20 deg apart, not while turning
-faster than 10 deg/s) while the base drives, ORB features only (~60 ms each on the CM4).
+Keyframe images (place_keyframe): one every KF_MOVE_M driven or every view_deg turned (>= KF_GAP_S apart),
+turns in place included, while the base drives; ORB features only (~60 ms each on the CM4). Turns included:
+robot test 2026-11-22, with the dataset rule (no image while turning faster than 10 deg/s) a map of 100 s had
+18 images, all facing the driving direction, and a relocalisation look of 12 views around matched 1; the
+explorer's 360 deg looks (every 2.5 m) are the views a relocalisation look needs (blur at 0.4-0.6 rad/s:
+< 1 deg over a normal exposure).
 
 threaded=True (the runtime): the work runs in a worker thread fed by a queue; the perception loop only hands
 over. Robot test 2026-11-22: inline, a spin submap's closing (match + graph optimisation, ~0.8 s on the CM4)
@@ -29,12 +33,22 @@ from datetime import datetime
 import numpy as np
 
 from navette.runtime.handling import HandlingDetector
-from navette.runtime.keyframes import KeyframeSelector
 from navette.slam import mapstore
 from navette.slam.frontend import SlamFrontEnd
 from navette.slam.metrics import compose, inverse, wrap
 
 MAX_QUEUE = 300  # frames waiting for the worker (~40 s at 7.5 Hz) before the oldest are dropped
+KF_MOVE_M = 0.5  # place keyframes: driven this far
+KF_GAP_S = 0.3   # ... at least this long after the last one
+
+
+def place_keyframe(last, t, x, y, cam, view_deg):
+    """A new place keyframe at (t, x, y, camera heading)? last: the previous one (t, x, y, cam) or None."""
+    if last is None:
+        return True
+    if t - last[0] < KF_GAP_S:
+        return False
+    return math.hypot(x - last[1], y - last[2]) >= KF_MOVE_M or abs(math.degrees(wrap(cam - last[3]))) >= view_deg
 
 
 class Chunk:
@@ -43,7 +57,7 @@ class Chunk:
 
         self.fe = SlamFrontEnd()
         self.db = PlaceDB(vocab)
-        self.kf = KeyframeSelector()
+        self.last_kf = None    # (t, x, y, camera heading) of the last place keyframe
         self.T = None          # map <- odom of this chunk, once known
         self.frames = 0
 
@@ -199,10 +213,11 @@ class SlamShadow:
 
                 self.look["views"].append((*orb_features(gray), rel))
                 self.look["last"] = rel
-        elif driving and gray is not None and c.kf.want(t, (odom[0], odom[1], cam)):
+        elif driving and gray is not None and place_keyframe(c.last_kf, t, odom[0], odom[1], cam, self.cfg.view_deg):
             from navette.slam.places import orb_features
 
             c.db.add((odom[0], odom[1], cam), *orb_features(gray))
+            c.last_kf = (t, odom[0], odom[1], cam)
 
     # --- the relocalisation look
     def _begin_look(self, cam_pose):

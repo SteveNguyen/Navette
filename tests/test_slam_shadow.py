@@ -230,3 +230,23 @@ def test_the_loop_with_slam_on_saves_a_map(tmp_path):
     assert os.path.exists(tmp_path / "maps" / "flat.npz"), logs
     assert sum(c.frames for c in sh.chunks) > 10 and any("slam: saved" in m for m in logs)
     assert json.load(open(out / "meta.json"))["args"]["behaviour"]
+
+
+def test_place_keyframes_every_half_metre_and_every_view_while_turning():
+    from navette.runtime.slam_shadow import place_keyframe
+
+    assert place_keyframe(None, 0.0, 0, 0, 0.0, 30)
+    last = (0.0, 0.0, 0.0, 0.0)
+    assert not place_keyframe(last, 1.0, 0.3, 0, 0.0, 30)                    # 0.3 m
+    assert place_keyframe(last, 1.0, 0.5, 0, 0.0, 30)                        # 0.5 m
+    assert place_keyframe(last, 1.0, 0.0, 0, math.radians(31), 30)           # turned in place 31 deg
+    assert not place_keyframe(last, 0.1, 0.0, 0, math.radians(31), 30)       # too soon
+    # a 380 deg spin at 0.4 rad/s seen at 7.5 Hz: ~12-13 keyframes
+    n, last = 0, None
+    for k in range(int(math.radians(380) / 0.4 * 7.5)):
+        t = k / 7.5
+        cam = 0.4 * t
+        if place_keyframe(last, t, 0.0, 0.0, cam, 30):
+            n, last = n + 1, (t, 0.0, 0.0, cam)
+    assert 12 <= n <= 14
+
