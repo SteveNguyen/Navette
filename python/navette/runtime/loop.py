@@ -155,12 +155,13 @@ class Status:
         self.hz, self.frames, self.imu, self.cam_h, self.pitch = 0.0, 0, "", None, None
         self.nav_state, self.preview, self.message = "", None, "starting"
         self.behaviour, self.v_req, self.w_req, self.v_ok, self.w_ok = behaviour, 0.0, 0.0, 0.0, 0.0
+        self.slam_map = None  # the SLAM shadow's picture (JPEG bytes; slam_view), or None
 
     def snapshot(self):
         return {"hz": round(self.hz, 1), "frames": self.frames, "imu": self.imu, "nav_state": self.nav_state,
                 "cam_h": self.cam_h, "pitch": self.pitch, "message": self.message, "behaviour": self.behaviour,
                 "v_req": round(self.v_req, 3), "w_req": round(self.w_req, 3), "v_ok": round(self.v_ok, 3),
-                "w_ok": round(self.w_ok, 3)}
+                "w_ok": round(self.w_ok, 3), "slam_map": self.slam_map is not None}
 
 
 class Joystick:
@@ -448,6 +449,8 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
             status.v_req, status.w_req, status.v_ok, status.w_ok = out.v_req, out.w_req, out.v, out.w
             status.cam_h, status.pitch = round(cam_h, 3), round(pitch, 1)
             status.message = ("DRY RUN " if dry_run else "") + (slam.status if slam is not None else "")
+            if slam is not None:
+                status.slam_map = slam.view_jpg  # drawn by the shadow's worker (a reference: no copy)
             preview_ms = 0.0
             if preview is not None and frame.image is not None and t - t_preview > cfg.page.preview_s:
                 t_preview = t

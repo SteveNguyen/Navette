@@ -204,6 +204,44 @@ def test_a_failed_look_is_retried_while_driving(tmp_path, seq, monkeypatch):
     assert len(calls) == n                                                       # placed: no more retries
 
 
+def test_the_page_picture_shows_the_stretch_on_the_saved_map(tmp_path, seq, monkeypatch):
+    """view_jpg: drawn while mapping; before a place, the saved map only; once placed, this stretch's walls
+    (orange) on the saved map's (grey): with the right T they overlap."""
+    import cv2
+
+    cfg = slam_cfg(tmp_path)
+    a = SlamShadow(cfg, "flat", "run1", log=lambda m: None)
+    feed(a, seq, 0, 200)
+    assert a.view_jpg is not None                                  # a new home: the chunk is the map
+    a.save()
+    b = SlamShadow(cfg, "flat", "run2", log=lambda m: None)
+    feed(b, seq, 0, 1, driving=False)
+    b._update_view()
+
+    def colours(jpg):
+        """(grey-ish, orange-ish) pixel masks (JPEG's chroma subsampling washes 2 px dots out: loose tests)."""
+        img = cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR).astype(int)
+        b, g, r = img[..., 0], img[..., 1], img[..., 2]
+        grey = (r < 215) & (np.abs(r - b) < 25) & (np.abs(r - g) < 25)
+        orange = (r - b > 50) & (r > 150)
+        return grey, orange
+
+    grey, orange = colours(b.view_jpg)
+    assert grey.sum() > 100 and orange.sum() < 10                   # not placed: the saved map only
+    monkeypatch.setattr(places, "relocalise_views", lambda *a, **k: places.PlaceResult(
+        True, "ok", tuple(seq.odom[0]), votes=6, cluster=6, entries=[], all_votes=[]))
+    b.begin_look(tuple(seq.odom[0]))
+    feed(b, seq, 0, 200)
+    b.end_look()
+    b._update_view()
+    map_only = grey
+    grey, orange = colours(b.view_jpg)
+    assert orange.sum() > 100
+    k = np.ones((7, 7), np.uint8)              # orange within ~3 px of the saved map's walls (drawn over them)
+    near_grey = cv2.dilate(map_only.astype(np.uint8), k).astype(bool)
+    assert (orange & near_grey).sum() > 0.7 * orange.sum()
+
+
 def test_not_relocalised_is_saved_apart(tmp_path, seq, monkeypatch):
     cfg = slam_cfg(tmp_path)
     a = SlamShadow(cfg, "flat", "run1", log=lambda m: None)

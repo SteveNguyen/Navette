@@ -71,6 +71,7 @@ REFINE_MAX_JUMP_M = 1.0  # ... and the second stay this close to the vote
 # consistent chunks of 5 recorded runs): 11 of 29 queries right, 0 wrong; 0 false of 24 with the area unmapped
 RETRY_M = 2.0
 RETRY_VIEWS = 12
+VIEW_S = 3.0  # the page's map picture: redrawn this often while mapping (and after a relocalisation / handling)
 
 
 def place_keyframe(last, t, x, y, cam, view_deg):
@@ -175,6 +176,8 @@ class SlamShadow:
         self.last = None                 # last places.PlaceResult
         self.relocalising = False        # an end of look requested, not done yet
         self.dropped = 0
+        self.view_jpg = None             # the page's picture (_update_view), redrawn every VIEW_S while mapping
+        self._view, self._view_t, self._view_failed = None, -math.inf, False
         self._q = queue.Queue() if threaded else None
         self._worker = None
         if threaded:
@@ -288,6 +291,37 @@ class SlamShadow:
                     and self.has_reference()):
                 c.last_retry = c.cum[-1]
                 self._retry(c)
+        if t - self._view_t >= VIEW_S:
+            self._view_t = t
+            self._update_view()
+
+    # --- the page's picture (runtime.slam_view)
+    def _update_view(self):
+        """Redraw view_jpg: the saved map, the current chunk placed by its T, the robot. Never fails the step."""
+        try:
+            from navette.runtime.preview import jpeg
+            from navette.runtime.slam_view import SlamView
+            from navette.slam.reloc import map_layers
+
+            if self._view is None:
+                mp = map_layers(self.saved.submaps, self.saved.poses)[0] if self.saved is not None else []
+                self._view = SlamView(mp)
+            c = self.chunk
+            if c.T is None or c.last_odom is None:
+                img = self._view.draw(line1=self.status, line2="grey: saved map (this stretch not placed yet)")
+            else:
+                T = np.asarray(c.T, float)
+                m = mapstore.from_frontend(c.fe)
+                pts = map_layers(m.submaps, compose(np.broadcast_to(T, m.poses.shape), m.poses))[0] \
+                    if len(m.submaps) else None
+                robot = compose(T[None], np.asarray(c.last_odom, float)[None])[0]
+                how = "scan-confirmed" if c.confirmed else "images only, ~0.3 m"
+                img = self._view.draw(pts, robot, self.status, f"grey: saved map  orange: here ({how})")
+            self.view_jpg = jpeg(img) or self.view_jpg
+        except Exception as e:  # the picture must never stop the mapping
+            if not self._view_failed:
+                self.log(f"slam: map view failed: {e!r}")
+            self._view_failed = True
 
     # --- the relocalisation look
     def _begin_look(self, cam_pose):
@@ -346,6 +380,7 @@ class SlamShadow:
             self.status = f"not relocalised: {r.reason} ({len(look['views'])} views)"
         if r.accepted or not quiet_fail:
             self.log(f"slam: {self.status}")
+        self._update_view()
         return r
 
     def reference(self):
@@ -432,6 +467,7 @@ class SlamShadow:
         else:
             self.status = f"relocalised (images; scan refinement not used: {why})"
         self.log(f"slam: {self.status}, {time.monotonic() - t0:.1f} s")
+        self._update_view()
         if self.out_dir and f["look_n"]:
             import json
 
@@ -502,6 +538,7 @@ class SlamShadow:
         self.chunks.append(Chunk(self.vocab))
         self.status = "handled: pose unsure, relocalising at the next START"
         self.log(f"slam: {self.status}")
+        self._update_view()
 
 
 class RelocLook:

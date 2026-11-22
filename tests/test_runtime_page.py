@@ -34,6 +34,16 @@ def test_page_and_status():
     assert r.status_code == 200 and r.content == b"\xff\xd8jpeg" and r.headers["content-type"] == "image/jpeg"
 
 
+def test_slam_map_picture_only_when_there_is_one():
+    c, ctrl, status = client()
+    assert not c.get("/api/status").json()["slam_map"] and c.get("/api/slam.jpg").status_code == 503
+    assert 'id="slammap"' in c.get("/").text
+    status.slam_map = b"\xff\xd8slam"
+    assert c.get("/api/status").json()["slam_map"]
+    r = c.get("/api/slam.jpg")
+    assert r.status_code == 200 and r.content == b"\xff\xd8slam" and r.headers["content-type"] == "image/jpeg"
+
+
 def test_poll_period_follows_the_page_timeout():
     """The page's poll is the heartbeat of the page dead-man: with a fixed 0.5 s, a page.timeout_s under it
     halted every run."""

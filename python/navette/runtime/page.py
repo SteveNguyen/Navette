@@ -17,6 +17,8 @@ The page has no authentication. Requiring JSON means another web page open on a 
 send them with a plain form or a "simple" fetch: a cross-origin JSON POST needs a CORS preflight, which this
 server does not answer (no CORS middleware: keep it that way). Our own page is same-origin, so its buttons work.
   GET  /api/preview.jpg  latest camera | map view, 503 before the first one
+  GET  /api/slam.jpg  the SLAM shadow's picture (runtime.slam_view: the saved home map and the current stretch
+                      placed in it), 503 without one; shown under the preview when /api/status says slam_map
 
 Joystick (teleop runs): one thumb, up = forward, sideways = turn (right = clockwise), scaled to the
 controller's caps (v_max, w_max of /api/status); sent every JOY_MS while the thumb is down, (0, 0) once on
@@ -53,6 +55,7 @@ PAGE = """<!doctype html>
 <div id="notice"></div>
 <div id="status">...</div>
 <img id="preview" alt="no preview yet">
+<img id="slammap" alt="" style="display: none; margin-top: 8px;">
 <!-- the joystick last, at the bottom: the thumb on it then does not hide the camera image above -->
 <div id="teleop"><div id="speeds">...</div><div id="pad"><div id="knob"></div></div></div>
 <script>
@@ -131,7 +134,11 @@ async function poll() {
     vMax = s.v_max; wMax = s.w_max; last = s;
     if (TELEOP) show();
   } catch (e) { document.getElementById('status').textContent = 'no connection'; }
-  if (n++ % __PREVIEW_EVERY__ === 0) document.getElementById('preview').src = '/api/preview.jpg?' + Date.now();
+  if (n++ % __PREVIEW_EVERY__ === 0) {
+    document.getElementById('preview').src = '/api/preview.jpg?' + Date.now();
+    const sm = document.getElementById('slammap');  // the SLAM map picture, only in a run with [slam] on
+    if (last && last.slam_map) { sm.style.display = 'block'; sm.src = '/api/slam.jpg?' + Date.now(); }
+  }
 }
 setInterval(poll, __POLL_MS__); poll();
 </script></body></html>
@@ -220,6 +227,13 @@ def add_routes(app, ctrl, status, timeout_s=2.0, preview_s=2.0, joystick=None):
         jpg = status.preview
         if jpg is None:
             return Response(content="no preview", status_code=503)
+        return Response(content=jpg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/slam.jpg")
+    def slam_map():
+        jpg = status.slam_map
+        if jpg is None:
+            return Response(content="no SLAM map", status_code=503)
         return Response(content=jpg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
 
