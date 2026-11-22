@@ -129,6 +129,8 @@ class BaseStatus:
     state: str                 # STOPPED, STARTING, DRIVING or FAULT
     fault: str = ""            # why, when FAULT (shown to the user and kept as the halt reason)
     low_battery: bool = False  # shown on the status page
+    notice: str = ""           # shown on the status page, any state: e.g. a base event seen outside a run
+                               # (an IMU fault), which explains a START refusal before START is pressed
 
 
 class Base(Protocol):

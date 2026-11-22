@@ -323,11 +323,20 @@ def connect_base(adapter, out_dir, dry_run, log):
     from navette.robots.reachy_poussah.poussah_base import PoussahBase
 
     kind = adapter["base_link"]
-    inner = pl.BleTransport(adapter["ble_name"]) if kind == "ble" else pl.SerialTransport(adapter["usb_port"])
+    inner = pl.BleTransport(adapter["ble_name"], log=log) if kind == "ble" else pl.SerialTransport(adapter["usb_port"])
     link = pl.BaseLink(pl.LoggedTransport(inner, os.path.join(out_dir, "base.jsonl"), dry_run),
                        rate=adapter["nav_rate_hz"], link_name=kind)
     log(f"base: connecting over {kind}" + (" (dry run: read-only)" if dry_run else ""))
-    link.connect()
+    try:
+        link.connect()
+    except Exception:
+        # release the link before the error ends the program: a BLE link left open keeps the base from
+        # advertising, and the next start cannot find it (2026-11-22)
+        try:
+            inner.close()
+        except Exception as e:  # never opened (no device found), already gone
+            log(f"base: closing after the failed connect: {e!r}")
+        raise
     t_end = time.monotonic() + 3.0
     while time.monotonic() < t_end and (link.hello is None or link.latest()[0] is None):
         time.sleep(0.05)

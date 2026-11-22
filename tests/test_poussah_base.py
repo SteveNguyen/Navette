@@ -290,6 +290,32 @@ def test_start_refused_without_nav_or_while_stopping(st):
     assert not ok and r.ctrl.state == lr.IDLE and r.sent() == []
 
 
+def test_page_notices_a_base_event_outside_a_run_and_the_start_refusal():
+    """2026-11-22: the base sent imu_fault while idle, its tilt read -45 deg, START was refused, and the page
+    showed nothing (the refusal text was overwritten by the next poll). Now both stay on the page (snapshot)."""
+    r = Rig(st=0, hello=HELLO + " back=15.92")  # back: the rest check is on
+    r.feed("[event] t=5 ev=imu_fault st=0")
+    r.step(st=0, tilt=-45.0)
+    snap = r.ctrl.snapshot()
+    assert "imu_fault" in snap["base"]["notice"] and snap["notice"] == ""
+    ok, msg = r.ctrl.start()
+    assert not ok and "back rest" in msg and r.ctrl.snapshot()["notice"] == f"START refused: {msg}"
+    r.clock.t += pb.NOTICE_S + 1  # the base notice expires; the refusal stays until the next START
+    r.step(st=0, tilt=-45.0)
+    snap = r.ctrl.snapshot()
+    assert snap["base"]["notice"] == "" and snap["notice"].startswith("START refused")
+    r.step(st=0, tilt=14.0)
+    assert r.ctrl.start()[0] and r.ctrl.snapshot()["notice"] == ""
+
+
+def test_own_stand_up_events_are_no_notice():
+    r = Rig(st=0)
+    r.feed("[event] t=1 ev=state st=1 from=0 to=1")
+    r.feed("[event] t=2 ev=owner st=0 link=none")
+    r.step(st=0)
+    assert r.ctrl.snapshot()["base"]["notice"] == ""
+
+
 @pytest.mark.parametrize("hello, why", [
     (None, "no [hello]"),
     (HELLO.replace("setup=7", "setup=6"), "setup=6"),     # not calibrated

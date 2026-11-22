@@ -381,3 +381,62 @@ def test_pose_and_clock_through_link():
     link.reset_pose()
     link.feed(1.1, nav_line(pl=7.0, pr=7.0))
     assert link.latest()[1] == (0.0, 0.0, 0.0)
+
+
+# ------------------------------------------------------------------ stale BLE links (2026-11-22)
+
+BLUETOOTHCTL = """Device D0:CF:13:73:7E:D9 rmini_wheels
+Device 11:22:33:44:55:66 Some Headphones
+"""
+
+
+def test_stale_connections_parse_bluetoothctl():
+    assert bl.stale_connections(BLUETOOTHCTL, "rmini_wheels") == ["D0:CF:13:73:7E:D9"]
+    assert bl.stale_connections("", "rmini_wheels") == []
+    assert bl.stale_connections("garbage line\nDevice X", "rmini_wheels") == []
+
+
+def test_release_stale_disconnects_only_the_base():
+    calls = []
+
+    class Res:
+        def __init__(self, out):
+            self.stdout = out
+
+    def run(cmd, **kw):
+        calls.append(cmd)
+        return Res(BLUETOOTHCTL if cmd[1] == "devices" else "")
+
+    logs = []
+    assert bl.release_stale("rmini_wheels", logs.append, run) == ["D0:CF:13:73:7E:D9"]
+    assert calls == [["bluetoothctl", "devices", "Connected"], ["bluetoothctl", "disconnect", "D0:CF:13:73:7E:D9"]]
+    assert len(logs) == 1
+
+    def missing(cmd, **kw):
+        raise FileNotFoundError("bluetoothctl")
+
+    assert bl.release_stale("rmini_wheels", logs.append, missing) == []
+
+
+def test_connect_base_closes_the_transport_when_the_connect_fails(tmp_path, monkeypatch):
+    """A run that died during connect left BlueZ connected to the base; the next start found no base. The
+    adapter now closes the transport before the error ends the program."""
+    from navette.robots.reachy_poussah import robot as rr
+
+    closed = []
+
+    class Dying:
+        def __init__(self, *a, **kw):
+            self.on_line, self.error = None, None
+
+        def open(self):
+            raise ConnectionError("Bluetooth disconnected")
+
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr(bl, "BleTransport", Dying)
+    adapter = {"base_link": "ble", "ble_name": "rmini_wheels", "usb_port": "", "nav_rate_hz": 50}
+    with pytest.raises(ConnectionError):
+        rr.connect_base(adapter, str(tmp_path), False, lambda m: None)
+    assert closed == [True]

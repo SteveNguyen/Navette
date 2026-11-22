@@ -148,7 +148,7 @@ def test_status_poll_is_the_page_dead_man_heartbeat_and_shows_the_base():
         ctrl.tick()
         if k % 10 == 0:
             s = c.get("/api/status").json()
-    assert s["state"] == "DRIVING" and s["base"] == {"state": "DRIVING", "fault": "", "low_battery": True}
+    assert s["state"] == "DRIVING" and s["base"] == {"state": "DRIVING", "fault": "", "low_battery": True, "notice": ""}
     for _ in range(45):  # the page gone for 2.25 s
         clock.t += 0.05
         ctrl.set_nav(NavOut(0.1, 0.0, 0.1, 0.0, "DRIVE", False), clock.t, ctrl.run)

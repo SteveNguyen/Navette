@@ -271,7 +271,7 @@ def test_no_base_logs_commands():
 
 def test_command_log_and_snapshot():
     r = Rig(dry_run=True)
-    assert r.ctrl.snapshot()["base"] == {"state": None, "fault": "", "low_battery": False}  # before the first tick
+    assert r.ctrl.snapshot()["base"] == {"state": None, "fault": "", "low_battery": False, "notice": ""}  # before the first tick
     r.base.low_battery = True
     r.drive()
     r.ctrl.stop("STOP")
@@ -282,7 +282,7 @@ def test_command_log_and_snapshot():
     assert seqs[-1] is not None  # the id Base.command returned
     snap = r.ctrl.snapshot()
     assert snap["state"] == "IDLE" and snap["dry_run"] and snap["v_max"] == 0.15
-    assert snap["base"] == {"state": itf.STOPPED, "fault": "", "low_battery": True}
+    assert snap["base"] == {"state": itf.STOPPED, "fault": "", "low_battery": True, "notice": ""}
 
 
 def test_status_is_read_once_per_tick_and_never_by_the_page():

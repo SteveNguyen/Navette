@@ -53,6 +53,8 @@ class Controller:
         self.on_command = on_command or (lambda *a: None)
         self.log = log
         self.state, self.reason = IDLE, ""
+        self.notice = ""       # the last START refusal, shown on the page until the next START (the reply to the
+                                # START request itself is overwritten by the page's next poll within 0.5 s)
         self.sent = (0.0, 0.0)  # last (v, w) sent; 0 when not driving (the behaviour's v_prev)
         self.run = 0            # +1 per START: the perception loop starts a fresh navigator (new exploration)
         self._out, self._out_t = None, None  # latest navigator output of this run and its frame's capture time
@@ -88,12 +90,13 @@ class Controller:
                     self.base.start()
             except itf.StartRefused as e:  # nothing was sent: stay as we are
                 self.log(f"START refused: {e}")
+                self.notice = f"START refused: {e}"
                 return False, str(e)
             except itf.BaseError as e:
                 self.run += 1  # whatever was under way is over
                 self._fail(f"base error: {e}")
                 return False, self.reason
-            self.reason, self.run = "", self.run + 1
+            self.reason, self.run, self.notice = "", self.run + 1, ""
             self._out, self._out_t = None, None  # wait for the new navigator's first output
             self._command("start")
             self._set(STARTING)
@@ -205,9 +208,11 @@ class Controller:
             base = None
             if self.base is not None:
                 base = {"state": None if st is None else st.state, "fault": "" if st is None else st.fault,
-                        "low_battery": bool(st is not None and st.low_battery)}
+                        "low_battery": bool(st is not None and st.low_battery),
+                        "notice": "" if st is None else st.notice}
             return {"state": self.state, "reason": self.reason, "v": self.sent[0], "w": self.sent[1],
-                    "v_max": self.v_max, "w_max": self.w_max, "dry_run": self.dry_run, "base": base}
+                    "v_max": self.v_max, "w_max": self.w_max, "dry_run": self.dry_run, "base": base,
+                    "notice": self.notice}
 
 
 def command_loop(ctrl, stop_event, log=print, hz=20.0):
