@@ -66,6 +66,7 @@ REFINE_MAX_M = 3.0    # ... or what is closed when this far driven (a long open 
 REFINE_AGREE_M = 0.2  # the two fits must agree within this ...
 REFINE_AGREE_DEG = 5.0
 REFINE_MAX_JUMP_M = 1.0  # ... and the second stay this close to the vote
+CELL_M = 0.05         # a fit's points: one per cell of this size (the submaps' grid resolution)
 # Retry while driving (a chunk without a place: its START's look failed): every RETRY_M driven, the last
 # RETRY_VIEWS place keyframes (poses relative to the newest by odometry) vote as a look's views. Offline (9
 # consistent chunks of 5 recorded runs): 11 of 29 queries right, 0 wrong; 0 false of 24 with the area unmapped
@@ -353,7 +354,7 @@ class SlamShadow:
                   tuple(float(v) for v in compose(inverse(anchor[None]), np.asarray(c.db.poses[k], float)[None])[0]))
                  for k in range(n - RETRY_VIEWS, n)]
         look = {"anchor": tuple(float(v) for v in anchor), "views": views, "grays": [],
-                "start": c.kf_frames[n - RETRY_VIEWS]}
+                "start": c.kf_frames[n - RETRY_VIEWS], "retry": True}
         r = self._relocalise(look, "relocalised while driving", quiet_fail=True)
         if not r.accepted:
             self.status = f"not relocalised (retrying every {RETRY_M:g} m driven: {r.reason})"
@@ -372,7 +373,7 @@ class SlamShadow:
             c.T = tuple(float(v) for v in compose(np.array([r.pose]), inverse(np.array([look["anchor"]])))[0])
             c.confirmed = False
             c.refine = dict(vote=tuple(float(v) for v in r.pose), anchor=look["anchor"], start=look["start"],
-                            end=c.frames, look_n=self.looks)
+                            end=c.frames, look_n=self.looks, retry=look.get("retry", False))
             self.handling.clear()
             self.status = (f"{what}: x {r.pose[0]:.2f} y {r.pose[1]:.2f} heading "
                            f"{math.degrees(r.pose[2]):.0f} deg ({r.cluster} of {len(look['views'])} views)")
@@ -431,11 +432,21 @@ class SlamShadow:
         if covered < REFINE_M and c.cum[-1] - at_end < REFINE_MAX_M:
             return
         c.refine = None
-        self._refine(c, f, look, look + after)
+        if f.get("retry"):
+            # a retry's "look" is the stretch its views were taken along (~6 m): the look-only and the +REFINE_M
+            # fits would share most of their points and agree even when both are wrong (robot test 2026-11-22
+            # evening: rotated 7 deg). Two independent fits instead: its first half, and its second half + the drive
+            mid = 0.5 * (c.cum[f["start"]] + at_end)
+            first = [s for s in look if c.cum[s.first] < mid]
+            self._refine(c, f, first, [s for s in look if s not in first] + after)
+        else:
+            self._refine(c, f, look, look + after)
 
     def _refine(self, c, f, look_subs, driven_subs):
-        """Fit the look alone and the look + drive in the floor-scan reference around the vote; when the fits
-        agree (refine_agree), the driven fit gives c's place."""
+        """Fit the look alone and the look + drive (a retry: the two halves of its stretch, the second with the
+        drive) in the floor-scan reference around the vote; when the fits agree (refine_agree), the second gives
+        c's place. Each fit's points: one per CELL_M cell (overlapping submaps see the same walls: stacked, the
+        walls seen most would weigh most)."""
         import time
 
         from navette.slam.reloc import RelocParams, local, map_layers
@@ -454,6 +465,8 @@ class SlamShadow:
             pts = np.vstack([compose(np.broadcast_to(r, (len(s.points), 3)),
                                      np.column_stack([s.points, np.zeros(len(s.points))]))[:, :2]
                              for r, s in zip(rel, sms)])
+            # one point per cell, kept where it is (rounding to the cell centres would shift the fit by up to a cell)
+            pts = pts[np.unique(np.floor(pts / CELL_M).astype(np.int64), axis=0, return_index=True)[1]]
             return local(rp, ro, pts, vote, params, floor_at_guess=True).pose
 
         a, b = fit(look_subs), fit(driven_subs)

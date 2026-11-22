@@ -197,11 +197,17 @@ def test_a_failed_look_is_retried_while_driving(tmp_path, seq, monkeypatch):
     assert len(calls) == 3 and b.status.startswith("relocalised while driving")
     rel = np.array(calls[2])
     assert rel.shape == (slam_shadow.RETRY_VIEWS, 3) and np.allclose(rel[-1], 0.0)   # relative to the newest
-    assert b.chunk.refine is not None and not b.chunk.confirmed
+    assert b.chunk.refine is not None and not b.chunk.confirmed and b.chunk.refine["retry"]
     assert b.chunk.cum[-1] >= 2 * slam_shadow.RETRY_M
+    fits = []
+    monkeypatch.setattr(SlamShadow, "_refine", lambda self, c, f, s1, s2: fits.append((list(s1), list(s2))))
     n = len(calls)
     feed(b, seq, i + 1, min(i + 200, len(seq)))
     assert len(calls) == n                                                       # placed: no more retries
+    # the retry's two fits: independent (the stretch's two halves, the second with the drive): no shared submap
+    assert len(fits) == 1 and fits[0][0] and fits[0][1]
+    assert not {s.index for s in fits[0][0]} & {s.index for s in fits[0][1]}
+    assert max(s.index for s in fits[0][0]) < min(s.index for s in fits[0][1])
 
 
 def test_the_page_picture_shows_the_stretch_on_the_saved_map(tmp_path, seq, monkeypatch):
