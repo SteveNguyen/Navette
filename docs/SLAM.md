@@ -306,8 +306,15 @@ Relative pose of a vote (instead of "the robot is at the keyframe"), offline on 
   (includes the odometry's own error between the visits). Intersecting the bearings of several votes would give
   the far position, with outlier rejection: to retry with the look360 runs (many more looks). Not used yet.
 
-Next: robot runs with look360 (more and real 380 deg looks) to re-measure; lift detection; runtime integration
-behind a flag; robot tests.
+Lift detection (navette.runtime.handling.HandlingDetector; head accel norm mean over 0.25 s vs learned g > 0.8
+m/s2, or base tilt vs its learned rest > 4 deg; paused while the base is not sitting still and 3 s after it sat):
+on the recorded runs, the lift test run gives its 10 lifts and 2 of its knocks, no nudge; run 191004 its 3
+handlings; run C 2 (placing the robot before START, moving it between doorways); explore runs A, 172522,
+192915 (~17 min of stand-ups, drives and sit-downs): none.
+
+Next: robot runs with look360 (more and real 380 deg looks) to re-measure; runtime integration behind a flag
+(map built during a run and saved, HandlingDetector fed by the adapter, relocalisation on START when unsure);
+robot tests.
 
 Order: offline kidnap tests on recorded runs (global matcher + ratio test), map save / load, lift detection
 (adapter), runtime integration behind a flag (default off); then robot tests, each with a go: deliberate lifts
