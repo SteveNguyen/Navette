@@ -269,6 +269,35 @@ Design:
    submap matched globally against the map of the rest of the run, truth = its odometry pose) measure the
    relocalisation success and false-match rates offline.
 
+Offline kidnap tests (2026-11-22; 4 recorded runs, 11 spin submaps as looks, truth = their odometry pose, the map
+= the rest of the run more than 20 s away; negatives: the same with everything within 1.5 m of the truth removed):
+- Global search on the floor scan only (tiles of +-0.5 m x +-180 deg over the map, the loop-closure checks and a
+  second-best ratio test): 0 of 11 relocalised, 0 of 8 false; the true pose often scored below a wrong one
+  (run A spin 5: 0.47 vs 0.78 at 1.2 m), negative evidence (free cells on map walls) did not change that. A
+  2 m floor-scan view does not tell a home's places apart. Dropped.
+- Local scan match from a guess 0.3 m / 15-25 deg off the truth: about a third converge to it, nearly all
+  rejected as ill-conditioned (a flat score); 0 false from 2 m away.
+- Images, ORB bag of words (DBoW-like, TF-IDF) + RANSAC verification, single frames (313 queries of 6 runs, one
+  every 3 s, against keyframes 0.3 m / 15 deg apart, > 20 s away): right place (1 m, 30 deg) first in 60-80 %,
+  in the top 10 in 85-100 %; with >= 30 inliers: 70 % found, 3.8 % false (some "false" are the same wall from
+  1.5 m). Laptop: ORB 3.6 ms per frame, retrieval 2 ms, verification of 10 candidates 29 ms.
+- Images, multi-view voting (navette.slam.places, 12 views per look): min_votes 3: 5 of 11 right (median 0.19 m,
+  3.8 deg), 1 of 8 false (3 views agreeing on keyframes 1.6 m from the truth: the same scene from elsewhere);
+  min_votes 4 (the default): 4 of 11 right (median 0.18 m, 3.6 deg, max 0.26 m), 0 of 8 false; 0.25 s per
+  relocalisation on the laptop (~2-3 s on the CM4). The scan refinement never passed its checks (ill-conditioned):
+  the image vote decides. The vocabulary from synthetic renders (robots/places) does as well as one from the
+  runs' own images. The looks not found are at spots the run never came back to (no keyframe to match) or
+  with 1-2 votes; real 380 deg looks (look360) should give more votes than these 180-260 deg spins.
+
+Implemented (offline, not in the runtime): navette.slam.places (vocabulary, PlaceDB, verification, voting),
+navette.slam.reloc (images then local scan refinement), navette.slam.mapstore (map file: submaps, poses,
+keyframe images; atomic write), navette.slam.reloc_eval (the test above on any recorded runs), tests.
+
+Next: each vote's relative pose from the two views (essential matrix with the calibrated lens, scale from the
+known camera height over the floor) instead of "the robot is at the keyframe's position": fixes the 1.6 m false
+case, sharpens the 0.2-0.5 m errors, and the essential matrix is a stricter check than the fundamental matrix on
+repetitive textures (tiles); then lift detection, runtime integration behind a flag, robot tests.
+
 Order: offline kidnap tests on recorded runs (global matcher + ratio test), map save / load, lift detection
 (adapter), runtime integration behind a flag (default off); then robot tests, each with a go: deliberate lifts
 at known spots (signatures, thresholds), runs with 360 deg looks, relocalisation after a carry between rooms,

@@ -1,0 +1,182 @@
+"""Place recognition (navette.slam.places), relocalisation (navette.slam.reloc) and map files
+(navette.slam.mapstore), on synthetic images and points: no recorded run needed."""
+import math
+
+import numpy as np
+import pytest
+
+cv2 = pytest.importorskip("cv2")
+
+from navette.slam import mapstore  # noqa: E402
+from navette.slam.frontend import Submap  # noqa: E402
+from navette.slam.places import (PlaceDB, PlaceParams, Vocabulary, cluster_votes, orb_features,  # noqa: E402
+                                 relocalise_views, train_vocabulary, verify)
+from navette.slam.reloc import local, map_layers, relocalise  # noqa: E402
+
+
+def scene(seed, w=640, h=360):
+    """A textured synthetic image: blurred random noise (distinctive corners: flat shapes alone give the same
+    corner patches in every image, which then match across scenes) with random shapes on it."""
+    rng = np.random.default_rng(seed)
+    img = cv2.GaussianBlur(rng.uniform(0, 255, (h, w)).astype(np.float32), (0, 0), 2.0)
+    img = cv2.normalize(img, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
+    for _ in range(30):
+        c = int(rng.integers(0, 255))
+        x, y = int(rng.integers(0, w)), int(rng.integers(0, h))
+        k = rng.integers(3)
+        if k == 0:
+            cv2.rectangle(img, (x, y), (x + int(rng.integers(10, 80)), y + int(rng.integers(10, 80))), c, -1)
+        elif k == 1:
+            cv2.circle(img, (x, y), int(rng.integers(5, 40)), c, -1)
+        else:
+            cv2.line(img, (x, y), (int(rng.integers(0, w)), int(rng.integers(0, h))), c, 3)
+    return img
+
+
+def moved(img, dx=12, dy=6, deg=3, seed=0):
+    """The same scene from a slightly different viewpoint (shift + rotation) with sensor noise."""
+    h, w = img.shape
+    m = cv2.getRotationMatrix2D((w / 2, h / 2), deg, 1.0)
+    m[:, 2] += (dx, dy)
+    out = cv2.warpAffine(img, m, (w, h), borderMode=cv2.BORDER_REFLECT)
+    noise = np.random.default_rng(seed).normal(0, 4, out.shape)
+    return np.clip(out + noise, 0, 255).astype(np.uint8)
+
+
+@pytest.fixture(scope="module")
+def vocab():
+    d = np.vstack([orb_features(scene(s))[1] for s in range(100, 110)])
+    return Vocabulary(train_vocabulary(d, k=64, iters=5))
+
+
+@pytest.fixture(scope="module")
+def db(vocab):
+    """Six places; place k's image at (k, 0) m, camera heading k x 30 deg."""
+    db = PlaceDB(vocab)
+    for k in range(6):
+        kp, d = orb_features(scene(k))
+        db.add((float(k), 0.0, math.radians(30 * k)), kp, d)
+    return db
+
+
+def test_vocabulary_is_binary_and_saved(tmp_path, vocab):
+    assert vocab.words.shape == (64, 32) and vocab.words.dtype == np.uint8
+    vocab.save(str(tmp_path / "v.npz"))
+    v2 = Vocabulary.load(str(tmp_path / "v.npz"))
+    assert np.array_equal(v2.words, vocab.words)
+    h = vocab.histogram(orb_features(scene(1))[1])
+    assert h.shape == (64,) and h.sum() > 100
+
+
+def test_verify_tells_the_same_scene_from_another():
+    a = orb_features(scene(1))
+    assert verify(*a, *orb_features(moved(scene(1)))) >= 60
+    assert verify(*a, *orb_features(scene(2))) < 30
+
+
+def test_query_finds_the_place_first(db):
+    for k in range(6):
+        kp, d = orb_features(moved(scene(k), seed=k))
+        cands = db.query(kp, d)
+        assert cands[0][0] == k and cands[0][1] >= 60
+    kp, d = orb_features(moved(scene(3)))
+    mask = np.ones(len(db), bool)
+    mask[3] = False  # place 3 excluded: whatever comes first is weak
+    assert db.query(kp, d, mask=mask)[0][1] < PlaceParams().min_inliers
+
+
+def test_votes_give_the_anchor_pose(db):
+    """A look of 4 views (cameras at +0, +30, +60, +90 deg from the anchor) whose views are places 1..4: each
+    place k sits at camera heading 30 k, so the anchor heading is 30 k - 30 (k - 1) = 30 deg... for all views;
+    their positions differ by up to 3 m: one cluster needs them within cluster_m, so test with a wide one."""
+    views = [(*orb_features(moved(scene(k), seed=k)), math.radians(30 * (k - 1))) for k in (1, 2, 3, 4)]
+    p = PlaceParams(cluster_m=5.0, min_votes=4)
+    r = relocalise_views(db, views, p)
+    assert r.accepted and r.cluster == 4
+    assert abs(math.degrees(r.pose[2]) - 30) < 1e-6 and 1.0 < r.pose[0] < 4.0
+    # the default cluster (1 m): views 3 m apart are not one place -> not enough agreeing views
+    r = relocalise_views(db, views)
+    assert not r.accepted and "agreeing" in r.reason
+
+
+def test_cluster_votes_and_ambiguity():
+    a = [(0.0, 0.0, 0.0, 50.0, 0), (0.3, 0.1, 0.1, 40.0, 1), (0.2, -0.2, -0.1, 40.0, 2)]
+    b = [(5.0, 5.0, 2.0, 60.0, 3), (5.2, 5.0, 2.1, 60.0, 4)]
+    best, second = cluster_votes(a + b)
+    assert len(best) == 3 and second == 2
+    best, second = cluster_votes(a[:2] + b)
+    assert len(best) == 2 and second == 2      # a tie: relocalise_views calls it ambiguous
+
+
+def test_place_db_arrays_round_trip(db, vocab):
+    db2 = PlaceDB.from_arrays(vocab, db.arrays())
+    assert len(db2) == len(db) and db2.poses == db.poses
+    assert all(np.array_equal(a, b) for a, b in zip(db2.descs, db.descs))
+    assert all(np.array_equal(a, b) for a, b in zip(db2.hists, db.hists))
+
+
+def room(n=400, seed=0):
+    """Obstacle points of an L-shaped room with a few pieces of furniture (map frame), and observed cells."""
+    rng = np.random.default_rng(seed)
+    walls = [((0, 0), (5, 0)), ((5, 0), (5, 3)), ((5, 3), (2, 3)), ((2, 3), (2, 5)), ((2, 5), (0, 5)), ((0, 5), (0, 0)),
+             ((1, 1), (1.6, 1)), ((3.5, 1.5), (3.5, 2.2)), ((0.5, 3.8), (1.2, 3.8))]
+    pts = []
+    for (x0, y0), (x1, y1) in walls:
+        t = rng.random(n // len(walls))
+        pts.append(np.column_stack([x0 + t * (x1 - x0), y0 + t * (y1 - y0)]))
+    pts = np.vstack(pts)
+    gx, gy = np.meshgrid(np.arange(0, 5, 0.05), np.arange(0, 5, 0.05))
+    obs = np.column_stack([gx.ravel(), gy.ravel()])
+    obs = obs[~((obs[:, 0] > 2) & (obs[:, 1] > 3))]
+    return pts, obs
+
+
+def to_anchor(points, pose):
+    """Map-frame points seen from an anchor at pose: in the anchor frame."""
+    x, y, t = pose
+    d = points - (x, y)
+    c, s = math.cos(t), math.sin(t)
+    return np.column_stack([c * d[:, 0] + s * d[:, 1], -s * d[:, 0] + c * d[:, 1]])
+
+
+def test_local_scan_refinement_recovers_an_offset():
+    pts, obs = room()
+    truth = (1.5, 1.8, math.radians(20))
+    near = pts[np.hypot(pts[:, 0] - truth[0], pts[:, 1] - truth[1]) < 2.5]
+    q = to_anchor(near, truth)
+    r = local(pts, obs, q, (truth[0] + 0.3, truth[1] - 0.2, truth[2] + math.radians(10)))
+    assert math.hypot(r.pose[0] - truth[0], r.pose[1] - truth[1]) < 0.06
+    assert abs(math.degrees(r.pose[2] - truth[2])) < 2
+
+
+def test_relocalise_takes_the_image_vote_and_rejects_without_one(db, monkeypatch):
+    from navette.slam import places as pl
+
+    pts, obs = room()
+    voted = pl.PlaceResult(True, "ok", (1.5, 1.8, 0.3), votes=5, cluster=5)
+    monkeypatch.setattr(pl, "relocalise_views", lambda *a, **k: voted)
+    r = relocalise(db, [], pts, obs, None)
+    assert r.accepted and r.source == "images" and r.pose == voted.pose
+    monkeypatch.setattr(pl, "relocalise_views", lambda *a, **k: pl.PlaceResult(False, "1 agreeing views < 4"))
+    r = relocalise(db, [], pts, obs, None)
+    assert not r.accepted and r.reason.startswith("images:")
+
+
+def test_map_file_round_trip(tmp_path, db, vocab):
+    rng = np.random.default_rng(1)
+    subs = [Submap(index=k, kind=("spin" if k % 2 else "travel"), first=0, anchor_odom=(0.0, 0.0, 0.0), last=1,
+                   points=rng.random((20 + k, 2)), observed=rng.random((50 + k, 2))) for k in range(3)]
+    poses = np.array([[0, 0, 0], [1, 0, 0.5], [2, 1, -0.5]], float)
+    path = str(tmp_path / "home.npz")
+    mapstore.save(path, mapstore.SavedMap(subs, poses, db, {"home": "test"}))
+    m = mapstore.load(path, vocab)
+    assert m.meta == {"home": "test"} and np.allclose(m.poses, poses)
+    assert [s.kind for s in m.submaps] == [s.kind for s in subs]
+    assert all(np.allclose(a.points, b.points) and np.allclose(a.observed, b.observed)
+               for a, b in zip(m.submaps, subs))
+    assert len(m.places) == len(db) and m.places.poses == db.poses
+    assert mapstore.load(path).places is None     # no vocabulary: submaps only
+    with pytest.raises(ValueError, match="vocabulary"):
+        mapstore.load(path, Vocabulary(vocab.words[:10]))
+    pts, obs = map_layers(m.submaps, m.poses)
+    assert len(pts) == sum(len(s.points) for s in subs)
