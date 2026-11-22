@@ -363,6 +363,17 @@ so it runs once (no "refine until it converges"; continuous correction is step 2
 Implemented in the shadow mode (runtime/slam_shadow.py, refine_agree): the vote gives T at once, the agreeing
 fit replaces it after 1 m driven; refine.json in the look's inspection folder. Caveat: 12 cases, one home.
 
+Robot test 2026-11-22 evening (run 174531, 5 STARTs, 3 lifts; frames stopped at 535 s: < 1 GB free on the disk):
+the refinement was used once (0.11 m / 4 deg correction, room walls on the map's) and rejected twice, both
+rightly (overlays: one fit or both slid ~2 m on doubled walls; the vote kept, roughly right). A look one view
+short (3 vs 4) left the whole drive unplaced, and the living room failed (1 view). Cause found: the saved map
+had two chunks merged on their image votes alone (0.3-0.6 m, ~10-18 deg off): doubled walls and images whose
+poses disagree. Changes: only confirmed chunks are merged (first of a home, or scan-refined); the map rebuilt
+from the first exploration alone (slam.shadow_replay, --until-run 1; the old one kept as flat.old-20261122.npz);
+retry while driving (every 2 m, the last 12 keyframes placed by odometry; offline on 9 consistent chunks: 11 of
+29 right, 0 wrong, 0 false of 24 unmapped). Replayed against the rebuilt map, START 2 (live: 5 views with the
+polluted map) finds 1 view: its live success leaned on the misplaced chunks' images.
+
 Order: offline kidnap tests on recorded runs (global matcher + ratio test), map save / load, lift detection
 (adapter), runtime integration behind a flag (default off); then robot tests, each with a go: deliberate lifts
 at known spots (signatures, thresholds), runs with 360 deg looks, relocalisation after a carry between rooms,

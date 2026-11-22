@@ -278,9 +278,11 @@ def floor_relpose(kp1, d1, kp2, d2, cam, image_width=640, ratio=0.8):
 
 
 def relocalise_views(db, views, p=None, mask=None, camera=None):
-    """views: [(keypoints, descriptors, camera heading relative to the look's anchor (rad))]. The anchor pose in
-    the map frame (see the module docstring), or not accepted. camera (FloorCamera): a vote whose floor relative
-    pose solves (>= camera.min_inliers) puts the camera there instead of at the keyframe's."""
+    """views: [(keypoints, descriptors, rel)]; rel: the view's camera heading relative to the look's anchor (rad;
+    a look: all views from one spot), or its full camera pose (dx, dy, dheading) in the anchor's frame (views
+    taken while driving, placed by odometry). The anchor pose in the map frame (see the module docstring), or not
+    accepted. camera (FloorCamera): a vote whose floor relative pose solves (>= camera.min_inliers) puts the
+    camera there instead of at the keyframe's."""
     p = p or PlaceParams()
     votes = []
     for vi, (kp, desc, rel) in enumerate(views):
@@ -295,7 +297,13 @@ def relocalise_views(db, views, p=None, mask=None, camera=None):
                 fw, lf, yaw, _ = r
                 x, y, cam = (x + fw * math.cos(cam) - lf * math.sin(cam), y + fw * math.sin(cam) + lf * math.cos(cam),
                              cam + yaw)
-        votes.append((x, y, wrap(cam - rel), float(n), e, vi))
+        if np.ndim(rel) == 0:
+            votes.append((x, y, wrap(cam - rel), float(n), e, vi))
+        else:  # the anchor = this camera pose o rel^-1
+            dx, dy, dth = rel
+            a = cam - dth
+            votes.append((x - dx * math.cos(a) + dy * math.sin(a), y - dx * math.sin(a) - dy * math.cos(a),
+                          wrap(a), float(n), e, vi))
     best, second = cluster_votes(votes, p)
     res = PlaceResult(False, "", votes=len(votes), cluster=len(best), second=second,
                       entries=[v[4] for v in best], all_votes=list(votes))

@@ -22,6 +22,10 @@ Refinement (refine_agree): an accepted image vote (~0.3 m, up to ~18 deg off) gi
 the robot has driven REFINE_M after the look, the floor scan of the look alone and of the look + that drive are
 fitted in the reference's submaps around the vote, and when the two fits agree the driven one replaces the vote.
 
+Retry while driving (_retry): a chunk without a place (its START's look failed) retries every RETRY_M driven with
+its last RETRY_VIEWS place keyframes, placed relative to the newest by odometry (robot test 2026-11-22: a look one
+view short of the threshold left the whole drive unplaced). Accepted: as a look (refined, confirmed).
+
 Keyframe images (place_keyframe): one every KF_MOVE_M driven or every view_deg turned (>= KF_GAP_S apart),
 turns in place included, while the base drives; ORB features only (~60 ms each on the CM4). Turns included:
 robot test 2026-11-22, with the dataset rule (no image while turning faster than 10 deg/s) a map of 100 s had
@@ -62,6 +66,11 @@ REFINE_MAX_M = 3.0    # ... or what is closed when this far driven (a long open 
 REFINE_AGREE_M = 0.2  # the two fits must agree within this ...
 REFINE_AGREE_DEG = 5.0
 REFINE_MAX_JUMP_M = 1.0  # ... and the second stay this close to the vote
+# Retry while driving (a chunk without a place: its START's look failed): every RETRY_M driven, the last
+# RETRY_VIEWS place keyframes (poses relative to the newest by odometry) vote as a look's views. Offline (9
+# consistent chunks of 5 recorded runs): 11 of 29 queries right, 0 wrong; 0 false of 24 with the area unmapped
+RETRY_M = 2.0
+RETRY_VIEWS = 12
 
 
 def place_keyframe(last, t, x, y, cam, view_deg):
@@ -104,6 +113,8 @@ class Chunk:
         self.frames = 0
         self.cum = []          # odometry distance driven at each frame (fe's frame indices)
         self.last_odom = None
+        self.kf_frames = []    # fe frame index of each place keyframe (db entry)
+        self.last_retry = 0.0  # cum at the last retry while driving
         self.refine = None     # an accepted look waiting for its scan refinement (SlamShadow._try_refine)
 
     def as_map(self, T=None):
@@ -272,6 +283,11 @@ class SlamShadow:
 
             c.db.add((odom[0], odom[1], cam), *orb_features(gray), tag=t)
             c.last_kf = (t, odom[0], odom[1], cam)
+            c.kf_frames.append(c.frames - 1)
+            if (c.T is None and len(c.kf_frames) >= RETRY_VIEWS and c.cum[-1] - c.last_retry >= RETRY_M
+                    and self.has_reference()):
+                c.last_retry = c.cum[-1]
+                self._retry(c)
 
     # --- the relocalisation look
     def _begin_look(self, cam_pose):
@@ -287,27 +303,49 @@ class SlamShadow:
             self.relocalising = False
 
     def _end_look(self):
-        from navette.slam.places import PlaceParams, relocalise_views
-
         look, self.look = self.look, None
         if look is None or not self.has_reference():
             self.status = "relocalisation: no reference"
             return None
+        return self._relocalise(look, "relocalised")
+
+    def _retry(self, c):
+        """Relocalise while driving: the last RETRY_VIEWS place keyframes as a look whose anchor is the newest
+        (views placed relative to it by odometry); on success as a look (refined after REFINE_M driven: the
+        look's submaps are those of the views' stretch)."""
+        n = len(c.db)
+        anchor = np.asarray(c.db.poses[n - 1], float)
+        views = [(c.db.kps[k], c.db.descs[k],
+                  tuple(float(v) for v in compose(inverse(anchor[None]), np.asarray(c.db.poses[k], float)[None])[0]))
+                 for k in range(n - RETRY_VIEWS, n)]
+        look = {"anchor": tuple(float(v) for v in anchor), "views": views, "grays": [],
+                "start": c.kf_frames[n - RETRY_VIEWS]}
+        r = self._relocalise(look, "relocalised while driving", quiet_fail=True)
+        if not r.accepted:
+            self.status = f"not relocalised (retrying every {RETRY_M:g} m driven: {r.reason})"
+
+    def _relocalise(self, look, what, quiet_fail=False):
+        """The look's views voted in the reference; on success the current chunk gets its T (not confirmed: the
+        scan refinement may confirm it)."""
+        from navette.slam.places import PlaceParams, relocalise_views
+
         ref = self.reference()
         r = relocalise_views(ref, look["views"], PlaceParams(), camera=self.camera)
         self.last = r
         self._inspect(look, ref, r)
+        c = self.chunk
         if r.accepted:
-            self.chunk.T = tuple(float(v) for v in compose(np.array([r.pose]), inverse(np.array([look["anchor"]])))[0])
-            self.chunk.confirmed = False
-            self.chunk.refine = dict(vote=tuple(float(v) for v in r.pose), anchor=look["anchor"],
-                                     start=look["start"], end=self.chunk.frames, look_n=self.looks)
+            c.T = tuple(float(v) for v in compose(np.array([r.pose]), inverse(np.array([look["anchor"]])))[0])
+            c.confirmed = False
+            c.refine = dict(vote=tuple(float(v) for v in r.pose), anchor=look["anchor"], start=look["start"],
+                            end=c.frames, look_n=self.looks)
             self.handling.clear()
-            self.status = (f"relocalised: x {r.pose[0]:.2f} y {r.pose[1]:.2f} heading "
+            self.status = (f"{what}: x {r.pose[0]:.2f} y {r.pose[1]:.2f} heading "
                            f"{math.degrees(r.pose[2]):.0f} deg ({r.cluster} of {len(look['views'])} views)")
         else:
             self.status = f"not relocalised: {r.reason} ({len(look['views'])} views)"
-        self.log(f"slam: {self.status}")
+        if r.accepted or not quiet_fail:
+            self.log(f"slam: {self.status}")
         return r
 
     def reference(self):
@@ -339,7 +377,7 @@ class SlamShadow:
                       inliers=int(v[3]), pose=[float(v[0]), float(v[1]), float(v[2])], in_cluster=int(v[4]) in r.entries)
                  for v in r.all_votes]
         with open(os.path.join(d, "votes.json"), "w") as f:
-            json.dump(dict(anchor=list(look["anchor"]), views=[float(v[2]) for v in look["views"]], votes=votes,
+            json.dump(dict(anchor=list(look["anchor"]), views=[float(v[2]) if np.ndim(v[2]) == 0 else list(v[2]) for v in look["views"]], votes=votes,
                            accepted=r.accepted, reason=r.reason, pose=list(r.pose) if r.pose else None,
                            cluster=r.cluster, second=r.second), f, indent=1)
 

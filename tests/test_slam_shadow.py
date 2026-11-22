@@ -168,6 +168,42 @@ def test_only_confirmed_chunks_are_merged(tmp_path, seq, monkeypatch):
             assert mapstore.load(written[0]).meta["T"] is not None
 
 
+def test_a_failed_look_is_retried_while_driving(tmp_path, seq, monkeypatch):
+    """The look fails; every RETRY_M driven the last RETRY_VIEWS keyframes (poses relative to the newest) vote;
+    once one is accepted the chunk has its place, and the retries stop."""
+    cfg = slam_cfg(tmp_path)
+    a = SlamShadow(cfg, "flat", "run1", log=lambda m: None)
+    feed(a, seq, 0, 200)
+    a.save()
+    b = SlamShadow(cfg, "flat", "run2", log=lambda m: None)
+    calls = []
+
+    def vote(db, views, *a, **k):
+        calls.append([v[2] for v in views])
+        ok = len(calls) == 3                     # the look, a failed retry, then an accepted one
+        return places.PlaceResult(ok, "ok" if ok else "1 agreeing views < 4", (1.0, 2.0, 0.5) if ok else None,
+                                  votes=6, cluster=6 if ok else 1, entries=[], all_votes=[])
+
+    monkeypatch.setattr(places, "relocalise_views", vote)
+    b.begin_look(tuple(seq.odom[0]))
+    feed(b, seq, 0, 30)
+    b.end_look()
+    assert b.chunk.T is None and len(calls) == 1                                 # the look failed
+    gray = np.full((36, 64), 128, np.uint8)
+    for i in range(30, len(seq)):
+        b.step(seq.t[i], tuple(seq.odom[i]), seq.scan(i), seq.cam_h[i], 0.0, gray, True)
+        if b.chunk.T is not None:
+            break
+    assert len(calls) == 3 and b.status.startswith("relocalised while driving")
+    rel = np.array(calls[2])
+    assert rel.shape == (slam_shadow.RETRY_VIEWS, 3) and np.allclose(rel[-1], 0.0)   # relative to the newest
+    assert b.chunk.refine is not None and not b.chunk.confirmed
+    assert b.chunk.cum[-1] >= 2 * slam_shadow.RETRY_M
+    n = len(calls)
+    feed(b, seq, i + 1, min(i + 200, len(seq)))
+    assert len(calls) == n                                                       # placed: no more retries
+
+
 def test_not_relocalised_is_saved_apart(tmp_path, seq, monkeypatch):
     cfg = slam_cfg(tmp_path)
     a = SlamShadow(cfg, "flat", "run1", log=lambda m: None)

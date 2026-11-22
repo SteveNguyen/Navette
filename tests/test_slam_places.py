@@ -241,6 +241,21 @@ def test_vote_margin_and_median_pose():
     assert not amb.accepted and "ambiguous" in amb.reason and amb.cluster == 4 and amb.second == 2
 
 
+def test_views_taken_while_driving_vote_for_the_anchor():
+    """rel as a full pose: views along a driven path (odometry poses relative to the newest, the anchor) each
+    vote for the anchor's map pose."""
+    from navette.slam.metrics import compose, inverse
+
+    A = np.array([2.0, 1.0, 0.7])                                   # the anchor in the map
+    rels = [(-1.5, 0.2, -0.3), (-1.0, 0.1, -0.1), (-0.5, 0.0, 0.2), (0.0, 0.0, 0.0)]
+    poses = [tuple(compose(A[None], np.array([r]))[0]) for r in rels]  # each view's camera in the map
+    kp, d = np.zeros((0, 2), np.float32), np.zeros((0, 32), np.uint8)
+    r = relocalise_views(VoteDB(poses, [(k, 50) for k in range(4)]), [(kp, d, rel) for rel in rels])
+    assert r.accepted and r.cluster == 4
+    assert np.allclose(r.pose, A, atol=1e-9)
+    assert np.allclose(compose(inverse(A[None]), np.array([poses[0]]))[0], rels[0])
+
+
 def test_extend_moves_entries_and_keeps_histograms(db, vocab):
     d2 = PlaceDB(vocab)
     d2.extend(db, (1.0, 2.0, math.pi / 2))
