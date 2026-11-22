@@ -70,6 +70,10 @@ REST_WHEEL_RAD_S = 0.5  # START from Stopped: both wheels slower than this
 # START from Stopped: on its back rest, tilt in [REST_MIN_DEG, back + REST_ABOVE_DEG]. [hello] back is the back
 # fall limit, not the rest (no rest value on the link: ~14 deg with the Mini, other loads differ; firmware notes).
 REST_MIN_DEG, REST_ABOVE_DEG = 10.0, 1.0
+# Base events outside a session are history, but some say the base is not well (2026-11-22: imu_fault twice, the
+# accelerometer read ~0 g, the tilt swung around -45 deg and START was refused with no visible reason on the
+# page): the last one, other than state / owner / stop, is shown on the page (BaseStatus.notice) for NOTICE_S.
+NOTICE_S = 60.0
 
 
 def wheels_still(nav, r):
@@ -111,6 +115,7 @@ class PoussahBase:
         self._next_sync = clock()
         self._spin_since = None  # first [nav] of the current Stopped-motors-on-wheels-spinning stretch
         self._disarmed_at = None  # last E1 sent
+        self._notice = None       # (text, receive time) of the last base event outside a session (NOTICE_S)
 
     # --- contract
     def odometry(self):
@@ -203,13 +208,18 @@ class PoussahBase:
         self._guard(nav, events)  # in or out of a session
         low = bool(nav is not None and nav.f & pl.F_LOW_BATTERY)
         silent = nav is None or now - nav.t_recv > NAV_STALE_S
+        notice = ""
+        if self._notice is not None and now - self._notice[1] <= NOTICE_S:
+            notice = f"{self._notice[0]} {now - self._notice[1]:.0f} s ago"
         if not self._session:
-            return BaseStatus(FAULT, f"no [nav] for {NAV_STALE_S} s", low) if silent else BaseStatus(STOPPED, "", low)
+            if silent:
+                return BaseStatus(FAULT, f"no [nav] for {NAV_STALE_S} s", low, notice)
+            return BaseStatus(STOPPED, "", low, notice)
         if self._fault is None:
             self._fault = self._judge(nav, events, silent)
         if self._fault is not None:
-            return BaseStatus(FAULT, self._fault, low)
-        return BaseStatus(DRIVING if self._ready else STARTING, "", low)
+            return BaseStatus(FAULT, self._fault, low, notice)
+        return BaseStatus(DRIVING if self._ready else STARTING, "", low, notice)
 
     # --- helpers
     def _check_on_rest(self, nav):
@@ -287,5 +297,7 @@ class PoussahBase:
             self.log(f"[event] {e.ev} st={e.st} {e.details} (session {'open' if self._session else 'closed'})")
             if e.ev == "stop":
                 self._sitting_down = True
+            if not self._session and e.ev not in ("state", "owner", "stop"):
+                self._notice = (f"base event {e.ev} {e.details or ''}".strip(), self.clock())
             out.append(e)
         return out

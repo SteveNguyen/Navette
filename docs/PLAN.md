@@ -158,6 +158,13 @@ inputs the prototype handled unsafely, and on purpose:
   On the robot the floor model is bi-stable on a doormat and makes single-frame false patches near an open
   door, which stopped or blocked the robot. Cost: k - 1 frames of delay on a real obstacle filling the image
   bottom (one frame, ~0.12 s, <= 2 cm at 0.15 m/s with 2 of 3), inside the margin.
+- **Pose at the capture time** (`runtime/localization.py`, `OdometryLocalization(at_capture)`,
+  `[perception] pose_at_capture`; false keeps the prototype's pose, the latest odometry when the frame arrives;
+  the reference robot: true). The odometry is read once per frame, at its arrival, one camera latency after the
+  capture (38 ms, `adapter.camera_latency_s`): ~1 deg of heading at the base's turn rate on every scan. The pose
+  is the linear interpolation of the last two reads (receive-stamped) at `Frame.t`, never extrapolated.
+  Measured on recorded runs: consecutive frames align best on the floor with the poses ~40 ms earlier; replay
+  of 4 runs (`tools/flicker/compare_replay.py`, branch `flicker`): better aligned on 59-70 % of frame pairs.
 - **Teleop behaviour** (`navigator.rs`, `Behaviour::Teleop`; new, the prototype had none): the request is the
   operator's (`Navigator::set_request`, the phone page's joystick through the runtime), and goes through the
   collision monitor, the resume gate, the controller's caps and every watchdog like a planner's; (0, 0) once
@@ -221,3 +228,92 @@ live loop. The planner's search stops once every frontier cell is settled: same 
 | 6 | On the robot: conformance checks, timing, then the staged live tests again | needs a go | not started |
 
 Phases 1 and 3 ran in parallel after phase 0.
+
+## Future work (not started)
+
+### Antennas as bumper sensors
+
+Idea: the antennas are touched first when the robot drives under something low (low table, sofa or bed edge,
+chair rail): the floor model only sees where things touch the floor, and its "under" output is weak. A
+deflected antenna would stop the robot, back it off and mark the overhang in the map.
+
+Facts (sources: the Reachy Mini SDK, local clone at commit 25756e7042, 2026-11-04; Navette's adapter; our runs):
+- The antennas are Feetech servos in position mode (`assets/config/hardware_config.yaml`: `right_antenna` id 17,
+  `left_antenna` id 18, operating mode 3, P = 200). The daemon has no torque or current control for them
+  ("Antenna torque control is not supported with feetech motors", `daemon/backend/robot/backend.py`) and
+  exposes no load / current reading: **the only signal is the measured position**.
+- The daemon reads all motor positions at 50 Hz (`control_loop_frequency`). Navette already records them
+  (`state.jsonl`, kind `joints`, ~39 Hz in practice) and already uses them: `antenna_loop` in
+  `robots/reachy_poussah/robot.py` polls at 20 Hz and sends a STOP when an antenna is pushed more than 0.4 rad
+  (~23 deg) from rest (the operator's stop button).
+- Measured in three recorded explore runs (antennas held at rest, base driving and turning): the reading stays
+  within 0.44 deg of its median in two runs (encoder step 0.088 deg) and within 2.7 deg in the third (cause
+  unknown: a touch or a commanded move); within any 1 s window, p99 of the deviation <= 0.35 deg. **The base's
+  wobble and accelerations do not move the antennas measurably at P = 200**, so a threshold of a few degrees
+  would not false-trigger from driving.
+- `shutdown_error: 52` (bits overheating, electrical shock, overload): a sustained push against a position-held
+  antenna can trip the overload error and shut the motor down (it then needs a reboot of the motor).
+
+Assumptions (to measure):
+- Whether a light contact deflects a P = 200 antenna by more than a few degrees. If not, lower the antennas' P
+  gain (the controller writes PID gains: `async_write_pid_gains`), at the cost of more wobble noise.
+- That the antenna tips are the highest point of the robot on its base, and their height (the robot on its
+  base was taken as <= 0.40 m tall for the synthetic "under" labels): a chair seat (~0.45 m) or a dining table
+  is above it; low tables, sofa and bed edges, cabinet overhangs and chair rails are the cases it would catch.
+  The head is pitched 15 deg down while driving, so the tips lean forward.
+
+Design sketch:
+- Signal: |position - commanded rest| > ~2-3 deg on either antenna (to set from the noise measured with the
+  final P gain), debounced over 2 readings; reuse the existing poll (raise it to the daemon's 50 Hz) and keep
+  the 23 deg operator STOP as it is.
+- Reaction: STOP at once (as the operator STOP), then back off ~0.10 m straight, then mark an "overhang"
+  obstacle in the map at the antenna's position ahead of the robot so the planner routes around it (needs a
+  small new Navigator call to inject obstacle cells; today the map only takes scans). Never keep pushing: the
+  overload shutdown above.
+- Latency budget: 20-50 ms poll + one loop step to the base (BLE gaps normally < 0.14 s) + the balancing
+  base's stopping distance: ~0.1-0.25 s, i.e. 1.5-4 cm at 0.15 m/s, plus a few cm while the base leans back to
+  brake (inference from the glance test, where a 25 deg head pitch rolled the base 5 cm). The antenna must take
+  that deflection without overload: to check.
+
+Robot test protocol (each step needs a go):
+1. Robot on the floor, base off: push each antenna tip by hand (or with a spring gauge) in the four directions,
+   log deflection vs force at P = 200 and at lower gains.
+2. Base balancing, standing still, then teleop at 0.05 then 0.15 m/s, no contact: log the antenna noise for the
+   threshold.
+3. A light bar (broom handle on two chairs) at antenna height: teleop slowly under it with the detection
+   logging only (no reaction), then with the reaction on.
+
+### WiFi roaming: pause instead of halt
+
+Problem: in a home with a mesh WiFi (several access points, one network name), the robot is moved to another
+access point when it changes rooms. The phone page then misses its polls for a moment and the page watchdog
+(`[page] timeout_s`, 2 s) halts the run, which ends a dataset or explore session for a normal event.
+
+Facts (robot run 2026-11-22 10:27:45, keyframes test; `journalctl` on the robot, wpa_supplicant + NetworkManager;
+a Livebox with two repeaters, 6 BSSIDs on channels 1 / 6 / 11 / 100):
+- 10:31:00 `wlan0: WNM: Disassociation Imminent - Disassociation Timer 15` and `WNM: Preferred List Available`
+  (the access point's 802.11v BSS transition request: it announces it will drop the robot);
+- 10:31:03 `CTRL-EVENT-DISCONNECTED bssid=... reason=12`; 10:31:04 associated with another BSSID, `CTRL-EVENT-
+  CONNECTED`, DHCP restarted, new lease within the same second (IPv6 lease at 10:31:05);
+- 10:31:06 (run time 201.15 s) the page watchdog halted the run: page silent for 2 s;
+- the same sequence at 10:29:35 / 10:29:36 while the robot was idle before START. The operator was looking at
+  the page: the WiFi, not the phone, went silent.
+So there is ~3 s of warning before the drop, and the switch itself took ~1-2 s here.
+
+Design sketch:
+- Detect: follow wpa_supplicant's events on the robot (its D-Bus interface, or `wpa_cli -a` / the journal,
+  without root if possible: to check). "Disassociation Imminent" or a BSS transition request = roam announced;
+  DISCONNECTED -> CONNECTED + DHCP lease = roam done.
+- React: a new controller state (e.g. PAUSED_WIFI): on the announcement (or on a disconnect without warning),
+  stop the base and keep it standing (no sit), the page watchdog suspended for up to N s (~10 s); when the page
+  polls again, resume the behaviour where it was (no START needed: the operator's link is back). If the page is
+  still silent after N s, the halt as today (stop, sit). The page shows "WiFi roaming, paused" during it.
+- Safety: while paused the base does not move, so the missing page is not a risk; the antenna STOP and the base's
+  own dead-man keep working. A silence with no WiFi event (phone locked, browser in background) keeps the
+  current 2 s halt.
+- Workaround meanwhile: test sessions on the phone's hotspot (one access point, no roaming).
+
+### 360 deg looks with the Mini's body yaw
+
+See docs/SLAM.md, section 6: turning the Mini's body instead of the base for the explorer's and the SLAM's
+full looks.

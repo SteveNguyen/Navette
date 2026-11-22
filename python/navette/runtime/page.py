@@ -46,9 +46,11 @@ PAGE = """<!doctype html>
          background: #3a6ab0; pointer-events: none; }
  #speeds { font-family: monospace; font-size: 1.1em; white-space: pre; }
  .held { color: #ff6060; font-weight: bold; }
+ #notice { color: #ff6060; font-weight: bold; white-space: pre-wrap; margin-top: 8px; }
 </style></head><body>
 <div><button id="start" onclick="post('start')">START</button>
 <button id="stop" onclick="post('stop')">STOP</button></div>
+<div id="notice"></div>
 <div id="status">...</div>
 <img id="preview" alt="no preview yet">
 <!-- the joystick last, at the bottom: the thumb on it then does not hide the camera image above -->
@@ -65,6 +67,8 @@ function fmt(s) {
   const b = s.base;
   const base = b === null ? 'none' : `${b.state}` + (b.fault ? ' ' + b.fault : '') +
     (b.low_battery ? ' LOW BATTERY' : '');
+  const notes = [s.notice, b && b.notice].filter(Boolean);
+  document.getElementById('notice').textContent = notes.join('\\n');
   return `${s.dry_run ? 'DRY RUN  ' : ''}${s.state}  ${s.hz} Hz  ${s.nav_state}\\n` +
     `sent v ${s.v.toFixed(2)} w ${s.w.toFixed(2)}  cap ${s.v_max} m/s\\n` +
     `base ${base}\\nIMU ${s.imu}  h ${s.cam_h}  pitch ${s.pitch}\\n` +

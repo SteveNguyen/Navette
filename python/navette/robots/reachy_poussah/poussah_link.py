@@ -587,6 +587,36 @@ class SerialTransport:
         self.ser.close()
 
 
+def stale_connections(bluetoothctl_out, name):
+    """Addresses of the devices named name* in `bluetoothctl devices Connected` output (lines
+    'Device <MAC> <name>'). A base the host is still connected to does not advertise, so a scan cannot find it:
+    seen 2026-11-22 after a run died during connect, BlueZ kept the link and the next start found no base."""
+    out = []
+    for line in bluetoothctl_out.splitlines():
+        parts = line.split(maxsplit=2)
+        if len(parts) == 3 and parts[0] == "Device" and parts[2].startswith(name):
+            out.append(parts[1])
+    return out
+
+
+def release_stale(name, log=print, run=None):
+    """Disconnect the host's leftover connections to name* (stale_connections) with bluetoothctl. Returns the
+    addresses released. run: subprocess.run (tests pass a fake)."""
+    import subprocess
+
+    run = run or subprocess.run
+    try:
+        res = run(["bluetoothctl", "devices", "Connected"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError) as e:  # no bluetoothctl: nothing to release
+        log(f"base: bluetoothctl unavailable ({e!r})")
+        return []
+    macs = stale_connections(res.stdout, name)
+    for mac in macs:
+        log(f"base: releasing a stale Bluetooth connection to {mac}")
+        run(["bluetoothctl", "disconnect", mac], capture_output=True, text=True, timeout=10)
+    return macs
+
+
 class BleTransport:
     """Bluetooth LE, Nordic UART service (bleak, imported here only). An asyncio loop runs in a background
     thread; write_line() schedules the write and returns at once (writes keep their order). Connects to the
@@ -594,8 +624,9 @@ class BleTransport:
     7.5 ms (nb8) carried 100 Hz [nav] on the bench. The base takes one BLE client at a time; losing it
     halts the base's nv drive and sits it down 1 s later."""
 
-    def __init__(self, name="rmini_wheels", interval_ms=8, scan_s=5.0):
-        self.name, self.interval_ms, self.scan_s = name, interval_ms, scan_s
+    def __init__(self, name="rmini_wheels", interval_ms=8, scan_s=5.0, log=print):
+        self.name, self.interval_ms, self.scan_s, self.log = name, interval_ms, scan_s, log
+        self.client = None
         self.on_line = None
         self.error = None  # set on a disconnection
         self._buf = b""
@@ -609,8 +640,13 @@ class BleTransport:
     async def _connect(self):
         from bleak import BleakClient, BleakScanner
 
-        found = await BleakScanner.discover(timeout=self.scan_s, return_adv=True)
-        bases = [(adv.rssi, d) for d, adv in found.values() if (adv.local_name or d.name or "").startswith(self.name)]
+        for attempt in range(2):
+            found = await BleakScanner.discover(timeout=self.scan_s, return_adv=True)
+            bases = [(adv.rssi, d) for d, adv in found.values()
+                     if (adv.local_name or d.name or "").startswith(self.name)]
+            # not advertising: maybe the host still holds a link from a run that died (release it, scan again)
+            if bases or attempt or not release_stale(self.name, self.log):
+                break
         if not bases:
             raise ConnectionError(f"no BLE device named {self.name}*")
         self._lock = asyncio.Lock()
@@ -641,6 +677,11 @@ class BleTransport:
             self.error = self.error or f"write: {fut.exception()!r}"
 
     def close(self):
+        """Disconnect (also after a failed or half-done open: the host must not keep the link, see
+        stale_connections)."""
         self.error = self.error or "closed"
-        asyncio.run_coroutine_threadsafe(self.client.disconnect(), self._loop).result(5)
-        self._loop.call_soon_threadsafe(self._loop.stop)
+        try:
+            if self.client is not None:
+                asyncio.run_coroutine_threadsafe(self.client.disconnect(), self._loop).result(5)
+        finally:
+            self._loop.call_soon_threadsafe(self._loop.stop)
