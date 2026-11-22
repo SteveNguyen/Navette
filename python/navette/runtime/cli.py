@@ -10,7 +10,9 @@ page on page.port. Nothing moves before START on the page. --dry-run: everything
 (the adapter's base only reads); --no-base: no base at all, the commands are only logged. --behaviour teleop:
 the page shows a joystick, whose requests go through the collision monitor; --session: a name for the
 recording session, kept in the run's meta.json; --record keyframes: keep only frames for a floor dataset
-(navette.runtime.keyframes), the run then cannot be replayed.
+(navette.runtime.keyframes), the run then cannot be replayed. --slam: SLAM shadow mode for this run (config
+[slam]; docs/SLAM.md version 2): the run builds and saves the map of --home (default "home") and relocalises in
+it at a START with an unsure pose (a turn in place first); navigation is unchanged.
 --replay also takes a folder of runs (each replayed in its own output folder).
 The other options override the robot config for this run.
 """
@@ -70,6 +72,9 @@ def build_parser():
                      help="all: every frame saved (~1.4 GB/h, the run replays); keyframes: only frames 0.5 m / 20 deg "
                           "apart, none while turning (navette.runtime.keyframes; ~0.1 GB/h, no replay), for a "
                           "floor dataset")
+    rob.add_argument("--slam", action="store_true", help="SLAM shadow mode for this run (config [slam])")
+    rob.add_argument("--home", type=session_name, default="home",
+                     help="the map's name (with --slam or [slam] enabled): <maps_dir>/<home>.npz")
     rob.add_argument("--dry-run", action="store_true", help="nothing moves the base: commands are logged, not sent")
     rob.add_argument("--no-base", action="store_true", help="do not connect to the base")
     rob.add_argument("--v-max", type=float, help="speed cap (m/s), after the collision monitor")
@@ -91,6 +96,10 @@ def load_config(args):
                                 ("page", "timeout_s", args.page_timeout_s)):
         if value is not None:
             cfg = cfg.replace(section, **{key: value})
+    if getattr(args, "slam", False):
+        if not cfg.slam.vocab:
+            raise SystemExit(f"--slam: {args.robot} has no [slam] table (vocab)")
+        cfg = cfg.replace("slam", enabled=True)
     return cfg
 
 
@@ -105,12 +114,17 @@ def run_robot(args, stop_event, web_app=None, log=print, **adapter_kw):
     log(f"run folder {out_dir}")
     adapter = importlib.import_module(cfg.robot.adapter)
     record = args.record
+    slam = None
+    if cfg.slam.enabled:
+        from navette.runtime.slam_shadow import SlamShadow
+
+        slam = SlamShadow(cfg, args.home, os.path.basename(out_dir), log)
     robot = adapter.open(cfg, out_dir, dry_run=args.dry_run, use_base=not args.no_base, log=log, record=record,
                          **adapter_kw)
     try:
         loop.run(robot, cfg, out_dir, stop_event, make_navigator, behaviour=behaviour, forward_v=forward_v,
                  dry_run=args.dry_run, web_app=web_app, log=log, session=args.session,
-                 keyframes=KeyframeSelector() if record == "keyframes" else None)
+                 keyframes=KeyframeSelector() if record == "keyframes" else None, slam=slam)
     finally:
         robot.close()
 

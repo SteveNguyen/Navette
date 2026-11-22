@@ -312,9 +312,19 @@ on the recorded runs, the lift test run gives its 10 lifts and 2 of its knocks, 
 handlings; run C 2 (placing the robot before START, moving it between doorways); explore runs A, 172522,
 192915 (~17 min of stand-ups, drives and sit-downs): none.
 
-Next: robot runs with look360 (more and real 380 deg looks) to re-measure; runtime integration behind a flag
-(map built during a run and saved, HandlingDetector fed by the adapter, relocalisation on START when unsure);
-robot tests.
+Runtime, shadow mode (navette.runtime.slam_shadow; config [slam], off by default; `--slam --home NAME` for a
+run): the run feeds a SLAM front end and a keyframe image database (KeyframeSelector's rule, ORB only) per chunk
+(frames between two handlings; HandlingDetector fed with the head IMU samples, paused while the controller is
+not IDLE); at a START with an unsure pose (a saved map and the first START, or after a handling) RelocLook
+turns in place look_deg (380) at look_w (0.4 rad/s), views every view_deg (30), then relocalises in a thread
+(the robot holds still: the perception outputs keep coming for the watchdog), and the navigator takes over;
+the result is logged and shown in the page's message. At exit, chunks with a known place merge into
+<maps_dir>/<home>.npz, the others are saved apart (<home>.unmerged-...). The navigator is unchanged (its own map,
+rebuilt at every START). Tests: tests/test_slam_shadow.py (sim scenario, fake robot loop).
+
+Next: robot tests (each with a go): a first run builds the home map; then carry the robot elsewhere in the
+mapped area, START: relocalisation result vs where it was put (tape marks); runs with look360 to re-measure;
+then step 2 (the navigator in the map frame).
 
 Order: offline kidnap tests on recorded runs (global matcher + ratio test), map save / load, lift detection
 (adapter), runtime integration behind a flag (default off); then robot tests, each with a go: deliberate lifts

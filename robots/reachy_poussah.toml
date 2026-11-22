@@ -157,6 +157,18 @@ moved_m = 0.1
 turned_deg = 20.0
 retries = 2
 
+[slam]
+# SLAM shadow mode (docs/SLAM.md, version 2; navette.runtime.slam_shadow): the run builds and saves the map of
+# its home (--home), and relocalises in it at a START with an unsure pose: the first START with a saved map, or
+# after the robot was lifted / carried while sitting. Shadow: the result is logged and shown on the page, the
+# navigator is unchanged. Off here; --slam turns it on for one run.
+enabled = false
+maps_dir = "~/navette/maps"
+vocab = "places/orb_vocab_k1000.npz"   # place vocabulary from synthetic renders (robots/places/README.md)
+look_w = 0.4          # rad/s, relocalisation turn in place (380 deg: ~17 s)
+look_deg = 380.0
+view_deg = 30.0       # deg between its views (~13 views)
+
 [adapter]
 # Files the robot needs, relative to this file (calib/: the reference unit's, in the repository; the model is not):
 #   model       floor segmentation model (.onnx, input "input" 1x3x192x320, 2 or 3 output channels)

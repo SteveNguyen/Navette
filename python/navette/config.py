@@ -126,6 +126,23 @@ class Glance:
 
 
 @dataclass(frozen=True)
+class Slam:
+    """SLAM shadow mode (navette.runtime.slam_shadow; docs/SLAM.md version 2). Optional table: absent = off.
+    The run builds a map (submaps + keyframe images) and saves it per home; on START with a saved map and an
+    unsure pose (first START, after a handling) the robot first turns in place and relocalises. Shadow: the
+    result is logged and shown, the navigator is not changed."""
+    enabled: bool
+    maps_dir: str        # one map per home: <maps_dir>/<home>.npz (~ expanded)
+    vocab: str           # place vocabulary (navette.slam.places), relative to the config file
+    look_w: float        # rad/s of the relocalisation turn in place
+    look_deg: float      # deg turned by it
+    view_deg: float      # deg between two of its views
+
+
+SLAM_OFF = Slam(False, "~/navette/maps", "", 0.4, 380.0, 30.0)
+
+
+@dataclass(frozen=True)
 class Config:
     path: str
     robot: RobotCfg
@@ -140,6 +157,7 @@ class Config:
     page: Page
     glance: Glance
     adapter: dict
+    slam: Slam = SLAM_OFF
 
     def safety_params(self):
         """Keyword arguments of navette.SafetyParams. The latency is the oldest perception the watchdog lets
@@ -164,7 +182,8 @@ BEHAVIOURS = ("explore", "forward", "teleop")
 _NUMBER = {"float": (int, float), "int": (int,), "str": (str,)}
 # Ranges: every number is finite and >= 0; these are > 0 (a zero would divide, never time out, or stop
 # nothing), and the page port is a port.
-_POSITIVE = {"safety": ("v_max", "decel", "step", "n_speeds"),
+_OPTIONAL = {"slam": Slam}  # tables that may be absent (then: their *_OFF default)
+_POSITIVE = {"safety": ("v_max", "decel", "step", "n_speeds"), "slam": ("look_w", "look_deg", "view_deg"),
              "perception": ("stale_s", "imu_max_age_s", "near_k", "near_n"),
              "camera": ("body_z",), "explore": ("spin_w_min",), "teleop": ("timeout_s",),
              "controller": ("v_max", "w_max", "cmd_hz", "start_timeout_s"),
@@ -208,13 +227,14 @@ def load(path):
     """Read and check a robot config."""
     with open(path, "rb") as f:
         raw = tomllib.load(f)
-    unknown = sorted(set(raw) - set(_SECTIONS) - {"adapter"})
+    unknown = sorted(set(raw) - set(_SECTIONS) - set(_OPTIONAL) - {"adapter"})
     absent = sorted(set(_SECTIONS) - set(raw))
     if unknown or absent:
         raise ValueError(f"{path}: " + "; ".join(
             f"{what} {keys}" for what, keys in (("missing tables", absent), ("unknown tables", unknown)) if keys))
     try:
         parts = {name: _section(name, cls, raw[name]) for name, cls in _SECTIONS.items()}
+        parts.update({name: _section(name, cls, raw[name]) for name, cls in _OPTIONAL.items() if name in raw})
     except ValueError as e:
         raise ValueError(f"{path}: {e}") from None
     if parts["behaviour"].default not in BEHAVIOURS:
@@ -223,4 +243,7 @@ def load(path):
     folder = os.path.dirname(os.path.abspath(path))
     for key in adapter.get("paths", []):  # files of the adapter, relative to the config file
         adapter[key] = os.path.normpath(os.path.join(folder, adapter[key]))
+    if "slam" in parts and parts["slam"].vocab:
+        parts["slam"] = dataclasses.replace(parts["slam"],
+                                            vocab=os.path.normpath(os.path.join(folder, parts["slam"].vocab)))
     return Config(path=os.path.abspath(path), adapter=adapter, **parts)

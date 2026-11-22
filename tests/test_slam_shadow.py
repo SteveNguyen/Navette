@@ -1,0 +1,213 @@
+"""SLAM shadow mode (navette.runtime.slam_shadow): the map of a home across runs, relocalisation at START with
+the turn in place (RelocLook), chunks split by a handling, and the loop with [slam] on. The image voting itself
+is tested in test_slam_places; here it is replaced by its result where a test needs one."""
+import json
+import math
+import os
+import threading
+import time
+
+import numpy as np
+import pytest
+
+pytest.importorskip("cv2")
+
+from navette import config  # noqa: E402
+from navette.runtime import cli, loop, slam_shadow  # noqa: E402
+from navette.runtime import controller as ctl  # noqa: E402
+from navette.runtime.slam_shadow import RelocLook, SlamShadow  # noqa: E402
+from navette.slam import mapstore, places  # noqa: E402
+from navette.slam.metrics import compose, inverse  # noqa: E402
+from navette.testing.fakes import FakeNavigator, FakeRobot, FakeUpFilter, FakeWorld  # noqa: E402
+
+from sim_slam import scenario  # noqa: E402
+from test_runtime_loop import ROBOT_TOML, fake_config  # noqa: E402
+
+
+def slam_cfg(tmp_path, **kw):
+    cfg = config.load(ROBOT_TOML)
+    return cfg.replace("slam", enabled=True, maps_dir=str(tmp_path / "maps"), **kw)
+
+
+@pytest.fixture(scope="module")
+def seq():
+    return scenario(seed=0, odom_kw=dict(scale=0.0, yaw_scale=0.0, bias_deg_min=0.0, noise_s=0.0, noise_th=0.0,
+                                         noise_th0_deg=0.0))
+
+
+def feed(sh, seq, lo=0, hi=None, offset=(0.0, 0.0, 0.0), driving=True):
+    """Frames lo..hi of the scenario into the shadow, their odometry moved by `offset` (another run's odometry
+    frame); no images (the voting is not under test here)."""
+    off = np.asarray(offset, float)
+    for i in range(lo, len(seq) if hi is None else hi):
+        odom = compose(off[None], np.asarray(seq.odom[i], float)[None])[0]
+        sh.step(seq.t[i], tuple(odom), seq.scan(i), seq.cam_h[i], 0.0, None, driving)
+
+
+def test_slam_table_is_optional_and_the_cli_switch(tmp_path):
+    cfg = config.load(ROBOT_TOML)
+    assert not cfg.slam.enabled and cfg.slam.vocab.endswith("orb_vocab_k1000.npz") and os.path.isabs(cfg.slam.vocab)
+    text = open(ROBOT_TOML).read()
+    i, j = text.index("[slam]"), text.index("[adapter]")
+    p = tmp_path / "noslam.toml"
+    p.write_text(text[:i] + text[j:])
+    p2 = tmp_path / "calib"
+    p2.symlink_to(ROBOT_TOML.parent / "calib")
+    assert config.load(str(p)).slam == config.SLAM_OFF
+    args = cli.build_parser().parse_args(["--robot", str(p), "--out", "o", "--slam"])
+    with pytest.raises(SystemExit, match="no \\[slam\\]"):
+        cli.load_config(args)
+    args = cli.build_parser().parse_args(["--robot", str(ROBOT_TOML), "--out", "o", "--slam", "--home", "flat-2"])
+    assert cli.load_config(args).slam.enabled and args.home == "flat-2"
+
+
+def test_first_run_makes_the_map_second_relocalises_and_merges(tmp_path, seq, monkeypatch):
+    cfg = slam_cfg(tmp_path)
+    a = SlamShadow(cfg, "flat", "run1", log=lambda m: None)
+    assert not a.needs_reloc() and a.chunk.T == (0.0, 0.0, 0.0)   # no map: this run's frame is the map's
+    feed(a, seq)
+    paths = a.save()
+    assert paths == [str(tmp_path / "maps" / "flat.npz")]
+    m1 = mapstore.load(paths[0], a.vocab)
+    assert len(m1.submaps) > 5 and m1.meta["runs"] == ["run1"]
+
+    # run 2: its odometry frame is another one (started elsewhere): map <- odom2 = T
+    T = np.array([1.5, -0.4, math.radians(30)])
+    b = SlamShadow(cfg, "flat", "run2", log=lambda m: None)
+    assert b.needs_reloc() and len(b.saved.submaps) == len(m1.submaps)
+    odom2 = inverse(T[None])[0]   # odom2 pose of the map's origin... any anchor will do:
+    anchor = compose(inverse(T[None]), np.array([[1.1, 2.0, 0.0]]))[0]  # the scenario's start, in odom2
+    b.begin_look(anchor)
+    feed(b, seq, 0, 40, offset=inverse(T[None])[0])
+    truth = compose(T[None], anchor[None])[0]   # = (1.1, 2.0, 0): the anchor in the map
+    monkeypatch.setattr(places, "relocalise_views",
+                        lambda *a, **k: places.PlaceResult(True, "ok", tuple(truth), votes=6, cluster=6))
+    r = b.end_look()
+    assert r.accepted and not b.needs_reloc() and b.status.startswith("relocalised")
+    assert np.allclose(b.chunk.T, T, atol=1e-9)
+    feed(b, seq, 40, 200, offset=odom2)
+    b.save()
+    m2 = mapstore.load(str(tmp_path / "maps" / "flat.npz"), b.vocab)
+    assert len(m2.submaps) > len(m1.submaps) and m2.meta["runs"] == ["run1", "run2"]
+    # run 2's submaps land on run 1's: same anchors (the same frames of the scenario) in the map frame
+    new = m2.poses[len(m1.submaps):]
+    assert np.allclose(new[0][:2], m1.poses[0][:2], atol=1e-6)
+
+
+def test_not_relocalised_is_saved_apart(tmp_path, seq, monkeypatch):
+    cfg = slam_cfg(tmp_path)
+    a = SlamShadow(cfg, "flat", "run1", log=lambda m: None)
+    feed(a, seq, 0, 200)
+    a.save()
+    b = SlamShadow(cfg, "flat", "run2", log=lambda m: None)
+    b.begin_look((0.0, 0.0, 0.0))
+    monkeypatch.setattr(places, "relocalise_views",
+                        lambda *a, **k: places.PlaceResult(False, "1 agreeing views < 4", votes=1, cluster=1))
+    b.end_look()
+    assert b.needs_reloc() and b.status.startswith("not relocalised")
+    feed(b, seq, 0, 100)
+    written = b.save()
+    assert len(written) == 1 and ".unmerged-" in written[0]
+    assert len(mapstore.load(str(tmp_path / "maps" / "flat.npz"), b.vocab).submaps) == \
+        len(mapstore.load(str(tmp_path / "maps" / "flat.npz"), a.vocab).submaps)   # the home map untouched
+
+
+def lift_samples(t0, dur=4.0, g=9.742, hz=100.0):
+    return [(t, (0, 0, 0), (0.0, 0.0, g + 2.0 * math.sin(2 * math.pi * (t - t0) / dur * 2)))
+            for t in np.arange(t0, t0 + dur, 1 / hz)]
+
+
+def test_a_handling_starts_a_new_chunk_to_relocalise(tmp_path, seq):
+    cfg = slam_cfg(tmp_path)
+    a = SlamShadow(cfg, "flat", "run1", log=lambda m: None)
+    a.add_imu([(t, (0, 0, 0), (0.0, 0.0, 9.742)) for t in np.arange(0.0, 10.0, 0.01)])
+    feed(a, seq, 0, 150)
+    assert not a.needs_reloc()
+    a.add_imu(lift_samples(20.0))
+    a.add_imu([(t, (0, 0, 0), (0.0, 0.0, 9.742)) for t in np.arange(24.0, 30.0, 0.01)])
+    assert a.needs_reloc() and len(a.chunks) == 2 and a.ref is not None   # the first chunk is the reference
+    feed(a, seq, 150, 250)
+    written = a.save()   # chunk 1 (T known) is the map, chunk 2 apart
+    assert any(p.endswith("flat.npz") for p in written) and any(".unmerged-" in p for p in written)
+
+
+class Nav:
+    def __init__(self):
+        self.steps, self.observed = 0, 0
+
+    def step(self, *a):
+        self.steps += 1
+        return loop.NavOut(0.1, 0.0, 0.1, 0.0, "DRIVE", False)
+
+    def observe(self, *a):
+        self.observed += 1
+
+
+def test_reloc_look_turns_then_hands_over(tmp_path):
+    cfg = slam_cfg(tmp_path)
+    driving = [False]
+    calls = []
+
+    class Shadow:
+        def begin_look(self, pose):
+            calls.append(("begin", tuple(pose)))
+
+        def end_look(self):
+            time.sleep(0.2)  # the relocalisation takes time: the wrapper holds meanwhile
+            calls.append(("end",))
+
+    nav = Nav()
+    look = RelocLook(nav, Shadow(), cfg, lambda: driving[0])
+    out = look.step(0.0, 0.1, (0, 0, 0.0), None, 0.3, 0, 0, 0, 0)
+    assert (out.v, out.w, out.state) == (0.0, 0.0, "RELOC") and calls == []    # standing up: hold
+    driving[0] = True
+    th, t, n = 0.3, 1.0, 0
+    while not look.done:
+        out = look.step(t, 0.1, (0, 0, th), None, 0.3, 0, 0, 0, 0)
+        if not look.done:
+            assert out.w == cfg.slam.look_w and out.v == 0.0
+        th += 0.04
+        t += 0.1
+        n += 1
+    assert calls == [("begin", (0, 0, 0.3))]                              # relocalising in its thread
+    out = look.step(t, 0.1, (0, 0, th), None, 0.3, 0, 0, 0, 0)
+    assert (out.v, out.w, out.state) == (0.0, 0.0, "RELOC") and nav.steps == 0   # holds, outputs keep coming
+    look.worker.join(2)
+    assert calls[-1] == ("end",)
+    assert abs(n * 0.04 - math.radians(cfg.slam.look_deg)) < 0.1 and nav.observed >= n - 1 and nav.steps == 0
+    look.step(t, 0.1, (0, 0, th), None, 0.3, 0, 0, 0, 0)
+    assert nav.steps == 1                                                  # the navigator drives now
+
+
+def test_the_loop_with_slam_on_saves_a_map(tmp_path):
+    """loop.run on the fake robot with a SlamShadow: START, drive, STOP, exit -> a home map."""
+    cfg = fake_config().replace("slam", enabled=True, maps_dir=str(tmp_path / "maps"))
+    world = FakeWorld(wall_x=3.0)
+    robot, navs, logs, ctrls = FakeRobot(world), [], [], []
+    sh = SlamShadow(cfg, "flat", "run", log=logs.append)
+    stop = threading.Event()
+    out = tmp_path / "run"
+    out.mkdir()
+
+    def make_navigator(odometry):
+        navs.append(FakeNavigator(odometry, v=0.3, stop_m=1.0))
+        return navs[-1]
+
+    th = threading.Thread(target=loop.run, daemon=True, args=(robot, cfg, str(out), stop, make_navigator, FakeUpFilter),
+                          kwargs={"on_controller": ctrls.append, "log": logs.append, "slam": sh})
+    th.start()
+    t_end = time.monotonic() + 5
+    while not (ctrls and navs and navs[0].steps):
+        assert time.monotonic() < t_end, logs
+        time.sleep(0.01)
+    ctrls[0].start()
+    t_end = time.monotonic() + 20
+    while not (ctrls[0].state == ctl.DRIVING and world.x > 1.0):
+        assert time.monotonic() < t_end and th.is_alive(), logs
+        time.sleep(0.02)
+    stop.set()
+    th.join(8)
+    assert not th.is_alive()
+    assert os.path.exists(tmp_path / "maps" / "flat.npz"), logs
+    assert sum(c.frames for c in sh.chunks) > 10 and any("slam: saved" in m for m in logs)
+    assert json.load(open(out / "meta.json"))["args"]["behaviour"]

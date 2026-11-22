@@ -254,7 +254,7 @@ def write_meta(out_dir, meta):
 
 def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_up_filter, behaviour=None,
         forward_v=None, dry_run=False, web_app=None, on_controller=None, log=print, session=None, on_joystick=None,
-        keyframes=None):
+        keyframes=None, slam=None):
     """The robot loop until stop_event.
 
     robot: navette.interfaces.Robot (already open). out_dir: the run folder (exists).
@@ -268,7 +268,9 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
     session: a recording session's name, stored in meta.json ("session") for the dataset import.
     keyframes: a navette.runtime.keyframes.KeyframeSelector, or None (the adapter saves every frame). Asked at
     every navigation step while the controller is DRIVING (not the glance's frames); the frames it keeps go to
-    camera.save(frame), which a camera opened for keyframes has."""
+    camera.save(frame), which a camera opened for keyframes has.
+    slam: a navette.runtime.slam_shadow.SlamShadow (config [slam] on), or None: fed every navigation step and the
+    IMU samples; a START with an unsure pose turns in place first (RelocLook); the map is saved at exit."""
     camera, imu, base = robot.camera, robot.imu, robot.base
     fs = free_space(camera)
     behaviour = behaviour or cfg.behaviour.default
@@ -347,7 +349,11 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
             wait_ms, w0 = (w1 - w0) * 1e3 - in_read, None
             t = frame.t
             w2 = time.perf_counter()
-            up.add(imu.read())
+            samples = imu.read()
+            up.add(samples)
+            if slam is not None:
+                slam.add_imu(samples)
+                slam.set_moving(ctrl.state != ctl.IDLE, frame.t)
             status.imu = imu.name
             w3 = time.perf_counter()
             status.frames = frame.index + 1
@@ -367,6 +373,10 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
             if ctrl.run != nav_run:  # START: a new exploration from here, with an empty map
                 nav, nav_run, t_prev = make_navigator(odometry), ctrl.run, None
                 glance_pending = glance is not None  # the map is empty: look at the blind zone before moving
+                if slam is not None and slam.needs_reloc():  # first, turn in place and relocalise
+                    from navette.runtime.slam_shadow import RelocLook
+
+                    nav = RelocLook(nav, slam, cfg, lambda: ctrl.state == ctl.DRIVING, log)
             if glance_pending:
                 # hold until the base is ready (STARTING -> DRIVING: a stand-up moves the camera a lot), then glance
                 if ctrl.state == ctl.DRIVING and glance.begin(t, pose, force=True):
@@ -423,6 +433,9 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
                                       ((c1 - c0) * 1e3, (c2 - c1) * 1e3, (c3 - c2) * 1e3))
                              + [ctrl.state, nav_run, f"{v_prev:.4f}", imu.name, f"{lat_ms:.1f}"] + ms_tail
                              + [f"{preview_ms:.1f}"] + attitude_row(up_c))
+            if slam is not None:
+                slam.step(t, loc.pose(), scan, cam_h, cam_heading, _gray(frame.image),
+                          ctrl.state == ctl.DRIVING and out.state != "RELOC")
             # keyframes only while the base drives: before START, after a STOP or a fault the robot may be
             # carried (odometry moves, the camera looks anywhere)
             if keyframes is not None and ctrl.state == ctl.DRIVING and keyframes.want(t, pose):
@@ -434,7 +447,7 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
             status.nav_state = out.state
             status.v_req, status.w_req, status.v_ok, status.w_ok = out.v_req, out.w_req, out.v, out.w
             status.cam_h, status.pitch = round(cam_h, 3), round(pitch, 1)
-            status.message = "DRY RUN" if dry_run else ""
+            status.message = ("DRY RUN " if dry_run else "") + (slam.status if slam is not None else "")
             preview_ms = 0.0
             if preview is not None and frame.image is not None and t - t_preview > cfg.page.preview_s:
                 t_preview = t
@@ -455,11 +468,25 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
         threads_stop.set()
         for f in files:
             f.close()
+        if slam is not None:
+            try:
+                slam.save()
+            except Exception as e:  # never lose the run's other files over the map
+                log(f"slam: map not saved: {e!r}")
         meta.update(frames=status.frames, steps=n_steps, robot=robot.meta())
         if keyframes is not None:
             meta["keyframes"] = keyframes.n
         write_meta(out_dir, meta)
         log(f"run folder {out_dir}: {status.frames} frames, {n_steps} steps, IMU {imu.name}")
+
+
+def _gray(image):
+    """Grayscale of a BGR frame image for the place features, or None."""
+    if image is None:
+        return None
+    import cv2
+
+    return cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
 
 
 def _preview_or_none(log):
