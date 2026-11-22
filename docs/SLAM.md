@@ -237,6 +237,14 @@ Facts (2026-11-22, offline):
   sitting" is easy to detect; whether it moved, and where to, is not (a nudge and a carry look alike over a few
   seconds): that is relocalisation's job. Runs A and C had no handling inside their recordings (the carries
   happened between runs, with no program running).
+- Lift test run navette-20261122-115336 (program running, never started, base sitting; the operator did 3
+  nudges on the floor, 10 lifts: 3 put back in place, 3 within the room, 2 room changes and back, then knocks).
+  Per event, head |accel| - g (0.25 s mean) / base tilt change from its rest / duration: lifts 1.26-2.82 m/s2 /
+  5-27 deg / 4.2-6 s; nudges 0.11-0.17 / 0.5-1.6 deg / < 1 s; knocks 0.19, 1.44, 0.49 / 1.2, 6.2, 7.7 deg;
+  rest (99.9th percentile) 0.05 / 0.6 deg. "|a| - g > ~0.8 m/s2 or tilt change > 4 deg" takes all 10 lifts and
+  no nudge or rest; one knock (wheels spun to 12 rad/s) takes it too: accepted, a false alarm only costs the
+  relocalisation check at the next START. Nudges move the robot a few cm and turn it (gyro up to 1.9 rad/s):
+  the base's odometry follows them (wheels and gyro), no detection needed.
 
 Design:
 1. Lift / handling detection (adapter side, any state): head gyro norm or base |gz| above ~0.5 rad/s, or head
