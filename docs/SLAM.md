@@ -219,3 +219,49 @@ Roadmap:
    `runtime/localization.py`, grid `replay()` on corrections; CPU measured on the CM4.
 Later, optional: corridor constraints (use a match's well-constrained directions only), marginal covariances
 from the pose graph for the search windows, visual corrections.
+
+## Version 2: persistent maps and relocalisation, including a lifted robot
+
+Requirements (2026-11-22): (1) never less precise than today (odometry with the base gyro heading: little drift);
+(2) persistent maps, one per home; (3) relocalisation at start, when lost, and after the robot was lifted and put
+down elsewhere by hand (a very common case: users carry it between rooms).
+
+Facts (2026-11-22, offline):
+- Precision baseline: run A (explore, 593 s, 17.1 m, v10a floor model, no 360 deg looks): the occupancy grid
+  from odometry poses is clean (single walls, no visible drift); the version 1 front end tried 6 matches, accepted
+  none (scores 0.14-0.64, ill-conditioned or < 50 % overlap), correction 0. Within a run, SLAM has little to fix.
+- Lifted robot, run navette-20261119-191004 (the robot handled while the base sat idle, three times: ~372-385 s,
+  ~515-520 s, ~598 s): every time, at once, the base yaw rate |gz| 2-3 rad/s and the head gyro 1.5-3 rad/s
+  (both ~0 at rest), the head accelerometer norm std 0.6-1.1 m/s2 (~0.02 at rest), base tilt wobble; the base
+  state stays Stopped, the wheels barely turn, the base's ax / az fields read ~0 (not usable). So "handled while
+  sitting" is easy to detect; whether it moved, and where to, is not (a nudge and a carry look alike over a few
+  seconds): that is relocalisation's job. Runs A and C had no handling inside their recordings (the carries
+  happened between runs, with no program running).
+
+Design:
+1. Lift / handling detection (adapter side, any state): head gyro norm or base |gz| above ~0.5 rad/s, or head
+   accel norm std above ~0.3 m/s2, over 0.5 s, while the base is not balancing; while balancing, a lift ends the
+   session anyway (the base's own events). On detection: freeze the pose (the odometry integrates nonsense while
+   carried) and mark the localisation unsure. Thresholds from more recordings (robot test below).
+2. Persistent map: the submaps (their keyframe scans in the submap frame), their corrected poses and the pose
+   graph's edges, saved at the end of each run and on every accepted correction (crash-safe), one map per home
+   in the robot's data folder (a few MB). Loaded at start.
+3. Relocalisation, on START when the pose is unsure (first start with a saved map, after a handling, after a
+   failed match): a full 360 deg look in place (the explorer's look360 spin); its submap is matched first near
+   the last pose (fast: the nudge case), else globally (all positions of the map's free space, all headings,
+   coarse-to-fine like the correlative matcher); accepted only if the best score is high and clearly above the
+   second-best distinct candidate (ratio test: similar rooms, symmetric corridors). Accepted: the run continues
+   in the saved map's frame.
+4. Not relocalised: a new submap chain in its own frame (the run explores as today, on odometry); every new
+   submap is also tried against the saved map; on a confident match the two chains are joined by one edge and
+   the graph optimised (multi-session mapping, as RTAB-Map / Cartographer). Unjoined chains are kept, never
+   forced together.
+5. Precision guard: corrections only from accepted matches, through the robust pose graph; every recorded run
+   is a regression test (map consistency numbers not worse than odometry's); simulated kidnaps (a run's spin
+   submap matched globally against the map of the rest of the run, truth = its odometry pose) measure the
+   relocalisation success and false-match rates offline.
+
+Order: offline kidnap tests on recorded runs (global matcher + ratio test), map save / load, lift detection
+(adapter), runtime integration behind a flag (default off); then robot tests, each with a go: deliberate lifts
+at known spots (signatures, thresholds), runs with 360 deg looks, relocalisation after a carry between rooms,
+AprilTag ground truth for precision.
