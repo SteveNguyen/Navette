@@ -21,7 +21,7 @@ from navette.slam import mapstore
 from navette.slam.data import Sequence
 from navette.slam.frontend import SlamFrontEnd
 from navette.slam.metrics import wrap
-from navette.slam.places import PlaceDB, PlaceParams, Vocabulary, orb_features
+from navette.slam.places import FloorCamera, PlaceDB, PlaceParams, Vocabulary, orb_features
 from navette.slam.reloc import map_layers, relocalise
 
 DB_MOVE_M, DB_TURN_DEG = 0.3, 15.0  # keyframe images: as --record keyframes, a little denser
@@ -47,7 +47,7 @@ def gray(path):
     return cv2.imread(path, cv2.IMREAD_GRAYSCALE)
 
 
-def evaluate(run_dir, seq, vocab, pp, gap_s, neg_m, n_views, maps_dir=None, log=print):
+def evaluate(run_dir, seq, vocab, pp, gap_s, neg_m, n_views, maps_dir=None, log=print, camera=None):
     """Counts {pos, pos_ok, pos_wrong, neg, neg_false}, errors [(m, deg)] and timings of one run."""
     paths = frame_paths(run_dir, seq)
     fe = SlamFrontEnd(loops=False)
@@ -96,7 +96,7 @@ def evaluate(run_dir, seq, vocab, pp, gap_s, neg_m, n_views, maps_dir=None, log=
                 continue
             pts, obs = map_layers(refs, [anc[s.index] for s in refs])
             t0 = time.perf_counter()
-            r = relocalise(db, views, pts, obs, q.points, pp, mask=mask)
+            r = relocalise(db, views, pts, obs, q.points, pp, mask=mask, camera=camera)
             times.append(time.perf_counter() - t0)
             out[case] += 1
             pl = r.places
@@ -125,6 +125,7 @@ def main(argv=None):
     ap.add_argument("--min-votes", type=int, default=PlaceParams.min_votes)
     ap.add_argument("--gap", type=float, default=20.0, help="s: map parts this close in time to the look are left out")
     ap.add_argument("--neg", type=float, default=1.5, help="m: radius removed for the negative case")
+    ap.add_argument("--calib", help="camera calibration (robots/calib/calib.json): votes use the floor relative pose")
     ap.add_argument("runs", nargs="+", help="RUN_DIR=SEQUENCE.npz")
     a = ap.parse_args(argv)
     if a.maps:
@@ -133,7 +134,8 @@ def main(argv=None):
     tot, errs, times = {}, [], []
     for pair in a.runs:
         run_dir, npz = pair.split("=", 1)
-        o, e, t = evaluate(run_dir, Sequence.load(npz), vocab, pp, a.gap, a.neg, a.views, a.maps)
+        o, e, t = evaluate(run_dir, Sequence.load(npz), vocab, pp, a.gap, a.neg, a.views, a.maps,
+                           camera=FloorCamera.from_calib(a.calib) if a.calib else None)
         tot = {k: tot.get(k, 0) + v for k, v in o.items()}
         errs += e
         times += t

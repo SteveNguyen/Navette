@@ -293,10 +293,21 @@ Implemented (offline, not in the runtime): navette.slam.places (vocabulary, Plac
 navette.slam.reloc (images then local scan refinement), navette.slam.mapstore (map file: submaps, poses,
 keyframe images; atomic write), navette.slam.reloc_eval (the test above on any recorded runs), tests.
 
-Next: each vote's relative pose from the two views (essential matrix with the calibrated lens, scale from the
-known camera height over the floor) instead of "the robot is at the keyframe's position": fixes the 1.6 m false
-case, sharpens the 0.2-0.5 m errors, and the essential matrix is a stricter check than the fundamental matrix on
-repetitive textures (tiles); then lift detection, runtime integration behind a flag, robot tests.
+Relative pose of a vote (instead of "the robot is at the keyframe"), offline on 562 revisit pairs of 5 runs
+(query and its best verified keyframe; truth = odometry):
+- Floor homography (matches below the horizon; decomposed with the floor's known normal, pitch 15 deg, and the
+  camera height: metric; places.floor_relpose): solved with >= 30 inliers only when the cameras are < 0.3 m
+  apart (222 pairs; farther, a low camera sees too little common floor); there, heading error median 1.3 deg
+  (9.3 "same heading"), position median 0.05 m / p90 0.12 m. Used in the votes (FloorCamera): 4 of 11 looks,
+  error median 0.18 -> 0.13 m, 3.6 -> 3.0 deg, max 0.26 -> 0.18 m; the 1.6 m false case (min_votes 3) is a far
+  pair: not fixed.
+- Essential matrix (all matches) on the far pairs (0.3-2.5 m, 56 with >= 30 inliers): heading error median 3.2
+  deg (10.0 "same heading"), but the bearing from the keyframe to the query camera median 9 deg, p90 45 deg
+  (includes the odometry's own error between the visits). Intersecting the bearings of several votes would give
+  the far position, with outlier rejection: to retry with the look360 runs (many more looks). Not used yet.
+
+Next: robot runs with look360 (more and real 380 deg looks) to re-measure; lift detection; runtime integration
+behind a flag; robot tests.
 
 Order: offline kidnap tests on recorded runs (global matcher + ratio test), map save / load, lift detection
 (adapter), runtime integration behind a flag (default off); then robot tests, each with a go: deliberate lifts

@@ -9,8 +9,8 @@ cv2 = pytest.importorskip("cv2")
 
 from navette.slam import mapstore  # noqa: E402
 from navette.slam.frontend import Submap  # noqa: E402
-from navette.slam.places import (PlaceDB, PlaceParams, Vocabulary, cluster_votes, orb_features,  # noqa: E402
-                                 relocalise_views, train_vocabulary, verify)
+from navette.slam.places import (FloorCamera, PlaceDB, PlaceParams, Vocabulary, cluster_votes,  # noqa: E402
+                                 floor_relpose, orb_features, relocalise_views, train_vocabulary, verify)
 from navette.slam.reloc import local, map_layers, relocalise  # noqa: E402
 
 
@@ -180,3 +180,35 @@ def test_map_file_round_trip(tmp_path, db, vocab):
         mapstore.load(path, Vocabulary(vocab.words[:10]))
     pts, obs = map_layers(m.submaps, m.poses)
     assert len(pts) == sum(len(s.points) for s in subs)
+
+
+def project(points, cam_pose, h, pitch, K):
+    """Pixels of world points (x fwd, y left, z up) in a camera at (x, y, yaw) and height h, pitched down."""
+    x, y, yaw = cam_pose
+    c, s = math.cos(yaw), math.sin(yaw)
+    d = points - (x, y, h)
+    lv = np.column_stack([c * d[:, 0] + s * d[:, 1], -s * d[:, 0] + c * d[:, 1], d[:, 2]])  # level frame
+    right, down = np.array([0, -1.0, 0]), np.array([-math.sin(pitch), 0, -math.cos(pitch)])
+    fwd = np.array([math.cos(pitch), 0, -math.sin(pitch)])
+    cam = np.column_stack([lv @ right, lv @ down, lv @ fwd])
+    uv = (K @ (cam / cam[:, 2:3]).T).T[:, :2]
+    return uv, cam[:, 2]
+
+
+def test_floor_relpose_recovers_a_metric_motion():
+    """Floor points seen by two cameras 0.27 m high, pitched 15 deg down; the second 0.22 m ahead, 0.08 m to the
+    left, turned 9 deg left. Descriptors: one random 32-byte code per point (exact matches)."""
+    rng = np.random.default_rng(3)
+    K = np.array([[400.0, 0, 320], [0, 400.0, 180], [0, 0, 1]])
+    cam = FloorCamera(K, np.zeros(5), 640, pitch_deg=15.0, height_m=0.27, min_inliers=30)
+    pts = np.column_stack([rng.uniform(0.4, 2.5, 300), rng.uniform(-1.0, 1.0, 300), np.zeros(300)])
+    a, za = project(pts, (0.0, 0.0, 0.0), 0.27, math.radians(15), K)
+    b, zb = project(pts, (0.22, 0.08, math.radians(9)), 0.27, math.radians(15), K)
+    inside = [(u[:, 0] > 0) & (u[:, 0] < 640) & (u[:, 1] > 0) & (u[:, 1] < 360) for u in (a, b)]
+    ok = (za > 0) & (zb > 0) & inside[0] & inside[1]
+    desc = rng.integers(0, 256, (len(pts), 32), dtype=np.uint8)
+    r = floor_relpose(a[ok].astype(np.float32), desc[ok], b[ok].astype(np.float32), desc[ok], cam)
+    assert r is not None and r[3] >= 100
+    fw, lf, yaw, _ = r
+    assert abs(fw - 0.22) < 0.01 and abs(lf - 0.08) < 0.01 and abs(math.degrees(yaw) - 9) < 0.3
+

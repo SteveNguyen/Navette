@@ -93,12 +93,12 @@ def local(map_points, map_observed, query, guess, params=None):
                        int(r["n"]), int(r["observed"]), math.sqrt(r["xy_eigenvalues"][1]), math.sqrt(cov[2, 2]))
 
 
-def relocalise(db, views, map_points, map_observed, query, place_params=None, params=None, mask=None):
+def relocalise(db, views, map_points, map_observed, query, place_params=None, params=None, mask=None, camera=None):
     """The look (views: places.relocalise_views; query: its spin submap's obstacle points, anchor frame) in the
     map: accepted from the images, refined by local() when that passes its checks."""
     from navette.slam.places import relocalise_views
 
-    pl = relocalise_views(db, views, place_params, mask)
+    pl = relocalise_views(db, views, place_params, mask, camera)
     if not pl.accepted:
         return RelocResult(False, f"images: {pl.reason}", places=pl)
     out = RelocResult(True, "ok", pl.pose, "images", places=pl)

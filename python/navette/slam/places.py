@@ -207,9 +207,67 @@ def cluster_votes(votes, p=None):
     return best, second
 
 
-def relocalise_views(db, views, p=None, mask=None):
+@dataclass
+class FloorCamera:
+    """What floor_relpose needs of the camera: calibration K, D at calib_width px wide (images may be smaller:
+    their pixels are scaled), pitch (deg, down +) and height (m) over the floor at the navigation pose."""
+    K: np.ndarray
+    D: np.ndarray
+    calib_width: int
+    pitch_deg: float = 15.0
+    height_m: float = 0.273
+    min_inliers: int = 30          # floor homography inliers to use the relative pose
+    ransac_px: float = 2.5
+
+    @classmethod
+    def from_calib(cls, path, **kw):
+        import json
+
+        c = json.load(open(path))
+        return cls(np.array(c["K"], float), np.array(c["D"], float), int(c["image_resolution"][0]), **kw)
+
+
+def floor_relpose(kp1, d1, kp2, d2, cam, image_width=640, ratio=0.8):
+    """Pose of camera 2 relative to camera 1 from the FLOOR plane seen in both (homography of the matches below
+    the horizon, decomposed with the floor's known normal and the camera height: metric). Returns (forward m,
+    left m, yaw rad (left +), inliers) in camera 1's level frame, or None. Offline (562 revisit pairs of 5 runs):
+    solved with >= 30 inliers only when the cameras are < 0.3 m apart (farther, too little common floor for a
+    low camera); there, heading error median 1.3 deg (9.3 assuming the same heading), position 0.05 m."""
+    import cv2
+
+    if len(d1) < 12 or len(d2) < 12:
+        return None
+    m = cv2.BFMatcher(cv2.NORM_HAMMING).knnMatch(d1, d2, k=2)
+    good = [a for a, b in (x for x in m if len(x) == 2) if a.distance < ratio * b.distance]
+    if len(good) < 12:
+        return None
+    sc = cam.calib_width / image_width
+
+    def norm(px):
+        return cv2.undistortPoints((np.asarray(px, np.float64) * sc).reshape(-1, 1, 2), cam.K, cam.D).reshape(-1, 2)
+
+    n1, n2 = norm([kp1[g.queryIdx] for g in good]), norm([kp2[g.trainIdx] for g in good])
+    p = math.radians(cam.pitch_deg)
+    below = (n1[:, 1] > -math.tan(p) + 0.05) & (n2[:, 1] > -math.tan(p) + 0.05)  # below both horizons
+    if below.sum() < 12:
+        return None
+    H, inl = cv2.findHomography(n1[below], n2[below], cv2.RANSAC, cam.ransac_px / (cam.K[0, 0] / sc))
+    if H is None or inl.sum() < 12:
+        return None
+    _, Rs, ts, ns = cv2.decomposeHomographyMat(H, np.eye(3))
+    right, fwd, down = np.array([1.0, 0, 0]), np.array([0, -math.sin(p), math.cos(p)]), np.array([0, math.cos(p), math.sin(p)])
+    k = max(range(len(ns)), key=lambda i: float(ns[i].ravel() @ down))
+    if float(ns[k].ravel() @ down) < 0.9:  # no solution with the floor's normal
+        return None
+    R, t = Rs[k], ts[k].ravel() * cam.height_m
+    c2, f2 = -R.T @ t, R.T @ np.array([0.0, 0.0, 1.0])  # camera 2's centre and axis in camera 1's frame
+    return float(c2 @ fwd), float(-(c2 @ right)), math.atan2(-(f2 @ right), f2 @ fwd), int(inl.sum())
+
+
+def relocalise_views(db, views, p=None, mask=None, camera=None):
     """views: [(keypoints, descriptors, camera heading relative to the look's anchor (rad))]. The anchor pose in
-    the map frame (see the module docstring), or not accepted."""
+    the map frame (see the module docstring), or not accepted. camera (FloorCamera): a vote whose floor relative
+    pose solves (>= camera.min_inliers) puts the camera there instead of at the keyframe's."""
     p = p or PlaceParams()
     votes = []
     for kp, desc, rel in views:
@@ -218,6 +276,12 @@ def relocalise_views(db, views, p=None, mask=None):
             continue
         e, n = cands[0]
         x, y, cam = db.poses[e]
+        if camera is not None:
+            r = floor_relpose(db.kps[e], db.descs[e], kp, desc, camera)
+            if r is not None and r[3] >= camera.min_inliers:
+                fw, lf, yaw, _ = r
+                x, y, cam = (x + fw * math.cos(cam) - lf * math.sin(cam), y + fw * math.sin(cam) + lf * math.cos(cam),
+                             cam + yaw)
         votes.append((x, y, wrap(cam - rel), float(n), e))
     best, second = cluster_votes(votes, p)
     res = PlaceResult(False, "", votes=len(votes), cluster=len(best), second=second,
