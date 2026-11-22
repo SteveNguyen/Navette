@@ -374,6 +374,20 @@ retry while driving (every 2 m, the last 12 keyframes placed by odometry; offlin
 29 right, 0 wrong, 0 false of 24 unmapped). Replayed against the rebuilt map, START 2 (live: 5 views with the
 polluted map) finds 1 view: its live success leaned on the misplaced chunks' images.
 
+Robot tests 2026-11-22 night (runs 183912, 195110, 210211; map rebuilt, page map picture):
+- corridor STARTs: placed by the images (5-6 views, up to 12 deg off), refined to the true start every time
+  (whole-chunk check: share of its points within 5 cm of the map's, 46 % at the vote -> 83 % refined).
+- living room (map from a daylight run, tests in the evening): the looks fail (1-3 views); retries while driving
+  placed it twice. Run 195110: the refinement rotated it 7 deg the wrong way (whole-chunk check: best ~50 deg,
+  vote 52, refined 45): a retry's look-only and +1 m fits shared ~85 % of their points and agreed anyway; the
+  stacked submaps also over-weighted the walls seen most. Fixed (85ae1c3): one point per 5 cm cell per fit; a
+  retry's two fits are the two halves of its stretch (replayed: the 7 deg case is rejected, the vote kept). Run
+  210211 with the fix: retry -145 deg, refined -133 (best ~-137; 66 % -> 72 % within 5 cm): merged.
+- tried and set aside: a denser map (0.3 m / 15 deg) with floor-free features: offline within noise (15 / 29 looks,
+  13 / 29 retries vs 14, 11), end to end one look gained, one lost; the living room still not found.
+- open: both half-fits under-rotate in the living room (38-45 deg vs ~50); map load 20-55 s at startup; image
+  recall from new viewpoints / other light; base "event deadman" stops (twice).
+
 Order: offline kidnap tests on recorded runs (global matcher + ratio test), map save / load, lift detection
 (adapter), runtime integration behind a flag (default off); then robot tests, each with a go: deliberate lifts
 at known spots (signatures, thresholds), runs with 360 deg looks, relocalisation after a carry between rooms,
