@@ -140,6 +140,34 @@ def test_an_accepted_vote_is_refined_by_the_floor_scan_after_a_metre(tmp_path, s
     assert r["used"] and r["look_submaps"] >= 1 and r["driven_submaps"] > r["look_submaps"]
 
 
+def test_only_confirmed_chunks_are_merged(tmp_path, seq, monkeypatch):
+    """A chunk placed by its image vote alone (the scan refinement not trusted) guides the run but is saved apart
+    with its T; a refined one is merged (robot test 2026-11-22: vote-only chunks doubled the map's walls)."""
+    cfg = slam_cfg(tmp_path)
+    a = SlamShadow(cfg, "flat", "run1", log=lambda m: None)
+    feed(a, seq)
+    a.save()
+    n1 = len(mapstore.load(str(tmp_path / "maps" / "flat.npz")).submaps)
+    s0, s1 = seq.meta["spins"][0]
+    monkeypatch.setattr(places, "relocalise_views", lambda *a, **k: places.PlaceResult(
+        True, "ok", tuple(seq.odom[s0]), votes=6, cluster=6, entries=[], all_votes=[]))
+    for trusted in (False, True):
+        monkeypatch.setattr(slam_shadow, "refine_agree", lambda *a, ok=trusted: (ok, "ok" if ok else "disagree"))
+        b = SlamShadow(cfg, "flat", "run2", log=lambda m: None)
+        b.begin_look(tuple(seq.odom[s0]))
+        feed(b, seq, s0, s1)
+        b.end_look()
+        feed(b, seq, s1, s1 + 150)
+        assert b.chunk.refine is None and b.chunk.T is not None and b.chunk.confirmed == trusted
+        written = b.save()
+        n = len(mapstore.load(str(tmp_path / "maps" / "flat.npz")).submaps)
+        if trusted:
+            assert n > n1 and str(tmp_path / "maps" / "flat.npz") in written
+        else:
+            assert n == n1 and len(written) == 1 and ".unmerged-" in written[0]
+            assert mapstore.load(written[0]).meta["T"] is not None
+
+
 def test_not_relocalised_is_saved_apart(tmp_path, seq, monkeypatch):
     cfg = slam_cfg(tmp_path)
     a = SlamShadow(cfg, "flat", "run1", log=lambda m: None)

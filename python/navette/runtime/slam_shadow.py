@@ -10,8 +10,13 @@ no map yet (its odometry frame becomes the map frame).
 
 The reference to relocalise against: the saved map of the home and every chunk of this run whose place is known
 (moved by its T), built when a look ends (robot test 2026-11-22: with only the first chunk, places explored after
-a relocalisation could not be found again). On exit (save): chunks with a T are merged into the home map (their submaps and keyframe images
-moved by T); the others are saved apart (<home>.unmerged-<date>.npz) for later analysis, never forced in.
+a relocalisation could not be found again). On exit (save): CONFIRMED chunks are merged into the home map (their
+submaps and keyframe images moved by T); the others are saved apart (<home>.unmerged-<date>.npz, T in the meta)
+for later analysis, never forced in. Confirmed: the first chunk of a new home, or a chunk whose image vote the
+floor scan refined (refine_agree). Robot test 2026-11-22: two chunks placed by their image votes alone (0.3-0.6 m,
+up to ~18 deg off) were merged; the map then had doubled walls, later scan fits slid on them and a look in the
+doubled room found 1 agreeing view. The floor-scan reference (refinement) holds confirmed chunks only; the image
+reference keeps every placed chunk (within the run, a vote's error is tolerable for finding a place again).
 
 Refinement (refine_agree): an accepted image vote (~0.3 m, up to ~18 deg off) gives the chunk its T at once; once
 the robot has driven REFINE_M after the look, the floor scan of the look alone and of the look + that drive are
@@ -95,6 +100,7 @@ class Chunk:
         self.db = PlaceDB(vocab)
         self.last_kf = None    # (t, x, y, camera heading) of the last place keyframe
         self.T = None          # map <- odom of this chunk, once known
+        self.confirmed = False  # T exact enough to merge (see the module docstring)
         self.frames = 0
         self.cum = []          # odometry distance driven at each frame (fe's frame indices)
         self.last_odom = None
@@ -151,6 +157,7 @@ class SlamShadow:
         self.chunks = [Chunk(self.vocab)]
         if self.saved is None:
             self.chunks[0].T = (0.0, 0.0, 0.0)  # no map yet: this chunk's frame is the map frame
+            self.chunks[0].confirmed = True
         self.look = None                 # relocalisation look under way: {anchor, views, last_h}
         self.status = f"map {home}: " + (f"{len(self.saved.submaps)} submaps, {len(self.saved.places)} images"
                                          if self.saved is not None else "new")
@@ -292,6 +299,7 @@ class SlamShadow:
         self._inspect(look, ref, r)
         if r.accepted:
             self.chunk.T = tuple(float(v) for v in compose(np.array([r.pose]), inverse(np.array([look["anchor"]])))[0])
+            self.chunk.confirmed = False
             self.chunk.refine = dict(vote=tuple(float(v) for v in r.pose), anchor=look["anchor"],
                                      start=look["start"], end=self.chunk.frames, look_n=self.looks)
             self.handling.clear()
@@ -379,6 +387,7 @@ class SlamShadow:
         ok, why = refine_agree(vote, a, b)
         if ok:
             c.T = tuple(float(v) for v in compose(np.array([b]), inverse(anchor[None]))[0])
+            c.confirmed = True
             self.status = (f"relocalised, refined: x {b[0]:.2f} y {b[1]:.2f} heading {math.degrees(b[2]):.0f} deg "
                            f"({math.hypot(b[0] - vote[0], b[1] - vote[1]):.2f} m, "
                            f"{abs(math.degrees(wrap(b[2] - vote[2]))):.0f} deg from the images)")
@@ -396,13 +405,13 @@ class SlamShadow:
                           fh, indent=1)
 
     def _scan_reference(self):
-        """(submaps, map poses) to fit in: the saved map's and every earlier chunk's with a known place."""
+        """(submaps, map poses) to fit in: the saved map's and every earlier confirmed chunk's."""
         subs, poses = [], []
         if self.saved is not None:
             subs += list(self.saved.submaps)
             poses += [tuple(p) for p in np.asarray(self.saved.poses, float).reshape(-1, 3)]
         for c in self.chunks[:-1]:
-            if c.T is not None and c.frames:
+            if c.T is not None and c.confirmed and c.frames:
                 c.fe.finish()
                 m = mapstore.from_frontend(c.fe)
                 subs += list(m.submaps)
@@ -428,8 +437,9 @@ class SlamShadow:
                 own.meta = dict(meta, chunk=k, T=list(c.T) if c.T is not None else None)
                 os.makedirs(os.path.join(self.out_dir, "slam"), exist_ok=True)
                 mapstore.save(os.path.join(self.out_dir, "slam", f"chunk_{k}.npz"), own)
-            if c.T is None:
+            if c.T is None or not c.confirmed:
                 p = os.path.join(self.maps_dir, f"{self.home}.unmerged-{stamp}-{k}.npz")
+                m.meta["T"] = list(c.T) if c.T is not None else None  # placed by an image vote alone, or not
                 mapstore.save(p, m)
                 written.append(p)
                 continue
