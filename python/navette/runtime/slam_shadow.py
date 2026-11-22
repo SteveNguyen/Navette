@@ -13,6 +13,10 @@ The reference to relocalise against: the saved map of the home and every chunk o
 a relocalisation could not be found again). On exit (save): chunks with a T are merged into the home map (their submaps and keyframe images
 moved by T); the others are saved apart (<home>.unmerged-<date>.npz) for later analysis, never forced in.
 
+Refinement (refine_agree): an accepted image vote (~0.3 m, up to ~18 deg off) gives the chunk its T at once; once
+the robot has driven REFINE_M after the look, the floor scan of the look alone and of the look + that drive are
+fitted in the reference's submaps around the vote, and when the two fits agree the driven one replaces the vote.
+
 Keyframe images (place_keyframe): one every KF_MOVE_M driven or every view_deg turned (>= KF_GAP_S apart),
 turns in place included, while the base drives; ORB features only (~60 ms each on the CM4). Turns included:
 robot test 2026-11-22, with the dataset rule (no image while turning faster than 10 deg/s) a map of 100 s had
@@ -45,6 +49,14 @@ from navette.slam.metrics import compose, inverse, wrap
 MAX_QUEUE = 300  # frames waiting for the worker (~40 s at 7.5 Hz) before the oldest are dropped
 KF_MOVE_M = 0.5  # place keyframes: driven this far
 KF_GAP_S = 0.3   # ... at least this long after the last one
+# Scan refinement of an accepted image vote (refine_agree; offline, 12 looks of 5 recorded runs: 7 refined, 0
+# wrong, median error 0.27 -> 0.12 m, heading 13-18 -> < 1.5 deg; the fits' own scores and sigmas cannot tell a
+# wrong fit from a right one)
+REFINE_M = 1.0        # the second fit: the look + the submaps begun within this distance driven after it
+REFINE_MAX_M = 3.0    # ... or what is closed when this far driven (a long open submap)
+REFINE_AGREE_M = 0.2  # the two fits must agree within this ...
+REFINE_AGREE_DEG = 5.0
+REFINE_MAX_JUMP_M = 1.0  # ... and the second stay this close to the vote
 
 
 def place_keyframe(last, t, x, y, cam, view_deg):
@@ -56,6 +68,25 @@ def place_keyframe(last, t, x, y, cam, view_deg):
     return math.hypot(x - last[1], y - last[2]) >= KF_MOVE_M or abs(math.degrees(wrap(cam - last[3]))) >= view_deg
 
 
+def refine_agree(vote, look_fit, driven_fit):
+    """Is the scan refinement of an image vote trusted? (ok, reason). look_fit: the floor-scan fit of the look's
+    submaps alone, driven_fit: of the look + REFINE_M driven after it (map poses, or None when there was nothing
+    to fit). Both fits search a wide window around the vote; each one alone jumps to a wrong place now and then
+    (offline: the look alone 1 of 12, with the drive 2 of 12, scoring as high as right fits), but never both to
+    the same place: the drive's points are new. (A third fit after more driving would mostly repeat the second:
+    it holds the same points; continuous correction is the map-frame SLAM's loop closures, SLAM.md step 2.)"""
+    if look_fit is None or driven_fit is None:
+        return False, "no fit"
+    d = math.hypot(look_fit[0] - driven_fit[0], look_fit[1] - driven_fit[1])
+    dth = abs(math.degrees(wrap(look_fit[2] - driven_fit[2])))
+    if d > REFINE_AGREE_M or dth > REFINE_AGREE_DEG:
+        return False, f"fits disagree by {d:.2f} m {dth:.0f} deg"
+    jump = math.hypot(driven_fit[0] - vote[0], driven_fit[1] - vote[1])
+    if jump > REFINE_MAX_JUMP_M:
+        return False, f"fit {jump:.2f} m from the vote"
+    return True, "ok"
+
+
 class Chunk:
     def __init__(self, vocab):
         from navette.slam.places import PlaceDB
@@ -65,6 +96,9 @@ class Chunk:
         self.last_kf = None    # (t, x, y, camera heading) of the last place keyframe
         self.T = None          # map <- odom of this chunk, once known
         self.frames = 0
+        self.cum = []          # odometry distance driven at each frame (fe's frame indices)
+        self.last_odom = None
+        self.refine = None     # an accepted look waiting for its scan refinement (SlamShadow._try_refine)
 
     def as_map(self, T=None):
         """This chunk as a SavedMap in the map frame (T, default its own)."""
@@ -211,7 +245,11 @@ class SlamShadow:
             return
         c = self.chunk
         c.fe.add(t, odom, scan, cam_h, cam_heading)
+        c.cum.append(c.cum[-1] + math.hypot(odom[0] - c.last_odom[0], odom[1] - c.last_odom[1]) if c.cum else 0.0)
+        c.last_odom = odom
         c.frames += 1
+        if c.refine is not None and self.look is None:
+            self._try_refine(c)
         cam = odom[2] + cam_heading
         if self.look is not None:
             rel = wrap(cam - self.look["anchor"][2])
@@ -231,7 +269,8 @@ class SlamShadow:
     # --- the relocalisation look
     def _begin_look(self, cam_pose):
         self._after_handling()
-        self.look = {"anchor": tuple(float(v) for v in cam_pose), "views": [], "grays": [], "last": None}
+        self.look = {"anchor": tuple(float(v) for v in cam_pose), "views": [], "grays": [], "last": None,
+                     "start": self.chunk.frames}
 
     def end_look(self):
         """Relocalise the look's views in the reference; on success the current chunk gets its T."""
@@ -253,6 +292,8 @@ class SlamShadow:
         self._inspect(look, ref, r)
         if r.accepted:
             self.chunk.T = tuple(float(v) for v in compose(np.array([r.pose]), inverse(np.array([look["anchor"]])))[0])
+            self.chunk.refine = dict(vote=tuple(float(v) for v in r.pose), anchor=look["anchor"],
+                                     start=look["start"], end=self.chunk.frames, look_n=self.looks)
             self.handling.clear()
             self.status = (f"relocalised: x {r.pose[0]:.2f} y {r.pose[1]:.2f} heading "
                            f"{math.degrees(r.pose[2]):.0f} deg ({r.cluster} of {len(look['views'])} views)")
@@ -293,6 +334,80 @@ class SlamShadow:
             json.dump(dict(anchor=list(look["anchor"]), views=[float(v[2]) for v in look["views"]], votes=votes,
                            accepted=r.accepted, reason=r.reason, pose=list(r.pose) if r.pose else None,
                            cluster=r.cluster, second=r.second), f, indent=1)
+
+    # --- scan refinement of an accepted look (refine_agree)
+    def _try_refine(self, c):
+        """Refine c's place once the look's submaps and REFINE_M driven after it are closed (or REFINE_MAX_M
+        driven, with what is closed then)."""
+        f = c.refine
+        if f["end"] == 0 or f["end"] >= len(c.cum):  # not driven yet after the look
+            return
+        at_end = c.cum[f["end"] - 1]
+        closed = [s for s in c.fe.submaps if s.points is not None and s.first >= f["start"]]
+        look = [s for s in closed if s.first < f["end"]]
+        after = [s for s in closed if s.first >= f["end"] and c.cum[s.first] - at_end < REFINE_M]
+        covered = max((c.cum[s.last] for s in after), default=at_end) - at_end
+        if covered < REFINE_M and c.cum[-1] - at_end < REFINE_MAX_M:
+            return
+        c.refine = None
+        self._refine(c, f, look, look + after)
+
+    def _refine(self, c, f, look_subs, driven_subs):
+        """Fit the look alone and the look + drive in the floor-scan reference around the vote; when the fits
+        agree (refine_agree), the driven fit gives c's place."""
+        import time
+
+        from navette.slam.reloc import RelocParams, local, map_layers
+
+        t0 = time.monotonic()
+        vote, anchor = np.asarray(f["vote"], float), np.asarray(f["anchor"], float)
+        subs, poses = self._scan_reference()
+        rp, ro = map_layers(subs, poses)
+        params = RelocParams(local_xy_m=2.0, local_th_deg=30.0, max_cond_m=0.15)
+
+        def fit(sms):
+            """The submaps' points in the look's anchor frame, fitted around the vote (None: nothing to fit)."""
+            if not sms:
+                return None
+            rel = [compose(inverse(anchor[None]), np.asarray(s.anchor_odom, float)[None])[0] for s in sms]
+            pts = np.vstack([compose(np.broadcast_to(r, (len(s.points), 3)),
+                                     np.column_stack([s.points, np.zeros(len(s.points))]))[:, :2]
+                             for r, s in zip(rel, sms)])
+            return local(rp, ro, pts, vote, params, floor_at_guess=True).pose
+
+        a, b = fit(look_subs), fit(driven_subs)
+        ok, why = refine_agree(vote, a, b)
+        if ok:
+            c.T = tuple(float(v) for v in compose(np.array([b]), inverse(anchor[None]))[0])
+            self.status = (f"relocalised, refined: x {b[0]:.2f} y {b[1]:.2f} heading {math.degrees(b[2]):.0f} deg "
+                           f"({math.hypot(b[0] - vote[0], b[1] - vote[1]):.2f} m, "
+                           f"{abs(math.degrees(wrap(b[2] - vote[2]))):.0f} deg from the images)")
+        else:
+            self.status = f"relocalised (images; scan refinement not used: {why})"
+        self.log(f"slam: {self.status}, {time.monotonic() - t0:.1f} s")
+        if self.out_dir and f["look_n"]:
+            import json
+
+            d = os.path.join(self.out_dir, "slam", f"look_{f['look_n']}")
+            os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, "refine.json"), "w") as fh:
+                json.dump(dict(vote=list(vote), look_fit=list(a) if a else None, driven_fit=list(b) if b else None,
+                               used=ok, reason=why, look_submaps=len(look_subs), driven_submaps=len(driven_subs)),
+                          fh, indent=1)
+
+    def _scan_reference(self):
+        """(submaps, map poses) to fit in: the saved map's and every earlier chunk's with a known place."""
+        subs, poses = [], []
+        if self.saved is not None:
+            subs += list(self.saved.submaps)
+            poses += [tuple(p) for p in np.asarray(self.saved.poses, float).reshape(-1, 3)]
+        for c in self.chunks[:-1]:
+            if c.T is not None and c.frames:
+                c.fe.finish()
+                m = mapstore.from_frontend(c.fe)
+                subs += list(m.submaps)
+                poses += [tuple(p) for p in compose(np.broadcast_to(np.asarray(c.T, float), m.poses.shape), m.poses)]
+        return subs, poses
 
     # --- end of the run
     def save(self):

@@ -350,6 +350,19 @@ its sigma check accepts only 1 of the 6 good fits, and 2 fits jumped away (2.2 m
 look alone). Next: an acceptance rule for the fine-tune (consistency of the look-only and +1 m fits, distance to
 the vote, score gain over the vote's pose), calibrated on consistent chunks of all recorded runs.
 
+Acceptance rule, calibrated offline on every consistent chunk (between STARTs) of 5 recorded runs (19th and 22nd):
+12 looks relocalised by the images, all right (vote median 0.27 m, max 0.65 m). Fits right / wrong:
+| Rule (else: keep the vote) | refined | wrong | final median / max |
+|---|---|---|---|
+| fit's sigma check | 2 | 0 | 0.27 / 0.65 m |
+| score gain over the vote >= 0.05, or score >= 0.6 | 10-11 | 2 (1.7, 2.2 m) | 0.07-0.10 / 2.2 m |
+| look-only and +1 m fits agree (0.2 m, 5 deg), +1 m fit within 1 m of the vote | 7 | 0 | 0.12 / 0.65 m |
+Scores do not separate right from wrong fits (wrong 0.60-0.79, right 0.57-0.87). Fits after +1 and +2 m share
+their points and agree even when wrong (one case: both 1.7 m / 29 deg off): the check needs the look-only fit,
+so it runs once (no "refine until it converges"; continuous correction is step 2's loop closures in the map).
+Implemented in the shadow mode (runtime/slam_shadow.py, refine_agree): the vote gives T at once, the agreeing
+fit replaces it after 1 m driven; refine.json in the look's inspection folder. Caveat: 12 cases, one home.
+
 Order: offline kidnap tests on recorded runs (global matcher + ratio test), map save / load, lift detection
 (adapter), runtime integration behind a flag (default off); then robot tests, each with a go: deliberate lifts
 at known spots (signatures, thresholds), runs with 360 deg looks, relocalisation after a carry between rooms,

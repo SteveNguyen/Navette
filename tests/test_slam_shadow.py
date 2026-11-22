@@ -94,6 +94,52 @@ def test_first_run_makes_the_map_second_relocalises_and_merges(tmp_path, seq, mo
     assert np.allclose(new[0][:2], m1.poses[0][:2], atol=1e-6)
 
 
+def test_refine_agree():
+    from navette.runtime.slam_shadow import refine_agree
+
+    vote = (0.0, 0.0, 0.0)
+    assert refine_agree(vote, (0.3, 0.1, 0.1), (0.35, 0.05, 0.12)) == (True, "ok")
+    assert not refine_agree(vote, (0.3, 0.1, 0.1), (0.6, 0.1, 0.1))[0]                 # 0.3 m apart
+    assert not refine_agree(vote, (0.3, 0.1, 0.1), (0.3, 0.1, 0.1 + math.radians(8)))[0]  # 8 deg apart
+    assert not refine_agree(vote, (1.2, 0.0, 0.0), (1.25, 0.0, 0.0))[0]                 # agree, but far from the vote
+    assert refine_agree(vote, None, (0.0, 0.0, 0.0)) == (False, "no fit")
+
+
+def test_an_accepted_vote_is_refined_by_the_floor_scan_after_a_metre(tmp_path, seq, monkeypatch):
+    """Run 1 makes the map; run 2 (another odometry frame) relocalises with the scenario's first spin as its look
+    and an image vote 0.35 m / 12 deg off: after ~1 m driven, the two scan fits agree and correct the place."""
+    cfg = slam_cfg(tmp_path)
+    a = SlamShadow(cfg, "flat", "run1", log=lambda m: None)
+    feed(a, seq)
+    a.save()
+
+    T = np.array([1.5, -0.4, math.radians(30)])           # map <- odom2
+    odom2 = inverse(T[None])[0]                              # run 2's odometry: the scenario's moved by T^-1
+    out = tmp_path / "run"
+    b = SlamShadow(cfg, "flat", "run2", log=lambda m: None, out_dir=str(out))
+    s0, s1 = seq.meta["spins"][0]
+    anchor = compose(odom2[None], np.asarray(seq.odom[s0], float)[None])[0]
+    truth = compose(T[None], anchor[None])[0]                # the anchor in the map
+    vote = (truth[0] + 0.3, truth[1] - 0.18, truth[2] + math.radians(12))
+    b.begin_look(anchor)
+    feed(b, seq, s0, s1, offset=odom2)
+    monkeypatch.setattr(places, "relocalise_views", lambda *a, **k: places.PlaceResult(
+        True, "ok", vote, votes=6, cluster=6, entries=[], all_votes=[]))
+    assert b.end_look().accepted and b.chunk.refine is not None
+    T_vote = np.array(b.chunk.T)
+    i = s1
+    while b.chunk.refine is not None and i < len(seq):    # drive on until the refinement ran
+        feed(b, seq, i, i + 1, offset=odom2)
+        i += 1
+    driven = float(np.sum(np.hypot(*np.diff(np.array(seq.odom[s1:i])[:, :2], axis=0).T)))
+    assert b.chunk.refine is None and 1.0 <= driven <= 3.0
+    assert b.status.startswith("relocalised, refined"), b.status
+    assert np.hypot(*(T_vote[:2] - T[:2])) > 0.3
+    assert np.hypot(*(np.array(b.chunk.T[:2]) - T[:2])) < 0.05 and abs(b.chunk.T[2] - T[2]) < math.radians(1)
+    r = json.load(open(out / "slam" / "look_1" / "refine.json"))
+    assert r["used"] and r["look_submaps"] >= 1 and r["driven_submaps"] > r["look_submaps"]
+
+
 def test_not_relocalised_is_saved_apart(tmp_path, seq, monkeypatch):
     cfg = slam_cfg(tmp_path)
     a = SlamShadow(cfg, "flat", "run1", log=lambda m: None)
