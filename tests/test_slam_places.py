@@ -212,3 +212,39 @@ def test_floor_relpose_recovers_a_metric_motion():
     fw, lf, yaw, _ = r
     assert abs(fw - 0.22) < 0.01 and abs(lf - 0.08) < 0.01 and abs(math.degrees(yaw) - 9) < 0.3
 
+
+class VoteDB:
+    """A database whose query answers per view a preset (entry, inliers): the voting logic alone."""
+
+    def __init__(self, poses, answers):
+        self.poses, self.answers, self.n = poses, answers, 0
+
+    def query(self, kp, desc, p=None, mask=None):
+        a = self.answers[self.n]
+        self.n += 1
+        return [a] if a is not None else []
+
+
+def views(n):
+    return [(np.zeros((0, 2), np.float32), np.zeros((0, 32), np.uint8), 0.0) for _ in range(n)]
+
+
+def test_vote_margin_and_median_pose():
+    # entries 0-3 at one place (headings 0, 0.05, 0.1, 0.6 rad: one stray), 4-5 at another
+    poses = [(1.0, 2.0, 0.0), (1.1, 2.0, 0.05), (0.9, 2.1, 0.1), (1.0, 1.9, 0.38), (5.0, 5.0, 2.0), (5.1, 5.0, 2.0)]
+    ok = relocalise_views(VoteDB(poses, [(0, 50), (1, 50), (2, 50), (3, 50), (4, 50), None]), views(6))
+    assert ok.accepted and ok.cluster == 4 and ok.second == 1
+    assert abs(ok.pose[0] - 1.0) < 0.06 and abs(ok.pose[1] - 2.0) < 0.06
+    assert abs(ok.pose[2] - 0.075) < 0.03            # the median heading, not pulled by the 0.38 rad vote
+    assert len(ok.all_votes) == 5
+    amb = relocalise_views(VoteDB(poses, [(0, 50), (1, 50), (2, 50), (3, 50), (4, 50), (5, 50)]), views(6))
+    assert not amb.accepted and "ambiguous" in amb.reason and amb.cluster == 4 and amb.second == 2
+
+
+def test_extend_moves_entries_and_keeps_histograms(db, vocab):
+    d2 = PlaceDB(vocab)
+    d2.extend(db, (1.0, 2.0, math.pi / 2))
+    x, y, h = db.poses[1]   # (1, 0, 30 deg)
+    assert np.allclose(d2.poses[1], (1.0 - y, 2.0 + x, h + math.pi / 2))
+    assert all(a is b for a, b in zip(d2.hists, db.hists))
+

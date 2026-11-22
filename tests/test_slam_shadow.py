@@ -127,7 +127,7 @@ def test_a_handling_starts_a_new_chunk_to_relocalise(tmp_path, seq):
     a.add_imu([(t, (0, 0, 0), (0.0, 0.0, 9.742)) for t in np.arange(24.0, 30.0, 0.01)])
     assert a.needs_reloc()                       # before the worker processed it (needs_reloc never waits)
     feed(a, seq, 150, 250)
-    assert len(a.chunks) == 2 and a.ref is not None and a.needs_reloc()   # the first chunk is the reference
+    assert len(a.chunks) == 2 and a.has_reference() and a.needs_reloc()   # the first chunk is the reference
     written = a.save()   # chunk 1 (T known) is the map, chunk 2 apart
     assert any(p.endswith("flat.npz") for p in written) and any(".unmerged-" in p for p in written)
 
@@ -249,4 +249,48 @@ def test_place_keyframes_every_half_metre_and_every_view_while_turning():
         if place_keyframe(last, t, 0.0, 0.0, cam, 30):
             n, last = n + 1, (t, 0.0, 0.0, cam)
     assert 12 <= n <= 14
+
+
+def test_reference_has_every_located_chunk_and_inspection_files(tmp_path, seq, monkeypatch):
+    """No saved map: chunk 0 is the map; after a handling, chunk 1 relocalises (T); after another, the reference of
+    chunk 2's look holds chunk 0's and chunk 1's images (chunk 1's moved by its T). With out_dir, the look's views
+    and votes and each chunk's map are written."""
+    cfg = slam_cfg(tmp_path)
+    out = tmp_path / "run"
+    sh = SlamShadow(cfg, "flat", "run1", log=lambda m: None, out_dir=str(out))
+    rng = np.random.default_rng(0)
+    kp, d = np.zeros((10, 2), np.float32), rng.integers(0, 256, (10, 32), dtype=np.uint8)
+    feed(sh, seq, 0, 60)
+    sh.chunk.db.add((1.0, 0.0, 0.0), kp, d, tag=5.0)
+
+    def lift(t0):
+        sh.add_imu([(t, (0, 0, 0), (0.0, 0.0, 9.742)) for t in np.arange(t0, t0 + 10.0, 0.01)])
+        sh.add_imu(lift_samples(t0 + 10.0))
+        sh.add_imu([(t, (0, 0, 0), (0.0, 0.0, 9.742)) for t in np.arange(t0 + 14.0, t0 + 20.0, 0.01)])
+
+    lift(100.0)
+    assert sh.needs_reloc()
+    feed(sh, seq, 60, 61)                     # the worker's next step ends chunk 0
+    assert len(sh.chunks) == 2 and len(sh.reference()) == 1
+    T1 = (0.5, 0.0, math.pi / 2)
+    sh.begin_look((0.0, 0.0, 0.0))
+    gray = np.full((36, 64), 128, np.uint8)
+    for k in range(3):
+        sh.step(200.0 + k, (0.0, 0.0, math.radians(40 * k)), seq.scan(0), seq.cam_h[0], 0.0, gray, True)
+    monkeypatch.setattr(places, "relocalise_views", lambda *a, **k: places.PlaceResult(
+        True, "ok", T1, votes=1, cluster=1, entries=[0], all_votes=[(0.5, 0.0, math.pi / 2, 40.0, 0, 1)]))
+    assert sh.end_look().accepted and np.allclose(sh.chunk.T, T1)
+    look = out / "slam" / "look_1"
+    v = json.load(open(look / "votes.json"))
+    assert len(list(look.glob("view_*.jpg"))) == 3 and v["accepted"] and v["votes"][0]["entry_tag"] == 5.0
+    feed(sh, seq, 61, 120)
+    sh.chunk.db.add((1.0, 0.0, 0.0), kp, d, tag=7.0)
+    lift(300.0)
+    feed(sh, seq, 120, 121)
+    ref = sh.reference()
+    assert len(sh.chunks) == 3 and len(ref) == 2 and sorted(ref.tags) == [5.0, 7.0]
+    assert np.allclose(ref.poses[1], (0.5, 1.0, math.pi / 2))   # chunk 1's (1, 0, 0) moved by T1
+    sh.save()
+    metas = [mapstore.load(str(out / "slam" / f"chunk_{k}.npz")).meta for k in range(3)]
+    assert metas[0]["T"] == [0.0, 0.0, 0.0] and np.allclose(metas[1]["T"], T1) and metas[2]["T"] is None
 

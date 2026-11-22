@@ -44,6 +44,8 @@ class PlaceParams:
                                # 12 views, 8 negatives): 2 -> 1 false; 3 -> 5 found, 1 false (3 views agreeing on a
                                # keyframe 1.6 m from the truth: same scene, seen from elsewhere); 4 -> 4 found, 0
                                # false. The real fix: each vote's relative pose from the two views (to do)
+    min_margin: float = 2.0    # the best cluster must have MORE than this many times the votes of the next. Robot test
+                               # 2026-11-22: a 4 vs 2 vote gave a heading 20 deg off (recomputed offline)
 
 
 @dataclass
@@ -55,6 +57,7 @@ class PlaceResult:
     cluster: int = 0               # votes in the best cluster
     second: int = 0                # votes in the next one
     entries: list = field(default_factory=list)  # database entries of the best cluster's votes
+    all_votes: list = field(default_factory=list)  # every vote: (x, y, theta, inliers, entry, view index)
 
 
 def orb_features(gray, n_features=N_FEATURES):
@@ -130,20 +133,28 @@ class PlaceDB:
 
     def __init__(self, vocab):
         self.vocab = vocab
-        self.poses, self.kps, self.descs, self.hists = [], [], [], []
+        self.poses, self.kps, self.descs, self.hists, self.tags = [], [], [], [], []
         self._index = None  # (normalised TF-IDF matrix, idf), rebuilt after add()
 
     def __len__(self):
         return len(self.poses)
 
-    def add(self, pose, kp, desc):
-        """pose: (x, y, camera heading rad) of the image in the map frame. Returns the entry index."""
+    def add(self, pose, kp, desc, tag=float("nan"), hist=None):
+        """pose: (x, y, camera heading rad) of the image in the map frame; tag: a number to find the image again
+        (its capture time); hist: its word histogram if already known. Returns the entry index."""
         self.poses.append(tuple(float(v) for v in pose))
         self.kps.append(np.asarray(kp, np.float32))
         self.descs.append(np.asarray(desc, np.uint8))
-        self.hists.append(self.vocab.histogram(desc))
+        self.hists.append(self.vocab.histogram(desc) if hist is None else hist)
+        self.tags.append(float(tag))
         self._index = None
         return len(self.poses) - 1
+
+    def extend(self, other, T=(0.0, 0.0, 0.0)):
+        """Append another database's entries, their poses moved by T (map <- its frame); histograms reused."""
+        c, s = math.cos(T[2]), math.sin(T[2])
+        for (x, y, h), kp, d, hist, tag in zip(other.poses, other.kps, other.descs, other.hists, other.tags):
+            self.add((T[0] + c * x - s * y, T[1] + s * x + c * y, h + T[2]), kp, d, tag, hist)
 
     def _tfidf(self):
         if self._index is None:
@@ -176,14 +187,16 @@ class PlaceDB:
         counts = np.array([len(k) for k in self.kps], np.int64)
         return dict(place_poses=np.array(self.poses, float).reshape(-1, 3), place_counts=counts,
                     place_kps=np.vstack(self.kps) if len(self) else np.zeros((0, 2), np.float32),
-                    place_descs=np.vstack(self.descs) if len(self) else np.zeros((0, DESC_BYTES), np.uint8))
+                    place_descs=np.vstack(self.descs) if len(self) else np.zeros((0, DESC_BYTES), np.uint8),
+                    place_tags=np.array(self.tags, float))
 
     @classmethod
     def from_arrays(cls, vocab, a):
         db = cls(vocab)
         start = 0
-        for pose, n in zip(a["place_poses"], a["place_counts"]):
-            db.add(pose, a["place_kps"][start:start + n], a["place_descs"][start:start + n])
+        tags = a["place_tags"] if "place_tags" in a else np.full(len(a["place_poses"]), np.nan)
+        for pose, n, tag in zip(a["place_poses"], a["place_counts"], tags):
+            db.add(pose, a["place_kps"][start:start + n], a["place_descs"][start:start + n], tag)
             start += int(n)
         return db
 
@@ -270,7 +283,7 @@ def relocalise_views(db, views, p=None, mask=None, camera=None):
     pose solves (>= camera.min_inliers) puts the camera there instead of at the keyframe's."""
     p = p or PlaceParams()
     votes = []
-    for kp, desc, rel in views:
+    for vi, (kp, desc, rel) in enumerate(views):
         cands = db.query(kp, desc, p, mask)
         if not cands or cands[0][1] < p.min_inliers:
             continue
@@ -282,20 +295,21 @@ def relocalise_views(db, views, p=None, mask=None, camera=None):
                 fw, lf, yaw, _ = r
                 x, y, cam = (x + fw * math.cos(cam) - lf * math.sin(cam), y + fw * math.sin(cam) + lf * math.cos(cam),
                              cam + yaw)
-        votes.append((x, y, wrap(cam - rel), float(n), e))
+        votes.append((x, y, wrap(cam - rel), float(n), e, vi))
     best, second = cluster_votes(votes, p)
     res = PlaceResult(False, "", votes=len(votes), cluster=len(best), second=second,
-                      entries=[v[4] for v in best])
+                      entries=[v[4] for v in best], all_votes=list(votes))
     if len(best) < p.min_votes:
         res.reason = f"{len(best)} agreeing views < {p.min_votes}"
         return res
-    if len(best) <= second:
-        res.reason = f"ambiguous: {len(best)} vs {second} views"
+    if second and len(best) <= p.min_margin * second:
+        res.reason = f"ambiguous: {len(best)} vs {second} views (margin {p.min_margin:g}x)"
         return res
-    w = np.array([v[3] for v in best])
-    res.pose = (float(np.average([v[0] for v in best], weights=w)), float(np.average([v[1] for v in best], weights=w)),
-                float(math.atan2(np.average([math.sin(v[2]) for v in best], weights=w),
-                                 np.average([math.cos(v[2]) for v in best], weights=w))))
+    # the cluster's median (robust to a stray vote inside the cluster window): position per axis, heading as the
+    # median of the offsets from the circular mean
+    h0 = math.atan2(sum(math.sin(v[2]) for v in best), sum(math.cos(v[2]) for v in best))
+    res.pose = (float(np.median([v[0] for v in best])), float(np.median([v[1] for v in best])),
+                float(wrap(h0 + np.median([wrap(v[2] - h0) for v in best]))))
     res.accepted, res.reason = True, "ok"
     return res
 

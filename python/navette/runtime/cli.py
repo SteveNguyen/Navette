@@ -118,7 +118,7 @@ def run_robot(args, stop_event, web_app=None, log=print, **adapter_kw):
     if cfg.slam.enabled:
         from navette.runtime.slam_shadow import SlamShadow
 
-        slam = SlamShadow(cfg, args.home, os.path.basename(out_dir), log, threaded=True)
+        slam = SlamShadow(cfg, args.home, os.path.basename(out_dir), log, threaded=True, out_dir=out_dir)
     robot = adapter.open(cfg, out_dir, dry_run=args.dry_run, use_base=not args.no_base, log=log, record=record,
                          **adapter_kw)
     try:

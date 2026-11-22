@@ -8,8 +8,9 @@ chunk with its own SLAM front end and keyframe image database, in the odometry f
 map (T: map <- odom) is known when a relocalisation succeeded in it, or for the first chunk of a home that has
 no map yet (its odometry frame becomes the map frame).
 
-The reference to relocalise against: the saved map of the home, else (no map yet, after a handling) the run's
-first chunk. On exit (save): chunks with a T are merged into the home map (their submaps and keyframe images
+The reference to relocalise against: the saved map of the home and every chunk of this run whose place is known
+(moved by its T), built when a look ends (robot test 2026-11-22: with only the first chunk, places explored after
+a relocalisation could not be found again). On exit (save): chunks with a T are merged into the home map (their submaps and keyframe images
 moved by T); the others are saved apart (<home>.unmerged-<date>.npz) for later analysis, never forced in.
 
 Keyframe images (place_keyframe): one every KF_MOVE_M driven or every view_deg turned (>= KF_GAP_S apart),
@@ -18,6 +19,10 @@ robot test 2026-11-22, with the dataset rule (no image while turning faster than
 18 images, all facing the driving direction, and a relocalisation look of 12 views around matched 1; the
 explorer's 360 deg looks (every 2.5 m) are the views a relocalisation look needs (blur at 0.4-0.6 rad/s:
 < 1 deg over a normal exposure).
+
+Inspection (out_dir: the run folder): <out_dir>/slam/look_<n>/ holds each look's views (jpg) and votes.json
+(every vote: the view, the map image's entry and tag = its capture time, the inliers, the pose it votes for;
+the result), and <out_dir>/slam/chunk_<k>.npz each chunk's map in its own frame with its T in the meta.
 
 threaded=True (the runtime): the work runs in a worker thread fed by a queue; the perception loop only hands
 over. Robot test 2026-11-22: inline, a spin submap's closing (match + graph optimisation, ~0.8 s on the CM4)
@@ -70,9 +75,7 @@ class Chunk:
         m = mapstore.from_frontend(self.fe)
         m.poses = compose(np.broadcast_to(T, m.poses.shape), m.poses) if len(m.poses) else m.poses
         db = PlaceDB(self.db.vocab)
-        for (x, y, h), kp, d in zip(self.db.poses, self.db.kps, self.db.descs):
-            px, py, ph = compose(T[None], np.array([[x, y, h]]))[0]
-            db.add((px, py, ph), kp, d)
+        db.extend(self.db, tuple(T))
         m.places = db
         return m
 
@@ -87,8 +90,7 @@ def merge(a, b):
     db = PlaceDB(a.places.vocab if a.places is not None else b.places.vocab)
     for m in (a, b):
         if m.places is not None:
-            for p, kp, d in zip(m.places.poses, m.places.kps, m.places.descs):
-                db.add(p, kp, d)
+            db.extend(m.places)
     poses = np.vstack([np.asarray(a.poses, float).reshape(-1, 3), np.asarray(b.poses, float).reshape(-1, 3)])
     meta = dict(a.meta)
     meta["runs"] = list(a.meta.get("runs", [])) + list(b.meta.get("runs", []))
@@ -97,9 +99,9 @@ def merge(a, b):
 
 class SlamShadow:
     """cfg: the robot config (its [slam] table and the adapter's calib); home: the map's name; run: this run's
-    name (in the map's meta)."""
+    name (in the map's meta); out_dir: the run folder (inspection files), or None."""
 
-    def __init__(self, cfg, home, run="", log=print, threaded=False):
+    def __init__(self, cfg, home, run="", log=print, threaded=False, out_dir=None):
         from navette.slam.places import FloorCamera, Vocabulary
 
         self.cfg, self.home, self.run, self.log = cfg.slam, home, run, log
@@ -109,7 +111,8 @@ class SlamShadow:
         self.maps_dir = os.path.expanduser(self.cfg.maps_dir)
         self.path = os.path.join(self.maps_dir, f"{home}.npz")
         self.saved = mapstore.load(self.path, self.vocab) if os.path.exists(self.path) else None
-        self.ref = self.saved            # what relocalisation matches against
+        self.out_dir = out_dir
+        self.looks = 0
         self.handling = HandlingDetector()
         self.chunks = [Chunk(self.vocab)]
         if self.saved is None:
@@ -140,12 +143,17 @@ class SlamShadow:
         """The base is up (standing, driving, sitting down): handling detection pauses."""
         self.handling.set_balancing(on, t)
 
+    def has_reference(self, include_current=False):
+        """A saved map, or a chunk of this run with a known place and frames (the current one too if asked)."""
+        chunks = self.chunks if include_current else self.chunks[:-1]
+        return self.saved is not None or any(c.T is not None and c.frames for c in chunks)
+
     def needs_reloc(self):
         """START should relocalise first: a reference exists and the current chunk's place in it is unknown.
-        Never waits for the worker: a handling it has not processed yet counts."""
+        Never waits for the worker: a handling it has not processed yet counts (it will end the current chunk)."""
         if self.handling.handled and not self.handling.active:
-            return self.ref is not None or self.chunk.frames > 0
-        return self.ref is not None and self.chunk.T is None
+            return self.has_reference(include_current=True)
+        return self.chunk.T is None and self.has_reference()
 
     def step(self, t, odom, scan, cam_h, cam_heading, gray, driving):
         """One navigation step's data (odom: base pose (x, y, theta) in odom; gray: the frame as a grayscale
@@ -212,17 +220,18 @@ class SlamShadow:
                 from navette.slam.places import orb_features
 
                 self.look["views"].append((*orb_features(gray), rel))
+                self.look["grays"].append(gray)
                 self.look["last"] = rel
         elif driving and gray is not None and place_keyframe(c.last_kf, t, odom[0], odom[1], cam, self.cfg.view_deg):
             from navette.slam.places import orb_features
 
-            c.db.add((odom[0], odom[1], cam), *orb_features(gray))
+            c.db.add((odom[0], odom[1], cam), *orb_features(gray), tag=t)
             c.last_kf = (t, odom[0], odom[1], cam)
 
     # --- the relocalisation look
     def _begin_look(self, cam_pose):
         self._after_handling()
-        self.look = {"anchor": tuple(float(v) for v in cam_pose), "views": [], "last": None}
+        self.look = {"anchor": tuple(float(v) for v in cam_pose), "views": [], "grays": [], "last": None}
 
     def end_look(self):
         """Relocalise the look's views in the reference; on success the current chunk gets its T."""
@@ -235,11 +244,13 @@ class SlamShadow:
         from navette.slam.places import PlaceParams, relocalise_views
 
         look, self.look = self.look, None
-        if look is None or self.ref is None or self.ref.places is None:
-            self.status = "relocalisation: no reference images"
+        if look is None or not self.has_reference():
+            self.status = "relocalisation: no reference"
             return None
-        r = relocalise_views(self.ref.places, look["views"], PlaceParams(), camera=self.camera)
+        ref = self.reference()
+        r = relocalise_views(ref, look["views"], PlaceParams(), camera=self.camera)
         self.last = r
+        self._inspect(look, ref, r)
         if r.accepted:
             self.chunk.T = tuple(float(v) for v in compose(np.array([r.pose]), inverse(np.array([look["anchor"]])))[0])
             self.handling.clear()
@@ -249,6 +260,39 @@ class SlamShadow:
             self.status = f"not relocalised: {r.reason} ({len(look['views'])} views)"
         self.log(f"slam: {self.status}")
         return r
+
+    def reference(self):
+        """The place database to relocalise in: the saved map's and every earlier chunk's with a known place."""
+        from navette.slam.places import PlaceDB
+
+        db = PlaceDB(self.vocab)
+        if self.saved is not None and self.saved.places is not None:
+            db.extend(self.saved.places)
+        for c in self.chunks[:-1]:
+            if c.T is not None:
+                db.extend(c.db, tuple(c.T))
+        return db
+
+    def _inspect(self, look, ref, r):
+        """The look's views and votes in <out_dir>/slam/look_<n>/ (see the module docstring)."""
+        if not self.out_dir:
+            return
+        import json
+
+        import cv2
+
+        self.looks += 1
+        d = os.path.join(self.out_dir, "slam", f"look_{self.looks}")
+        os.makedirs(d, exist_ok=True)
+        for k, g in enumerate(look["grays"]):
+            cv2.imwrite(os.path.join(d, f"view_{k:02d}.jpg"), g, [cv2.IMWRITE_JPEG_QUALITY, 85])
+        votes = [dict(view=int(v[5]), entry=int(v[4]), entry_tag=ref.tags[v[4]], entry_pose=list(ref.poses[v[4]]),
+                      inliers=int(v[3]), pose=[float(v[0]), float(v[1]), float(v[2])], in_cluster=int(v[4]) in r.entries)
+                 for v in r.all_votes]
+        with open(os.path.join(d, "votes.json"), "w") as f:
+            json.dump(dict(anchor=list(look["anchor"]), views=[float(v[2]) for v in look["views"]], votes=votes,
+                           accepted=r.accepted, reason=r.reason, pose=list(r.pose) if r.pose else None,
+                           cluster=r.cluster, second=r.second), f, indent=1)
 
     # --- end of the run
     def save(self):
@@ -264,6 +308,11 @@ class SlamShadow:
                 continue
             m = c.as_map(c.T if c.T is not None else (0.0, 0.0, 0.0))
             m.meta = dict(meta)
+            if self.out_dir:  # inspection: the chunk in its own frame, its T in the meta
+                own = c.as_map((0.0, 0.0, 0.0))
+                own.meta = dict(meta, chunk=k, T=list(c.T) if c.T is not None else None)
+                os.makedirs(os.path.join(self.out_dir, "slam"), exist_ok=True)
+                mapstore.save(os.path.join(self.out_dir, "slam", f"chunk_{k}.npz"), own)
             if c.T is None:
                 p = os.path.join(self.maps_dir, f"{self.home}.unmerged-{stamp}-{k}.npz")
                 mapstore.save(p, m)
@@ -284,11 +333,9 @@ class SlamShadow:
             return
         self.handling.clear()
         if self.chunk.frames == 0:  # nothing mapped since the last place was known: only its place is lost
-            if self.ref is not None:
+            if self.has_reference():
                 self.chunk.T = None
             return
-        if self.ref is None and self.chunk.T is not None:  # no map yet: the first chunk is the reference
-            self.ref = self.chunk.as_map()
         self.chunks.append(Chunk(self.vocab))
         self.status = "handled: pose unsure, relocalising at the next START"
         self.log(f"slam: {self.status}")
