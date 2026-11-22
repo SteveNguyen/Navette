@@ -275,6 +275,36 @@ Robot test protocol (each step needs a go):
 3. A light bar (broom handle on two chairs) at antenna height: teleop slowly under it with the detection
    logging only (no reaction), then with the reaction on.
 
+### WiFi roaming: pause instead of halt
+
+Problem: in a home with a mesh WiFi (several access points, one network name), the robot is moved to another
+access point when it changes rooms. The phone page then misses its polls for a moment and the page watchdog
+(`[page] timeout_s`, 2 s) halts the run, which ends a dataset or explore session for a normal event.
+
+Facts (robot run 2026-11-22 10:27:45, keyframes test; `journalctl` on the robot, wpa_supplicant + NetworkManager;
+a Livebox with two repeaters, 6 BSSIDs on channels 1 / 6 / 11 / 100):
+- 10:31:00 `wlan0: WNM: Disassociation Imminent - Disassociation Timer 15` and `WNM: Preferred List Available`
+  (the access point's 802.11v BSS transition request: it announces it will drop the robot);
+- 10:31:03 `CTRL-EVENT-DISCONNECTED bssid=... reason=12`; 10:31:04 associated with another BSSID, `CTRL-EVENT-
+  CONNECTED`, DHCP restarted, new lease within the same second (IPv6 lease at 10:31:05);
+- 10:31:06 (run time 201.15 s) the page watchdog halted the run: page silent for 2 s;
+- the same sequence at 10:29:35 / 10:29:36 while the robot was idle before START. The operator was looking at
+  the page: the WiFi, not the phone, went silent.
+So there is ~3 s of warning before the drop, and the switch itself took ~1-2 s here.
+
+Design sketch:
+- Detect: follow wpa_supplicant's events on the robot (its D-Bus interface, or `wpa_cli -a` / the journal,
+  without root if possible: to check). "Disassociation Imminent" or a BSS transition request = roam announced;
+  DISCONNECTED -> CONNECTED + DHCP lease = roam done.
+- React: a new controller state (e.g. PAUSED_WIFI): on the announcement (or on a disconnect without warning),
+  stop the base and keep it standing (no sit), the page watchdog suspended for up to N s (~10 s); when the page
+  polls again, resume the behaviour where it was (no START needed: the operator's link is back). If the page is
+  still silent after N s, the halt as today (stop, sit). The page shows "WiFi roaming, paused" during it.
+- Safety: while paused the base does not move, so the missing page is not a risk; the antenna STOP and the base's
+  own dead-man keep working. A silence with no WiFi event (phone locked, browser in background) keeps the
+  current 2 s halt.
+- Workaround meanwhile: test sessions on the phone's hotspot (one access point, no roaming).
+
 ### 360 deg looks with the Mini's body yaw
 
 See docs/SLAM.md, section 6: turning the Mini's body instead of the base for the explorer's and the SLAM's
