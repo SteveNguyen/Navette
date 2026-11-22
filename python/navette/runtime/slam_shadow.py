@@ -13,10 +13,17 @@ first chunk. On exit (save): chunks with a T are merged into the home map (their
 moved by T); the others are saved apart (<home>.unmerged-<date>.npz) for later analysis, never forced in.
 
 Keyframe images: navette.runtime.keyframes.KeyframeSelector's rule (0.5 m / 20 deg apart, not while turning
-faster than 10 deg/s) while the base drives, ORB features only (~30 ms each on the CM4).
+faster than 10 deg/s) while the base drives, ORB features only (~60 ms each on the CM4).
+
+threaded=True (the runtime): the work runs in a worker thread fed by a queue; the perception loop only hands
+over. Robot test 2026-11-22: inline, a spin submap's closing (match + graph optimisation, ~0.8 s on the CM4)
+stopped the navigator outputs and the stale-perception watchdog halted the run. A backlog over MAX_QUEUE drops
+the oldest frames (logged). The handling detector stays in the caller's thread (cheap).
 """
 import math
 import os
+import queue
+import threading
 from datetime import datetime
 
 import numpy as np
@@ -26,6 +33,8 @@ from navette.runtime.keyframes import KeyframeSelector
 from navette.slam import mapstore
 from navette.slam.frontend import SlamFrontEnd
 from navette.slam.metrics import compose, inverse, wrap
+
+MAX_QUEUE = 300  # frames waiting for the worker (~40 s at 7.5 Hz) before the oldest are dropped
 
 
 class Chunk:
@@ -76,7 +85,7 @@ class SlamShadow:
     """cfg: the robot config (its [slam] table and the adapter's calib); home: the map's name; run: this run's
     name (in the map's meta)."""
 
-    def __init__(self, cfg, home, run="", log=print):
+    def __init__(self, cfg, home, run="", log=print, threaded=False):
         from navette.slam.places import FloorCamera, Vocabulary
 
         self.cfg, self.home, self.run, self.log = cfg.slam, home, run, log
@@ -95,6 +104,13 @@ class SlamShadow:
         self.status = f"map {home}: " + (f"{len(self.saved.submaps)} submaps, {len(self.saved.places)} images"
                                          if self.saved is not None else "new")
         self.last = None                 # last places.PlaceResult
+        self.relocalising = False        # an end of look requested, not done yet
+        self.dropped = 0
+        self._q = queue.Queue() if threaded else None
+        self._worker = None
+        if threaded:
+            self._worker = threading.Thread(target=self._work, daemon=True)
+            self._worker.start()
         log(f"slam: {self.status}")
 
     @property
@@ -111,13 +127,60 @@ class SlamShadow:
         self.handling.set_balancing(on, t)
 
     def needs_reloc(self):
-        """START should relocalise first: a reference exists and the current chunk's place in it is unknown."""
-        self._after_handling()
+        """START should relocalise first: a reference exists and the current chunk's place in it is unknown.
+        Never waits for the worker: a handling it has not processed yet counts."""
+        if self.handling.handled and not self.handling.active:
+            return self.ref is not None or self.chunk.frames > 0
         return self.ref is not None and self.chunk.T is None
 
     def step(self, t, odom, scan, cam_h, cam_heading, gray, driving):
         """One navigation step's data (odom: base pose (x, y, theta) in odom; gray: the frame as a grayscale
         image or None)."""
+        self._submit(self._step, t, odom, scan, cam_h, cam_heading, gray, driving)
+
+    def begin_look(self, cam_pose):
+        """cam_pose: (x, y, camera heading) in odom at the look's start: its anchor (views are relative to its
+        heading; the relocalised pose is the anchor's in the map, T = pose o anchor^-1)."""
+        self.status = "relocalising: turning"
+        self._submit(self._begin_look, cam_pose)
+
+    def request_end_look(self):
+        """End the look and relocalise (in the worker if threaded); relocalising is True until it is done."""
+        self.relocalising = True
+        self._submit(self.end_look)
+
+    def close(self, timeout_s=60.0):
+        """Let the worker finish its queue, then stop it."""
+        if self._worker is not None:
+            self._q.put(None)
+            self._worker.join(timeout_s)
+            self._worker = None
+
+    def _submit(self, fn, *args):
+        if self._q is None:
+            fn(*args)
+            return
+        if fn is self._step and self._q.qsize() > MAX_QUEUE:
+            self.dropped += 1
+            if self.dropped == 1 or self.dropped % 100 == 0:
+                self.log(f"slam: worker behind, {self.dropped} frames dropped")
+            return
+        self._q.put((fn, args))
+
+    def _work(self):
+        while True:
+            item = self._q.get()
+            if item is None:
+                return
+            fn, args = item
+            try:
+                fn(*args)
+            except Exception as e:  # the shadow must never take the run down
+                self.log(f"slam: {fn.__name__} failed: {e!r}")
+                if fn == self.end_look:
+                    self.relocalising = False
+
+    def _step(self, t, odom, scan, cam_h, cam_heading, gray, driving):
         self._after_handling()
         # only frames of a drive or of the relocalisation turn: idle frames add nothing, and the robot may be
         # handled while idle (robot test 2026-11-22: frames before the first START made a chunk without images,
@@ -142,14 +205,18 @@ class SlamShadow:
             c.db.add((odom[0], odom[1], cam), *orb_features(gray))
 
     # --- the relocalisation look
-    def begin_look(self, cam_pose):
-        """cam_pose: (x, y, camera heading) in odom at the look's start: its anchor (views are relative to its
-        heading; the relocalised pose is the anchor's in the map, T = pose o anchor^-1)."""
+    def _begin_look(self, cam_pose):
+        self._after_handling()
         self.look = {"anchor": tuple(float(v) for v in cam_pose), "views": [], "last": None}
-        self.status = "relocalising: turning"
 
     def end_look(self):
         """Relocalise the look's views in the reference; on success the current chunk gets its T."""
+        try:
+            return self._end_look()
+        finally:
+            self.relocalising = False
+
+    def _end_look(self):
         from navette.slam.places import PlaceParams, relocalise_views
 
         look, self.look = self.look, None
@@ -171,7 +238,8 @@ class SlamShadow:
     # --- end of the run
     def save(self):
         """Merge the chunks with a known place into the home map, save it; the others apart. Returns the paths
-        written."""
+        written. Stops the worker first (after its queue)."""
+        self.close()
         os.makedirs(self.maps_dir, exist_ok=True)
         written, home = [], self.saved
         meta = {"runs": [self.run]}
@@ -214,23 +282,21 @@ class SlamShadow:
 class RelocLook:
     """A navigator wrapper for a START that relocalises first: once the controller drives (is_driving()), turn
     in place look_deg at look_w (the collision monitor always allows a turn in place), feeding the navigator's
-    map (observe) and the shadow's views; then shadow.end_look() in a thread (~2-3 s on the CM4: inside the
-    perception loop it would stop the outputs and the stale-perception watchdog would halt the base) while the
-    robot holds still; then the navigator takes over."""
+    map (observe) and the shadow's views; then shadow.request_end_look() (relocalised in the shadow's worker,
+    ~2-4 s on the CM4: never in the perception loop, whose outputs the stale-perception watchdog needs) while the
+    robot holds still (shadow.relocalising); then the navigator takes over."""
 
     def __init__(self, nav, shadow, cfg, is_driving, log=print):
         self.nav, self.shadow, self.cfg, self.is_driving, self.log = nav, shadow, cfg.slam, is_driving, log
-        self.turned, self.last_h, self.done, self.worker = 0.0, None, False, None
+        self.turned, self.last_h, self.done = 0.0, None, False
 
     def __getattr__(self, name):  # grid, observe, set_request, ... of the navigator
         return getattr(self.nav, name)
 
     def step(self, t, dt, pose, scan, cam_h, a, v, w, v_prev):
-        import threading
-
         from navette.runtime.loop import NavOut
 
-        if self.done and self.worker is not None and self.worker.is_alive():  # relocalising: hold still
+        if self.done and self.shadow.relocalising:  # relocalising: hold still
             self.nav.observe(t, pose, scan, cam_h)
             return NavOut(0.0, 0.0, 0.0, 0.0, "RELOC", False)
         if self.done:
@@ -245,7 +311,6 @@ class RelocLook:
         self.nav.observe(t, pose, scan, cam_h)
         if self.turned >= math.radians(self.cfg.look_deg):
             self.done = True
-            self.worker = threading.Thread(target=self.shadow.end_look, daemon=True)
-            self.worker.start()
+            self.shadow.request_end_look()
             return NavOut(0.0, 0.0, 0.0, 0.0, "RELOC", False)
         return NavOut(0.0, self.cfg.look_w, 0.0, self.cfg.look_w, "RELOC", False)

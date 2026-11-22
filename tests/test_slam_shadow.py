@@ -125,8 +125,9 @@ def test_a_handling_starts_a_new_chunk_to_relocalise(tmp_path, seq):
     assert not a.needs_reloc()
     a.add_imu(lift_samples(20.0))
     a.add_imu([(t, (0, 0, 0), (0.0, 0.0, 9.742)) for t in np.arange(24.0, 30.0, 0.01)])
-    assert a.needs_reloc() and len(a.chunks) == 2 and a.ref is not None   # the first chunk is the reference
+    assert a.needs_reloc()                       # before the worker processed it (needs_reloc never waits)
     feed(a, seq, 150, 250)
+    assert len(a.chunks) == 2 and a.ref is not None and a.needs_reloc()   # the first chunk is the reference
     written = a.save()   # chunk 1 (T known) is the map, chunk 2 apart
     assert any(p.endswith("flat.npz") for p in written) and any(".unmerged-" in p for p in written)
 
@@ -164,15 +165,19 @@ def test_reloc_look_turns_then_hands_over(tmp_path):
     calls = []
 
     class Shadow:
+        relocalising = False
+
         def begin_look(self, pose):
             calls.append(("begin", tuple(pose)))
 
-        def end_look(self):
-            time.sleep(0.2)  # the relocalisation takes time: the wrapper holds meanwhile
+        def request_end_look(self):  # the relocalisation takes time: the wrapper holds meanwhile
+            self.relocalising = True
             calls.append(("end",))
 
+    shadow = Shadow()
+
     nav = Nav()
-    look = RelocLook(nav, Shadow(), cfg, lambda: driving[0])
+    look = RelocLook(nav, shadow, cfg, lambda: driving[0])
     out = look.step(0.0, 0.1, (0, 0, 0.0), None, 0.3, 0, 0, 0, 0)
     assert (out.v, out.w, out.state) == (0.0, 0.0, "RELOC") and calls == []    # standing up: hold
     driving[0] = True
@@ -184,11 +189,10 @@ def test_reloc_look_turns_then_hands_over(tmp_path):
         th += 0.04
         t += 0.1
         n += 1
-    assert calls == [("begin", (0, 0, 0.3))]                              # relocalising in its thread
+    assert calls == [("begin", (0, 0, 0.3)), ("end",)]                    # relocalising in the worker
     out = look.step(t, 0.1, (0, 0, th), None, 0.3, 0, 0, 0, 0)
     assert (out.v, out.w, out.state) == (0.0, 0.0, "RELOC") and nav.steps == 0   # holds, outputs keep coming
-    look.worker.join(2)
-    assert calls[-1] == ("end",)
+    shadow.relocalising = False
     assert abs(n * 0.04 - math.radians(cfg.slam.look_deg)) < 0.1 and nav.observed >= n - 1 and nav.steps == 0
     look.step(t, 0.1, (0, 0, th), None, 0.3, 0, 0, 0, 0)
     assert nav.steps == 1                                                  # the navigator drives now
@@ -199,7 +203,7 @@ def test_the_loop_with_slam_on_saves_a_map(tmp_path):
     cfg = fake_config().replace("slam", enabled=True, maps_dir=str(tmp_path / "maps"))
     world = FakeWorld(wall_x=3.0)
     robot, navs, logs, ctrls = FakeRobot(world), [], [], []
-    sh = SlamShadow(cfg, "flat", "run", log=logs.append)
+    sh = SlamShadow(cfg, "flat", "run", log=logs.append, threaded=True)
     stop = threading.Event()
     out = tmp_path / "run"
     out.mkdir()
