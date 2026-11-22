@@ -168,20 +168,39 @@ def test_after_a_stand_up_driving_waits_for_the_settle_roll():
     assert n * 0.05 == pytest.approx(pb.SETTLE_MAX_S, abs=0.06) and m.ctrl.state == lr.DRIVING
 
 
-def test_start_refused_while_the_base_sits_down_after_its_own_stop():
+def test_start_waits_while_the_base_sits_down_after_its_own_stop():
     """The base's idle rule ([event] stop) sits it down and releases control; [nav] still says Balancing for a
-    moment, and a claim then is ignored. START waits until the base has sat."""
+    moment, and a claim then is ignored. START waits (a transient refusal, retried by the tick) until the base
+    has sat and settled, then starts by itself, within lr.START_RETRY_S."""
     r = Rig(st=2)
     r.feed("[event] t=9 ev=stop st=2 reason=idle link=ble")
     r.step(st=2)  # the idle tick drains the event
     ok, msg = r.ctrl.start()
-    assert not ok and "sitting down" in msg and r.sent() == []
+    assert ok and "settle" in msg and r.sent() == [] and r.ctrl.state == lr.IDLE
+    assert "sitting down" in r.ctrl.snapshot()["notice"]
     r.step(st=3)
     r.step(st=0)  # just landed: still rocking, the base would refuse S0 ("tilt filter off")
-    ok, msg = r.ctrl.start()
-    assert not ok and r.sent() == []
+    assert r.sent() == [] and r.ctrl.state == lr.IDLE
     r.step(dt=pb.SIT_SETTLE_S, st=0)
-    assert r.ctrl.start()[0] and r.sent() == ["nv0,0,1", "S0"]
+    assert r.sent() == ["nv0,0,1", "S0"] and r.ctrl.state == lr.STARTING and r.ctrl.snapshot()["notice"] == ""
+
+
+def test_start_retry_gives_up_after_start_retry_s():
+    """A base that stays not-ready (the ready-to-stand bit never set): START is refused after START_RETRY_S,
+    with the reason on the page; a permanent refusal (not calibrated) is reported at once."""
+    r = Rig(st=0, f=7 | bl.F_READY_TO_STAND)
+    r.step(st=0)                      # the bit seen once: this firmware has it
+    r.f = 7                           # then never again
+    r.step(st=0)
+    ok, msg = r.ctrl.start()
+    assert ok and "settle" in msg
+    for _ in range(int(lr.START_RETRY_S / 0.05) + 3):
+        r.step(st=0)
+    assert r.ctrl.state == lr.IDLE and r.sent() == []
+    assert r.ctrl.snapshot()["notice"].startswith("START refused") and "not ready to stand" in r.ctrl.snapshot()["notice"]
+    r2 = Rig(st=0, hello=HELLO.replace("setup=7", "setup=6"))
+    ok, msg = r2.ctrl.start()
+    assert not ok and "setup=6" in msg
 
 
 MINI = ("A40", "B-5", "C1.65", "D1", "O2.4", "M0", "UF0.1", "pv2.5", "pmVP0.5", "pmVF0.0015", "pmVI30", "pf0")
@@ -231,11 +250,11 @@ def test_start_waits_for_the_ready_to_stand_bit_when_the_firmware_has_it():
     r.step(st=0)  # idle tick: the bit is seen
     r.f = 7  # just sat / still rocking: not ready
     r.step(st=0)
-    ok, msg = r.ctrl.start()
-    assert not ok and "not ready to stand" in msg and r.sent() == []
+    ok, msg = r.ctrl.start()   # a transient refusal: retried by the tick (lr.START_RETRY_S)
+    assert ok and "settle" in msg and "not ready to stand" in r.ctrl.snapshot()["notice"] and r.sent() == []
     r.f = 7 | bl.F_READY_TO_STAND
     r.step(st=0)
-    assert r.ctrl.start()[0] and r.sent() == ["nv0,0,1", "S0"]
+    assert r.ctrl.state == lr.STARTING and r.sent() == ["nv0,0,1", "S0"]
 
 
 def test_start_right_after_our_own_park_waits_for_the_landing():
@@ -248,10 +267,10 @@ def test_start_right_after_our_own_park_waits_for_the_landing():
     assert r.sent()[-1] == "S1"
     r.step(st=3)
     r.step(st=0)
-    ok, msg = r.ctrl.start()
-    assert not ok and "sitting down" in msg
+    ok, msg = r.ctrl.start()   # waits (retried by the tick) ...
+    assert ok and "settle" in msg and "sitting down" in r.ctrl.snapshot()["notice"] and r.ctrl.state == lr.IDLE
     r.step(dt=pb.SIT_SETTLE_S, st=0)
-    assert r.ctrl.start()[0]
+    assert r.ctrl.state == lr.STARTING   # ... and starts once it has landed
 
 
 def test_driving_only_once_the_base_names_us_controller():
@@ -286,8 +305,8 @@ def test_start_refused_without_nav_or_while_stopping(st):
         r.link.connect()  # new session: no [nav] yet
     else:
         r.nav(st)
-    ok, msg = r.ctrl.start()
-    assert not ok and r.ctrl.state == lr.IDLE and r.sent() == []
+    ok, msg = r.ctrl.start()   # no [nav]: refused at once; Stopping: a transient refusal, waited for
+    assert r.ctrl.state == lr.IDLE and r.sent() == [] and ((not ok) if st is None else (ok and "settle" in msg))
 
 
 def test_page_notices_a_base_event_outside_a_run_and_the_start_refusal():
@@ -844,7 +863,12 @@ def test_start_refused_unless_still_on_the_back_rest(tilt, wl, why):
     r = Rig(st=0, hello=HELLO_BACK)
     r.step(st=0, tilt=tilt, wl=wl, wr=wl)
     ok, msg = r.ctrl.start()
-    assert not ok and why in msg and r.sent() == []
+    if why == "wheels are turning":  # transient: waited for (the wheels may stop), refused after START_RETRY_S
+        assert ok and why in r.ctrl.snapshot()["notice"]
+        for _ in range(int(lr.START_RETRY_S / 0.05) + 3):
+            r.step(st=0, tilt=tilt, wl=wl, wr=wl)
+        ok, msg = False, r.ctrl.snapshot()["notice"]
+    assert not ok and why in msg and r.sent() == [] and r.ctrl.state == lr.IDLE
 
 
 def test_start_from_the_back_rest_stands_up():

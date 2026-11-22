@@ -37,7 +37,13 @@ class BaseError(RuntimeError):
 
 class StartRefused(BaseError):
     """Base.start() refused before doing anything (not ready, not calibrated...): nothing was sent, nothing
-    is to be undone. The message is shown to the user."""
+    is to be undone. The message is shown to the user. transient: a state that passes by itself in a moment (the
+    base still settling on its rest, wheels still turning): the controller then retries for a short while
+    before refusing."""
+
+    def __init__(self, message, transient=False):
+        super().__init__(message)
+        self.transient = transient
 
 
 @dataclass

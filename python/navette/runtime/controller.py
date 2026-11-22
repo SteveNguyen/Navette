@@ -13,6 +13,7 @@ import traceback
 from navette import interfaces as itf
 
 IDLE, STARTING, DRIVING, STOPPING = "IDLE", "STARTING", "DRIVING", "STOPPING"
+START_RETRY_S = 2.0  # a transient START refusal of the base is retried this long (Controller.start)
 
 
 def cap_speed(v, w, v_max, w_max):
@@ -53,6 +54,7 @@ class Controller:
         self.on_command = on_command or (lambda *a: None)
         self.log = log
         self.state, self.reason = IDLE, ""
+        self._start_retry_until = None  # a START waiting for a transient refusal to pass (start, tick)
         self.notice = ""       # the last START refusal, shown on the page until the next START (the reply to the
                                 # START request itself is overwritten by the page's next poll within 0.5 s)
         self.sent = (0.0, 0.0)  # last (v, w) sent; 0 when not driving (the behaviour's v_prev)
@@ -80,32 +82,49 @@ class Controller:
             self._t_page = self.clock()
 
     def start(self):
-        """START (page). Returns (ok, message)."""
+        """START (page). Returns (ok, message). A transient refusal of the base (StartRefused.transient: still
+        settling on its rest, wheels turning) is retried at every tick for START_RETRY_S before it is reported:
+        robot test 2026-11-22, the base's ready-to-stand bit flickered several times a second with the robot
+        still, and START was refused about every other press."""
         with self._lock:
             self._t_page = self.clock()  # START came from the page (or the API): a heartbeat
             if self.state != IDLE:
                 return False, f"not idle ({self.state})"
-            try:
-                if self.base is not None:
-                    self.base.start()
-            except itf.StartRefused as e:  # nothing was sent: stay as we are
-                self.log(f"START refused: {e}")
-                self.notice = f"START refused: {e}"
-                return False, str(e)
-            except itf.BaseError as e:
-                self.run += 1  # whatever was under way is over
-                self._fail(f"base error: {e}")
-                return False, self.reason
-            self.reason, self.run, self.notice = "", self.run + 1, ""
-            self._out, self._out_t = None, None  # wait for the new navigator's first output
-            self._command("start")
-            self._set(STARTING)
-            return True, "starting"
+            if self._start_retry_until is not None:
+                return True, "waiting for the base to settle"
+            return self._try_start(self.clock() + START_RETRY_S)
+
+    def _try_start(self, retry_until):
+        """base.start(); on a transient refusal, retry (tick) until retry_until, then report it."""
+        try:
+            if self.base is not None:
+                self.base.start()
+        except itf.StartRefused as e:  # nothing was sent: stay as we are
+            if getattr(e, "transient", False) and self.clock() < retry_until:
+                self._start_retry_until = retry_until
+                self.notice = f"waiting for the base to settle ({e})"
+                return True, "waiting for the base to settle"
+            self._start_retry_until = None
+            self.log(f"START refused: {e}")
+            self.notice = f"START refused: {e}"
+            return False, str(e)
+        except itf.BaseError as e:
+            self._start_retry_until = None
+            self.run += 1  # whatever was under way is over
+            self._fail(f"base error: {e}")
+            return False, self.reason
+        self._start_retry_until = None
+        self.reason, self.run, self.notice = "", self.run + 1, ""
+        self._out, self._out_t = None, None  # wait for the new navigator's first output
+        self._command("start")
+        self._set(STARTING)
+        return True, "starting"
 
     def stop(self, reason="STOP"):
         """STOP (page, stop button, exploration finished, exit): Base.stop() now, park once it has stopped
         (tick)."""
         with self._lock:
+            self._start_retry_until = None  # a START still waiting for the base is cancelled too
             if self.state == STOPPING:
                 return
             self.reason = reason
@@ -134,6 +153,8 @@ class Controller:
     def _tick(self, now):
         st = self._status = self.base.status() if self.base is not None else None
         if self.state == IDLE:
+            if self._start_retry_until is not None:
+                self._try_start(self._start_retry_until)
             return
         if self.state in (STARTING, DRIVING) and self.page_timeout_s > 0 \
                 and now - self._t_page > self.page_timeout_s:

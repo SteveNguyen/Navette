@@ -142,7 +142,8 @@ class PoussahBase:
         if self._ready_bit_seen and nav.st == pl.STOPPED:
             # the firmware says when an S0 would pass its tilt check: no guessed delay
             if not nav.f & pl.F_READY_TO_STAND:
-                raise StartRefused("the base is not ready to stand yet (still settling on its rest): try again")
+                raise StartRefused("the base is not ready to stand yet (still settling on its rest): try again",
+                                   transient=True)
             self._sitting_down, self._sat_at = False, None
         if self._sitting_down and nav.st == pl.STOPPED:  # firmware without that bit
             # just landed: the base refuses S0 ("tilt filter off") while it still rocks on its rest (floor test:
@@ -152,9 +153,9 @@ class PoussahBase:
             if nav.t_recv - self._sat_at >= SIT_SETTLE_S:
                 self._sitting_down, self._sat_at = False, None
         if nav.st not in (pl.STOPPED, pl.LIFTOFF, pl.BALANCING):
-            raise StartRefused(f"base state {nav.st} (Stopping): try again")
+            raise StartRefused(f"base state {nav.st} (Stopping): try again", transient=True)
         if self._sitting_down:
-            raise StartRefused("the base is sitting down after its own stop: try again once it sits")
+            raise StartRefused("the base is sitting down after its own stop: try again once it sits", transient=True)
         if not self.dry_run:
             ok, why = self.link.hello_ok()
             if not ok:
@@ -226,7 +227,7 @@ class PoussahBase:
         """Raise StartRefused unless the sitting base is still and on its back rest (see start in the module
         doc)."""
         if max(abs(nav.wl), abs(nav.wr)) >= REST_WHEEL_RAD_S:
-            raise StartRefused(f"the wheels are turning ({nav.wl:+.1f} / {nav.wr:+.1f} rad/s): the base must sit "
+            raise StartRefused(transient=True, message=f"the wheels are turning ({nav.wl:+.1f} / {nav.wr:+.1f} rad/s): the base must sit "
                                "still on its rest")
         back = self.link.hello.kv.get("back") if self.link.hello is not None else None
         if isinstance(back, (int, float)) and not REST_MIN_DEG <= nav.tilt <= back + REST_ABOVE_DEG:

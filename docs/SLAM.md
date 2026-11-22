@@ -322,9 +322,23 @@ the result is logged and shown in the page's message. At exit, chunks with a kno
 <maps_dir>/<home>.npz, the others are saved apart (<home>.unmerged-...). The navigator is unchanged (its own map,
 rebuilt at every START). Tests: tests/test_slam_shadow.py (sim scenario, fake robot loop).
 
-Next: robot tests (each with a go): a first run builds the home map; then carry the robot elsewhere in the
-mapped area, START: relocalisation result vs where it was put (tape marks); runs with look360 to re-measure;
-then step 2 (the navigator in the map frame).
+Robot test 2026-11-22 (run 20261122-133756, one program, 4 STARTs; fixes found on the way: map only drive /
+look frames, the worker thread, place keyframes during turns): exploration ~10 min (corridor, living room; 148
+keyframe images, 7 look360 looks, no perception stall), then 3 carries (lift detected each time):
+- living room, operator's guess "~2 m ahead, ~1 m right, turned right": relocalised (1.50, -2.04, -75 deg),
+  7 of 13 views. Overlay of the chunk's map with this T on the first chunk's: walls within ~0.2-0.4 m: about
+  right. But fragile: recomputed offline from the recorded frames (views picked a little differently), a 4 vs 2
+  vote gave -95 deg (20 deg off: the room visibly rotated in the overlay);
+- near the start (truth ~(0, 0, 0)): relocalised (-0.37, 0.07, -10 deg), 7 of 13 (8 vs 1 offline): corridor
+  walls within ~0.2 m: right;
+- kitchen, not mapped: not relocalised (1 view): right.
+Scan check of the looks (local match, +-1 m): ill-conditioned (sigma 0.3-0.5 m): no help.
+Also: the base's ready-to-stand bit flickers several times a second with the robot still (START refused about
+every other press): the controller now retries a transient refusal for 2 s (START_RETRY_S).
+
+Next: a clearer vote margin (best cluster >= 2 x the next), the cluster's heading as a robust median (and the
+floor relative pose's), the reference = every chunk with a known place, each chunk saved with its T and the
+look's images + matches in the run folder (inspection); then step 2 (the navigator in the map frame).
 
 Order: offline kidnap tests on recorded runs (global matcher + ratio test), map save / load, lift detection
 (adapter), runtime integration behind a flag (default off); then robot tests, each with a go: deliberate lifts
