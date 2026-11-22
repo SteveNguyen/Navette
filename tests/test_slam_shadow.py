@@ -131,6 +131,21 @@ def test_a_handling_starts_a_new_chunk_to_relocalise(tmp_path, seq):
     assert any(p.endswith("flat.npz") for p in written) and any(".unmerged-" in p for p in written)
 
 
+def test_idle_frames_and_handling_before_any_drive_keep_the_first_run_the_map(tmp_path, seq):
+    """Robot test 2026-11-22: the robot was placed (handled) before the first START; the idle frames must not
+    become a chunk, and the run must still become the home map."""
+    cfg = slam_cfg(tmp_path)
+    a = SlamShadow(cfg, "flat", "run1", log=lambda m: None)
+    feed(a, seq, 0, 50, driving=False)                 # idle before START: not mapped
+    assert a.chunk.frames == 0
+    a.add_imu([(t, (0, 0, 0), (0.0, 0.0, 9.742)) for t in np.arange(0.0, 10.0, 0.01)])
+    a.add_imu(lift_samples(20.0))
+    a.add_imu([(t, (0, 0, 0), (0.0, 0.0, 9.742)) for t in np.arange(24.0, 30.0, 0.01)])
+    assert not a.needs_reloc() and len(a.chunks) == 1 and a.chunk.T == (0.0, 0.0, 0.0)
+    feed(a, seq, 50, 250)
+    assert a.save() == [str(tmp_path / "maps" / "flat.npz")]
+
+
 class Nav:
     def __init__(self):
         self.steps, self.observed = 0, 0

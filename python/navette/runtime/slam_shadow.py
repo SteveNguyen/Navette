@@ -119,7 +119,10 @@ class SlamShadow:
         """One navigation step's data (odom: base pose (x, y, theta) in odom; gray: the frame as a grayscale
         image or None)."""
         self._after_handling()
-        if self.handling.active:      # carried: these frames are not part of any chunk
+        # only frames of a drive or of the relocalisation turn: idle frames add nothing, and the robot may be
+        # handled while idle (robot test 2026-11-22: frames before the first START made a chunk without images,
+        # which then was the reference of a relocalisation that could only fail); carried frames never
+        if self.handling.active or not (driving or self.look is not None):
             return
         c = self.chunk
         c.fe.add(t, odom, scan, cam_h, cam_heading)
@@ -197,8 +200,9 @@ class SlamShadow:
         if not self.handling.handled or self.handling.active:
             return
         self.handling.clear()
-        if self.chunk.frames == 0:
-            self.chunk.T = None
+        if self.chunk.frames == 0:  # nothing mapped since the last place was known: only its place is lost
+            if self.ref is not None:
+                self.chunk.T = None
             return
         if self.ref is None and self.chunk.T is not None:  # no map yet: the first chunk is the reference
             self.ref = self.chunk.as_map()
