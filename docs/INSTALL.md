@@ -81,19 +81,33 @@ ssh pollen@reachy-mini.local
 Navette needs its own `bleak` in `~/navette/pylib`: a robot set up for the Python prototype has one in another
 folder, and runs that borrowed it through PYTHONPATH fail with `No module named 'bleak'` without it.
 
+OpenCV: some robots' app environment has none (a second unit, 2026-11-23, Reachy Mini software 1.11: `No module
+named 'cv2'`). Then install it there too, without dependencies so that it never brings a second numpy over the
+robot's own (navette works with OpenCV 4 and 5; the test suite passed with 5.1):
+
+```bash
+/venvs/apps_venv/bin/python -c "import cv2" || \
+    /venvs/apps_venv/bin/python -m pip install --no-deps --target ~/navette/pylib opencv-python-headless
+```
+
 (A later `--upgrade` of the wheel replaces the `navette` package only.) Check:
 
 ```bash
-PYTHONPATH=~/navette/pylib /venvs/apps_venv/bin/python -c "import navette, bleak; print(navette.Navigator())"
+PYTHONPATH=~/navette/pylib /venvs/apps_venv/bin/python -c "import navette, bleak, cv2; print(navette.Navigator())"
 PYTHONPATH=~/navette/pylib /venvs/apps_venv/bin/python -c \
     "from navette.config import load; load('$HOME/navette/robot/reachy_poussah.toml'); print('config ok')"
 ```
 
-Optional, once per software version: the test suite on the robot (~7 min; copy `navette/tests` over first). It
-checks that the CM4's maths library gives the same results as the laptop:
+Optional, once per software version or new unit: the test suite on the robot (~7 min). It checks that the CM4's
+maths and OpenCV give the same results as the laptop. Copy `navette/tests` and `navette/robots` over (the tests
+read the repository's config, calibration and vocabulary); pytest goes into a folder of its own, the runtime
+never sees it:
 
 ```bash
-PYTHONPATH=~/navette/pylib /venvs/apps_venv/bin/python -m pytest -q -p no:cacheprovider ~/navette/tests
+scp -r navette/tests navette/robots pollen@reachy-mini.local:navette/
+ssh pollen@reachy-mini.local
+/venvs/apps_venv/bin/python -m pip install --target ~/navette/testlib pytest httpx    # once
+PYTHONPATH=~/navette/pylib:~/navette/testlib /venvs/apps_venv/bin/python -m pytest -q -p no:cacheprovider ~/navette/tests
 ```
 
 ## 4. Before each session
