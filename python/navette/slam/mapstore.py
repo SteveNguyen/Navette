@@ -59,7 +59,10 @@ def save(path, m):
 
 def load(path, vocab=None):
     """The saved map; vocab (places.Vocabulary): needed to load its place database (else places is None)."""
-    a = np.load(path, allow_pickle=False)
+    # every array read once: an NpzFile decompresses an array again at each a[key], and the loops below (and
+    # PlaceDB.from_arrays) slice them per submap / image (a 4 MB map took 16 s on a laptop, ~55 s on the CM4)
+    with np.load(path, allow_pickle=False) as z:
+        a = {k: z[k] for k in z.files}
     if int(a["format"]) != FORMAT:
         raise ValueError(f"{path}: map format {int(a['format'])}, this code reads {FORMAT}")
     subs, ip, io = [], 0, 0
