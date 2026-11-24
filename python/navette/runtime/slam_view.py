@@ -53,11 +53,19 @@ class SlamView:
                 img[row + dr, col + dc] = color
 
     def draw(self, chunk_points=None, robot=None, line1="", line2=""):
-        """The picture (BGR): chunk_points ((N, 2), map frame) in orange, robot (x, y, heading) or None."""
-        if not len(self.map_points):  # a new home: frame on the chunk itself (it is the map), every picture
-            pts = [] if chunk_points is None else list(np.asarray(chunk_points, float).reshape(-1, 2))
-            pts += [robot[:2]] if robot is not None else []
+        """The picture (BGR): chunk_points ((N, 2), map frame) in orange, robot (x, y, heading) or None. The
+        frame holds everything: a new home's frames on the chunk (it is the map) every picture; with a saved map,
+        the frame grows when the chunk or the robot leaves it (robot test 2026-11-24: a misplaced chunk and the
+        robot were drawn off the picture)."""
+        pts = [] if chunk_points is None else list(np.asarray(chunk_points, float).reshape(-1, 2))
+        pts += [robot[:2]] if robot is not None else []
+        if not len(self.map_points):
             self._set_frame(np.asarray(pts or [[0.0, 0.0]], float))
+        elif pts:
+            pts = np.asarray(pts, float)
+            lo, hi = self._frame[:2]
+            if (pts.min(0) < lo).any() or (pts.max(0) > hi).any():
+                self._set_frame(np.vstack([self.map_points, pts]))
         img = self._bg.copy()
         if chunk_points is not None:
             self._dots(img, np.asarray(chunk_points, float).reshape(-1, 2), ORANGE)

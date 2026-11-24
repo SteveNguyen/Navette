@@ -268,7 +268,10 @@ def test_reachy_config_gives_the_core_defaults_exactly():
     pinned = cfg.replace("explore", **{k: getattr(core, k) for k in REACHY_SWITCHES})
     assert loop.navigator_params(pinned)["explore"] == navette.ExploreParams(rotate_in_place=True)
     assert p["explore"].v_set == [0.1, 0.2, 0.3] and p["explore"].moving_v == 0.05
-    assert p["grid"] == {"robot_radius": 0.13} and navette.OccupancyGrid(**p["grid"]).n == navette.OccupancyGrid().n
+    # the map's size: the robot's own (40 m, the core's 24 m was too small for an office), the rest the core's
+    assert p["grid"] == {"robot_radius": 0.13, "size_m": 40.0} and navette.OccupancyGrid(**p["grid"]).n == 800
+    live = loop.navigator_params(cfg.replace("slam", enabled=True, live=True))["grid"]
+    assert live["max_keyframes"] == loop.LIVE_MAX_KEYFRAMES   # [slam] live: rebuilds keep a long run's start
     assert p["safety"] == navette.SafetyParams(radius=0.13, margin=0.05, v_max=0.4, decel=0.64, latency=0.9 + 0.63,
                                                unseen_m=0.35, reverse_max=0.0, step=0.02, n_speeds=20)
     assert p["frontier"].clear == 0.18 == p["safety"].radius + p["safety"].margin and p["frontier"].blind == 0.5
@@ -286,7 +289,7 @@ def test_a_bigger_slower_robot_gets_its_own_geometry_and_speeds():
     cfg = cfg.replace("footprint", radius=0.3, margin=0.1).replace("camera", blind_m=0.8)
     cfg = cfg.replace("safety", v_max=0.08).replace("controller", v_max=0.06)
     p = loop.navigator_params(cfg)
-    assert p["grid"] == {"robot_radius": 0.3}
+    assert p["grid"] == {"robot_radius": 0.3, "size_m": 40.0}
     assert p["frontier"].clear == pytest.approx(0.4) and p["frontier"].blind == 0.8
     assert p["frontier"].clear == p["safety"].radius + p["safety"].margin  # the collision monitor's clearance
     # every candidate (0.1, 0.2, 0.3) is above what the collision monitor plans for: one is kept, its v_max

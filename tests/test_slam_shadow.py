@@ -17,7 +17,7 @@ from navette.runtime import cli, loop, slam_shadow  # noqa: E402
 from navette.runtime import controller as ctl  # noqa: E402
 from navette.runtime.slam_shadow import RelocLook, SlamShadow  # noqa: E402
 from navette.slam import mapstore, places  # noqa: E402
-from navette.slam.metrics import compose, inverse  # noqa: E402
+from navette.slam.metrics import compose, inverse, wrap  # noqa: E402
 from navette.testing.fakes import FakeNavigator, FakeRobot, FakeUpFilter, FakeWorld  # noqa: E402
 
 from sim_slam import scenario  # noqa: E402
@@ -248,6 +248,39 @@ def test_the_page_picture_shows_the_stretch_on_the_saved_map(tmp_path, seq, monk
     assert (orange & near_grey).sum() > 0.7 * orange.sum()
 
 
+def test_saved_images_follow_the_loop_corrections(tmp_path, seq):
+    """2026-11-24: the keyframe images were saved at their odometry poses while the submaps were loop-corrected
+    (a 33 min run: up to 1.6 m apart). Each image is moved by the front end's correction at its frame."""
+    cfg = slam_cfg(tmp_path)
+    a = SlamShadow(cfg, "flat", "run1", log=lambda m: None)
+    gray = np.full((36, 64), 128, np.uint8)
+    for i in range(80):
+        a.step(seq.t[i], tuple(seq.odom[i]), seq.scan(i), seq.cam_h[i], 0.0, gray, True)
+    c = a.chunk
+    assert len(c.db) >= 2 and len(c.kf_frames) == len(c.db)
+    n = len(c.fe.times())
+    corr = np.zeros((n, 3))
+    corr[:, 1] = np.arange(n) * 0.01          # a correction growing along the path (as a loop bends it)
+    c.fe.corrections = lambda: corr
+    m = c.as_map((0.0, 0.0, 0.0))
+    for k in range(len(c.db)):
+        d = np.asarray(m.places.poses[k]) - np.asarray(c.db.poses[k]) - [0, 0.01 * c.kf_frames[k], 0]
+        d[2] = wrap(d[2])
+        assert np.allclose(d, 0, atol=1e-9)
+
+
+def test_the_picture_grows_to_show_a_chunk_off_the_saved_map():
+    from navette.runtime.slam_view import ORANGE, ROBOT, SlamView
+
+    v = SlamView(np.array([[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]]))
+    chunk = np.array([[8.0, 9.0], [9.0, 9.0], [9.0, 10.0]])   # 7 m away: a misplaced stretch
+    img = v.draw(chunk, (9.5, 9.5, 0.0))
+    assert (img == ORANGE).all(-1).sum() >= 3 * 4 and (img == ROBOT).all(-1).any()
+    assert max(img.shape[:2]) <= 480 + 40 + 1                   # still the page's size: the scale changed
+    inside = v.draw(np.array([[1.0, 1.0]]), (1.0, 1.0, 0.0))   # back inside: the frame is kept
+    assert inside.shape == img.shape
+
+
 def test_not_relocalised_is_saved_apart(tmp_path, seq, monkeypatch):
     cfg = slam_cfg(tmp_path)
     a = SlamShadow(cfg, "flat", "run1", log=lambda m: None)
@@ -416,6 +449,7 @@ def test_reference_has_every_located_chunk_and_inspection_files(tmp_path, seq, m
     kp, d = np.zeros((10, 2), np.float32), rng.integers(0, 256, (10, 32), dtype=np.uint8)
     feed(sh, seq, 0, 60)
     sh.chunk.db.add((1.0, 0.0, 0.0), kp, d, tag=5.0)
+    sh.chunk.kf_frames.append(sh.chunk.frames - 1)  # as _step: every image with its front-end frame
 
     def lift(t0):
         sh.add_imu([(t, (0, 0, 0), (0.0, 0.0, 9.742)) for t in np.arange(t0, t0 + 10.0, 0.01)])
@@ -439,6 +473,7 @@ def test_reference_has_every_located_chunk_and_inspection_files(tmp_path, seq, m
     assert len(list(look.glob("view_*.jpg"))) == 3 and v["accepted"] and v["votes"][0]["entry_tag"] == 5.0
     feed(sh, seq, 61, 120)
     sh.chunk.db.add((1.0, 0.0, 0.0), kp, d, tag=7.0)
+    sh.chunk.kf_frames.append(sh.chunk.frames - 1)
     lift(300.0)
     feed(sh, seq, 120, 121)
     ref = sh.reference()

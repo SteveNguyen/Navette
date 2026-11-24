@@ -263,6 +263,15 @@ class SlamFrontEnd:
         """(N, 3) odometry base poses of the frames fed."""
         return np.array(self._odom, float).reshape(-1, 3)
 
+    def times(self):
+        """(N,) times of the frames fed."""
+        return np.array(self._t, float)
+
+    def corrections(self):
+        """(N, 3) map -> odom correction at each frame fed: corrected pose = correction o odometry pose. A loop
+        bends the path, so this varies along it; the last one is map_to_odom()."""
+        return compose(self.poses(), inverse(self.odometry())) if self._t else np.zeros((0, 3))
+
     def frame_submaps(self):
         """(N,) submap index of each frame."""
         return np.array(self._submap, int)

@@ -12,7 +12,8 @@ the page shows a joystick, whose requests go through the collision monitor; --se
 recording session, kept in the run's meta.json; --record keyframes: keep only frames for a floor dataset
 (navette.runtime.keyframes), the run then cannot be replayed. --slam: SLAM shadow mode for this run (config
 [slam]; docs/SLAM.md version 2): the run builds and saves the map of --home (default "home") and relocalises in
-it at a START with an unsure pose (a turn in place first); navigation is unchanged.
+it at a START with an unsure pose (a turn in place first); navigation is unchanged. --slam-live: --slam, and the
+navigator's pose and map follow the SLAM's loop closures (navette.runtime.slam_live).
 --replay also takes a folder of runs (each replayed in its own output folder).
 The other options override the robot config for this run.
 """
@@ -73,6 +74,8 @@ def build_parser():
                           "apart, none while turning (navette.runtime.keyframes; ~0.1 GB/h, no replay), for a "
                           "floor dataset")
     rob.add_argument("--slam", action="store_true", help="SLAM shadow mode for this run (config [slam])")
+    rob.add_argument("--slam-live", action="store_true",
+                     help="--slam, and the navigator's pose and map follow its loop closures ([slam] live)")
     rob.add_argument("--home", type=session_name, default="home",
                      help="the map's name (with --slam or [slam] enabled): <maps_dir>/<home>.npz")
     rob.add_argument("--dry-run", action="store_true", help="nothing moves the base: commands are logged, not sent")
@@ -96,10 +99,13 @@ def load_config(args):
                                 ("page", "timeout_s", args.page_timeout_s)):
         if value is not None:
             cfg = cfg.replace(section, **{key: value})
-    if getattr(args, "slam", False):
+    live = getattr(args, "slam_live", False)
+    if getattr(args, "slam", False) or live:
         if not cfg.slam.vocab:
             raise SystemExit(f"--slam: {args.robot} has no [slam] table (vocab)")
         cfg = cfg.replace("slam", enabled=True)
+    if live:
+        cfg = cfg.replace("slam", live=True)
     return cfg
 
 

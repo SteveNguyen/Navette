@@ -73,6 +73,57 @@ def test_start_stop():
     assert s["state"] == "IDLE" and s["reason"] == "STOP (page)" and s["v"] == 0
 
 
+STOP_SCENARIOS = """
+let t = 0;
+const now = () => t, sleep = async (ms) => { t += ms; };
+function fakeFetch(lostStops) {  // the controller: DRIVING until a STOP gets through
+  const f = async (url, opts) => {
+    if (url === '/api/stop') {
+      f.sent++;
+      if (f.sent <= lostStops) throw new Error('network');
+      f.state = 'STOPPING';
+      return {json: async () => ({ok: true})};
+    }
+    return {json: async () => ({state: f.state})};
+  };
+  f.sent = 0; f.state = 'DRIVING';
+  return f;
+}
+(async () => {
+  const out = {};
+  let f = fakeFetch(1);
+  out.lostOnce = [await confirmStop(f, sleep, now, 10000, 300, () => false), f.sent];
+  t = 0; f = fakeFetch(1e9);
+  out.allLost = [await confirmStop(f, sleep, now, 10000, 300, () => false), f.sent, t];
+  t = 0; f = fakeFetch(1e9);
+  out.started = [await confirmStop(f, sleep, now, 10000, 300, () => f.sent >= 3), f.sent];
+  t = 0; f = fakeFetch(0); f.state = 'IDLE';
+  out.idle = [await confirmStop(f, sleep, now, 10000, 300, () => false), f.sent];
+  console.log(JSON.stringify(out));
+})();
+"""
+
+
+def test_the_stop_button_sends_again_until_the_robot_confirms():
+    """Robot test 2026-11-24: a STOP press was lost over a flaky WiFi, the robot kept exploring. The page's
+    confirmStop (run here with Node, the page's own code) resends until the status shows STOPPING / IDLE."""
+    import shutil
+    import subprocess
+
+    if shutil.which("node") is None:
+        pytest.skip("no node")
+    html = page.page_html(2.0, 2.0)
+    js = html[html.index("// BEGIN confirmStop"):html.index("// END confirmStop")]
+    r = subprocess.run(["node", "-e", js + STOP_SCENARIOS], capture_output=True, text=True, timeout=30)
+    out = json.loads(r.stdout)
+    assert out["lostOnce"] == [True, 2]               # the lost one is sent again
+    ok, sent, t = out["allLost"]
+    assert not ok and 30 <= sent <= 36 and t >= 10000  # every 300 ms for 10 s, then "not confirmed"
+    assert out["started"] == [False, 3]               # START pressed: no more STOP sent
+    assert out["idle"] == [True, 1]
+    assert 'onclick="stopButton()"' in html and "STOP NOT CONFIRMED" in html and "__" not in html
+
+
 @pytest.mark.parametrize("kw", [{}, {"data": {"a": "1"}}, {"content": "{}", "headers": {"Content-Type": "text/plain"}}])
 def test_start_stop_need_a_json_request(kw):
     """What a cross-origin page can send without a CORS preflight (no body, a form, text/plain) is refused;

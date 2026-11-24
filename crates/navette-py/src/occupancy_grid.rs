@@ -133,6 +133,53 @@ impl PyOccupancyGrid {
             .collect()
     }
 
+    /// Times (s) of the keyframes, oldest first (the order of `keyframes`).
+    #[getter]
+    fn keyframe_times(&self) -> Vec<f64> {
+        self.inner.keyframes().iter().map(|k| k.t).collect()
+    }
+
+    /// An independent copy (map, keyframes, parameters), e.g. to rebuild it in another thread while this one
+    /// stays in use.
+    fn copy(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
+
+    /// Integrate src's keyframes start.. (oldest first) into this grid as new keyframes at the given poses (one
+    /// per keyframe), as update(force=True) would: same scan, sigma, height, range. For a grid rebuilt from a
+    /// copy of src: the keyframes src took meanwhile.
+    fn append_keyframes(
+        &mut self,
+        py: Python<'_>,
+        src: PyRef<'_, Self>,
+        start: usize,
+        poses: Vec<[f64; 3]>,
+    ) -> PyResult<()> {
+        let tail = src.inner.keyframes().get(start..).unwrap_or(&[]);
+        if poses.len() != tail.len() {
+            return Err(PyValueError::new_err(format!(
+                "{} poses for {} keyframes",
+                poses.len(),
+                tail.len()
+            )));
+        }
+        let inner = &mut self.inner;
+        py.detach(|| {
+            for (k, p) in tail.iter().zip(poses) {
+                inner.update(k.t, pose2(p), &k.scan, k.sigma, k.h, k.max_range, true);
+            }
+        });
+        Ok(())
+    }
+
+    /// Exchange the contents (map, keyframes, parameters) of the two grids, e.g. the navigator's grid with a
+    /// rebuilt copy: the navigator keeps its grid object.
+    fn swap(&mut self, mut other: PyRefMut<'_, Self>) {
+        std::mem::swap(&mut self.inner, &mut other.inner);
+    }
+
     /// Replace the keyframe poses (one (x, y, theta) per keyframe), e.g. by corrected ones; replay() then
     /// rebuilds the grid from them.
     fn set_keyframe_poses(&mut self, poses: Vec<[f64; 3]>) -> PyResult<()> {

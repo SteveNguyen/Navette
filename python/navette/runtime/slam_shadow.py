@@ -1,7 +1,8 @@
 """SLAM in shadow mode (docs/SLAM.md, version 2; config [slam], off by default): the run builds a map, saves it
 per home, and relocalises in it on START when its pose is unsure. Nothing here changes what the robot does,
 except the relocalisation turn in place at such a START (RelocLook). The result is logged and shown on the
-page; the navigator keeps its own map, rebuilt at every START as before.
+page; the navigator keeps its own map, rebuilt at every START as before. With [slam] live (off by default), the
+navigator's pose and map follow the current chunk's loop closures (runtime.slam_live; published by _publish).
 
 Chunks: the frames between two handlings (navette.runtime.handling: lifted / carried while sitting) form one
 chunk with its own SLAM front end and keyframe image database, in the odometry frame. A chunk's place in the
@@ -118,6 +119,7 @@ class Chunk:
         self.kf_frames = []    # fe frame index of each place keyframe (db entry)
         self.last_retry = 0.0  # cum at the last retry while driving
         self.refine = None     # an accepted look waiting for its scan refinement (SlamShadow._try_refine)
+        self.loops = 0         # loop closures accepted so far (the version of its published correction)
 
     def as_map(self, T=None):
         """This chunk as a SavedMap in the map frame (T, default its own)."""
@@ -128,9 +130,22 @@ class Chunk:
         m = mapstore.from_frontend(self.fe)
         m.poses = compose(np.broadcast_to(T, m.poses.shape), m.poses) if len(m.poses) else m.poses
         db = PlaceDB(self.db.vocab)
-        db.extend(self.db, tuple(T))
+        db.extend(self.places(), tuple(T))
         m.places = db
         return m
+
+    def places(self):
+        """The keyframe images at their loop-corrected poses (chunk frame): each one's odometry pose moved by the
+        front end's correction at its frame. Found 2026-11-24: saved at their odometry poses, the images of a
+        33 min run were up to the run's drift (1.6 m, 33 deg) away from the corrected walls, and their votes."""
+        from navette.slam.places import PlaceDB
+
+        db = PlaceDB(self.db.vocab)
+        corr = self.fe.corrections()
+        for k in range(len(self.db)):
+            pose = compose(corr[self.kf_frames[k]], np.asarray(self.db.poses[k], float))
+            db.add(tuple(pose), self.db.kps[k], self.db.descs[k], self.db.tags[k], self.db.hists[k])
+        return db
 
 
 def merge(a, b):
@@ -177,7 +192,8 @@ class SlamShadow:
         self.last = None                 # last places.PlaceResult
         self.relocalising = False        # an end of look requested, not done yet
         self.dropped = 0
-        self.view_jpg = None             # the page's picture (_update_view), redrawn every VIEW_S while mapping
+        self.correction = None           # [slam] live: the current chunk's corrections (runtime.slam_live)
+        self.view_jpg = None            # the page's picture (_update_view), redrawn every VIEW_S while mapping
         self._view, self._view_t, self._view_failed = None, -math.inf, False
         self._q = queue.Queue() if threaded else None
         self._worker = None
@@ -267,6 +283,8 @@ class SlamShadow:
             return
         c = self.chunk
         c.fe.add(t, odom, scan, cam_h, cam_heading)
+        if self.cfg.live:
+            self._publish(c)
         c.cum.append(c.cum[-1] + math.hypot(odom[0] - c.last_odom[0], odom[1] - c.last_odom[1]) if c.cum else 0.0)
         c.last_odom = odom
         c.frames += 1
@@ -295,6 +313,16 @@ class SlamShadow:
         if t - self._view_t >= VIEW_S:
             self._view_t = t
             self._update_view()
+
+    def _publish(self, c):
+        """[slam] live: after a new loop closure of chunk c, its corrections for the navigator (runtime.slam_live;
+        a new object: the perception loop reads it without a lock)."""
+        from navette.runtime.slam_live import Correction
+
+        n = sum(m.edge is not None for m in c.fe.matches)
+        if n != c.loops:
+            c.loops = n
+            self.correction = Correction(self.chunks.index(c), n, c.fe.times(), c.fe.corrections())
 
     # --- the page's picture (runtime.slam_view)
     def _update_view(self):
@@ -393,7 +421,7 @@ class SlamShadow:
             db.extend(self.saved.places)
         for c in self.chunks[:-1]:
             if c.T is not None:
-                db.extend(c.db, tuple(c.T))
+                db.extend(c.places(), tuple(c.T))
         return db
 
     def _inspect(self, look, ref, r):

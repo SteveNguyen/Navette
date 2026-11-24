@@ -230,6 +230,32 @@ def test_keyframe_poses_can_be_corrected_before_replay():
     assert status(g, (1.02, 1.0)) == "obstacle" and status(g, (1.02, 0.0)) != "obstacle"
 
 
+def test_copy_rebuild_append_and_swap():
+    """The [slam] live rebuild (runtime.slam_live): a copy is rebuilt with corrected poses while the original
+    takes more keyframes; those are appended to the copy, which then replaces the original's contents."""
+    g = OccupancyGrid(size_m=8)
+    g.update(0.0, (0, 0, 0), scan(WALL))
+    g.update(1.0, (0.3, 0.1, 0.4), scan())
+    c = g.copy()
+    assert c.keyframes == g.keyframes and c.keyframe_times == g.keyframe_times == [0.0, 1.0]
+    assert np.array_equal(c.log_odds, g.log_odds) and (c.x0, c.y0) == (g.x0, g.y0)
+    c.set_keyframe_poses([(0.0, 1.0, 0.0), (0.3, 1.1, 0.4)])  # the copy only
+    c.replay()
+    assert g.keyframes[0] == (0.0, 0.0, 0.0) and status(g, (1.02, 0.0)) == "obstacle"
+    g.update(2.0, (0.0, -1.5, 0.0), scan(WALL), force=True)  # the original goes on meanwhile
+    with pytest.raises(ValueError):
+        c.append_keyframes(g, 2, [])
+    c.append_keyframes(g, 2, [(0.0, -0.5, 0.0)])  # its new keyframe, moved like the others (+1 m in y)
+    assert c.keyframe_times == [0.0, 1.0, 2.0] and c.keyframes[2] == (0.0, -0.5, 0.0)
+    g.swap(c)
+    assert g.keyframes == [(0.0, 1.0, 0.0), (0.3, 1.1, 0.4), (0.0, -0.5, 0.0)]
+    assert c.keyframes == [(0.0, 0.0, 0.0), (0.3, 0.1, 0.4), (0.0, -1.5, 0.0)]  # the other holds the old contents
+    assert status(g, (1.02, 1.0)) == "obstacle" and status(g, (1.02, 0.0)) != "obstacle"
+    full = g.copy()
+    full.replay()  # rebuilt + appended = all three integrated at their corrected poses
+    assert np.array_equal(full.log_odds, g.log_odds)
+
+
 def test_the_keyframe_holds_a_copy_of_the_scan():
     g = OccupancyGrid(size_m=8)
     s = scan(WALL)

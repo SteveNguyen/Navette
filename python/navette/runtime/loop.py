@@ -184,6 +184,10 @@ class Joystick:
 
 
 MOVING_V = 0.05  # m/s: applied speed from which the arc controller counts the robot as moving (its default)
+# [slam] live: keyframes the navigator's map keeps (the core's 4000: ~33 min at one keyframe per 0.5 s). A rebuild
+# after a loop closure starts from the kept keyframes only: with 4000 it would erase what the first of a longer
+# run saw. 12000: ~100 min, ~90 MB (~7.5 KB each), twice that while a rebuild runs on a copy.
+LIVE_MAX_KEYFRAMES = 12000
 
 
 def navigator_params(cfg):
@@ -192,6 +196,7 @@ def navigator_params(cfg):
     robot's geometry and speeds is derived here, in one place, from the config; the rest keeps the core's
     defaults (tuning, not geometry):
       footprint.radius            -> the footprint the grid marks free
+      perception.map_size_m       -> the grid's size (and LIVE_MAX_KEYFRAMES keyframes with [slam] live)
       footprint.radius + margin   -> the distance the planner's paths keep from obstacles (the collision
                                      monitor's clearance)
       camera.blind_m              -> the planner's blind disk
@@ -210,8 +215,11 @@ def navigator_params(cfg):
     v_set = [v for v in cfg.explore.v_set if v <= cfg.safety.v_max] or [cfg.safety.v_max]
     moving_v = min(MOVING_V, 0.5 * min(min(v_set), cfg.controller.v_max))
     switches = {f.name: getattr(cfg.explore, f.name) for f in dataclasses.fields(cfg.explore) if f.name != "v_set"}
+    grid = {"robot_radius": radius, "size_m": cfg.perception.map_size_m}
+    if cfg.slam.enabled and cfg.slam.live:
+        grid["max_keyframes"] = LIVE_MAX_KEYFRAMES
     return {"safety": navette.SafetyParams(**cfg.safety_params()),
-            "grid": {"robot_radius": radius},
+            "grid": grid,
             "frontier": navette.FrontierParams(clear=radius + margin, blind=cfg.camera.blind_m),
             "explore": navette.ExploreParams(v_set=v_set, moving_v=moving_v, rotate_in_place=True, **switches)}
 
@@ -271,7 +279,8 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
     every navigation step while the controller is DRIVING (not the glance's frames); the frames it keeps go to
     camera.save(frame), which a camera opened for keyframes has.
     slam: a navette.runtime.slam_shadow.SlamShadow (config [slam] on), or None: fed every navigation step and the
-    IMU samples; a START with an unsure pose turns in place first (RelocLook); the map is saved at exit."""
+    IMU samples; a START with an unsure pose turns in place first (RelocLook); the map is saved at exit. With
+    [slam] live, the navigator's pose and map follow its loop closures (navette.runtime.slam_live)."""
     camera, imu, base = robot.camera, robot.imu, robot.base
     fs = free_space(camera)
     behaviour = behaviour or cfg.behaviour.default
@@ -320,6 +329,11 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
         # is carried while the base's wheels stay still: the map would smear)
         odometry = base is not None and not dry_run
         nav, nav_run, motion = make_navigator(odometry), ctrl.run, BaseMotion()
+        live = None
+        if slam is not None and cfg.slam.live and odometry:  # the navigator follows the loop closures
+            from navette.runtime.slam_live import SlamLive
+
+            live = SlamLive(slam, log)
         glance, glance_pending = None, False
         if robot.head is not None:
             g = cfg.glance
@@ -369,7 +383,10 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
             if not usable_camera_pose(cam_h, cam_heading):
                 status.message = f"camera pose not usable (height {cam_h:.3f} m)"
                 continue
-            x, y, th = loc.pose()
+            if live is not None and ctrl.run != nav_run:
+                live.start()  # START (below): the new navigator's map is empty
+            # [slam] live: the SLAM-corrected pose (the odometry moved by the current loop-closure correction)
+            x, y, th = loc.pose() if live is None else live.pose(t, loc.pose())
             pose = (x, y, th + cam_heading)  # heading: the base's + the camera's in the base frame
             if ctrl.run != nav_run:  # START: a new exploration from here, with an empty map
                 nav, nav_run, t_prev = make_navigator(odometry), ctrl.run, None
@@ -421,6 +438,8 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
             if req is not None:  # teleop: the operator's last request, aged by the navigator
                 nav.set_request(*req)
             out = nav.step(t, dt, pose, scan, cam_h, a, v, w, v_prev)
+            if live is not None:
+                live.poll(nav)  # between navigator calls: a corrected map swapped in, or its rebuild started
             c3 = time.perf_counter()
             # age measured from the frame's capture; outputs of a navigator from before a START that happened
             # during this step are dropped by the controller (run id)
@@ -448,7 +467,8 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
             status.nav_state = out.state
             status.v_req, status.w_req, status.v_ok, status.w_ok = out.v_req, out.w_req, out.v, out.w
             status.cam_h, status.pitch = round(cam_h, 3), round(pitch, 1)
-            status.message = ("DRY RUN " if dry_run else "") + (slam.status if slam is not None else "")
+            status.message = ("DRY RUN " if dry_run else "") + (slam.status if slam is not None else "") \
+                + (f" | {live.status}" if live is not None else "")
             if slam is not None:
                 status.slam_map = slam.view_jpg  # drawn by the shadow's worker (a reference: no copy)
             preview_ms = 0.0

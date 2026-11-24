@@ -9,7 +9,8 @@ by the robot's own app server.
                       step's request v_req / w_req and what the collision monitor allowed of it, v_ok / w_ok).
                       Every call is a heartbeat of the controller's page dead-man.
   POST /api/start     START: {"ok", "status"}   all three need Content-Type: application/json:
-  POST /api/stop      STOP:  {"ok", "status"}   415 otherwise
+  POST /api/stop      STOP:  {"ok", "status"}   415 otherwise. The page's STOP button sends it again until
+                      /api/status shows STOPPING or IDLE (confirmStop: STOP_RETRY_MS, up to STOP_TRY_MS)
   POST /api/teleop    {"v": m/s, "w": rad/s}: the operator's request (teleop runs only: 409 otherwise; 400 if v
                       or w is not a finite number). Also a heartbeat. The navigator holds it for teleop.timeout_s
                       (operator dead-man) and sends it through the collision monitor like any request.
@@ -50,8 +51,9 @@ PAGE = """<!doctype html>
  .held { color: #ff6060; font-weight: bold; }
  #notice { color: #ff6060; font-weight: bold; white-space: pre-wrap; margin-top: 8px; }
 </style></head><body>
-<div><button id="start" onclick="post('start')">START</button>
-<button id="stop" onclick="post('stop')">STOP</button></div>
+<div><button id="start" onclick="startButton()">START</button>
+<button id="stop" onclick="stopButton()">STOP</button></div>
+<div id="stopnote" class="held"></div>
 <div id="notice"></div>
 <div id="status">...</div>
 <img id="preview" alt="no preview yet">
@@ -65,6 +67,38 @@ async function post(what, body) {
                                           body: JSON.stringify(body || {})});
   const j = await r.json();
   if (what !== 'teleop') document.getElementById('status').textContent = j.status;
+}
+// BEGIN confirmStop (tests/test_runtime_page.py runs it with Node)
+// STOP until the robot confirms it (robot test 2026-11-24: one STOP press over a flaky WiFi was lost silently while
+// the status polls got through, and the robot kept exploring): POST /api/stop, then read /api/status; again every
+// retryMs until the controller is STOPPING or IDLE, for at most tryMs. -> true (confirmed) or false (not
+// confirmed, or cancelled() became true: a START pressed meanwhile).
+async function confirmStop(fetchFn, sleep, now, tryMs, retryMs, cancelled) {
+  const tEnd = now() + tryMs;
+  while (!cancelled()) {
+    try {
+      await fetchFn('/api/stop', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
+      const s = await (await fetchFn('/api/status')).json();
+      if (s.state === 'STOPPING' || s.state === 'IDLE') return true;
+    } catch (e) {}  // lost: try again
+    if (now() >= tEnd) return false;
+    await sleep(retryMs);
+  }
+  return false;
+}
+// END confirmStop
+let stopId = 0;  // the STOP press in progress; START or a newer press supersedes it
+async function stopButton() {
+  const id = ++stopId, note = document.getElementById('stopnote');
+  note.textContent = 'stopping...';
+  const ok = await confirmStop(fetch, (ms) => new Promise((r) => setTimeout(r, ms)), Date.now,
+                               __STOP_TRY_MS__, __STOP_RETRY_MS__, () => stopId !== id);
+  if (stopId === id) note.textContent = ok ? '' : 'STOP NOT CONFIRMED: press STOP again';
+}
+function startButton() {
+  stopId++;  // a STOP still retrying is cancelled: START is the operator's newer decision
+  document.getElementById('stopnote').textContent = '';
+  post('start');
 }
 function fmt(s) {
   const b = s.base;
@@ -147,6 +181,8 @@ setInterval(poll, __POLL_MS__); poll();
 
 POLL_S = 0.5  # the page's poll period, unless the page dead-man needs it shorter
 JOY_MS = 100  # joystick send period while the thumb is down (~10 Hz; the operator's dead-man is teleop.timeout_s)
+STOP_RETRY_MS = 300   # a STOP press is sent again this often until the status shows it (confirmStop) ...
+STOP_TRY_MS = 10000   # ... for at most this long; then the page says "STOP NOT CONFIRMED"
 
 
 def poll_period(timeout_s):
@@ -161,7 +197,8 @@ def page_html(timeout_s=2.0, preview_s=2.0, teleop=False):
     poll_s = poll_period(timeout_s)
     return PAGE.replace("__POLL_MS__", str(round(poll_s * 1000))).replace(
         "__PREVIEW_EVERY__", str(max(1, round(preview_s / poll_s)))).replace(
-        "__TELEOP__", "true" if teleop else "false").replace("__JOY_MS__", str(JOY_MS))
+        "__TELEOP__", "true" if teleop else "false").replace("__JOY_MS__", str(JOY_MS)).replace(
+        "__STOP_RETRY_MS__", str(STOP_RETRY_MS)).replace("__STOP_TRY_MS__", str(STOP_TRY_MS))
 
 
 def add_routes(app, ctrl, status, timeout_s=2.0, preview_s=2.0, joystick=None):

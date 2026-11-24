@@ -198,7 +198,9 @@ def explore_corridor(switches, steps=2000, seed=1, trace=None):
     from navette.runtime.controller import cap_speed
 
     cfg = config.load(ROBOT_TOML)
-    cfg = cfg.replace("explore", **switches)
+    # the map size the measurements below were made with: one seeded run, and the exploration's choices change
+    # with the grid's size (40 m: off 4 reversals, on 5; spin time and blocks still lower with the switches on)
+    cfg = cfg.replace("explore", **switches).replace("perception", map_size_m=24.0)
     nav = loop.new_navigator(cfg, "explore", cfg.behaviour.forward_v, True)
     sim = sim2d.Sim(*corridor(), seed=seed, noise=0.01, w_lag_s=W_LAG_S)
     cmds = []

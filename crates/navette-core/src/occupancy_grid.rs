@@ -156,6 +156,7 @@ pub struct Keyframe {
     pub max_range: Option<f64>,
 }
 
+#[derive(Clone)]
 pub struct OccupancyGrid {
     params: OccupancyGridParams,
     /// Cells per side.

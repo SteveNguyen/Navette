@@ -49,6 +49,7 @@ class Perception:
     near_n: int            # counts only if near in near_k of the last near_n scans; 1 of 1 = off (the core default)
     pose_at_capture: bool  # a frame's pose: the odometry interpolated at its capture time (Frame.t); false: the
     #                        latest odometry when the frame arrived (OdometryLocalization)
+    map_size_m: float      # m, side of the navigator's map (OccupancyGrid size_m), centred where START happened
 
 
 @dataclass(frozen=True)
@@ -137,9 +138,11 @@ class Slam:
     look_w: float        # rad/s of the relocalisation turn in place
     look_deg: float      # deg turned by it
     view_deg: float      # deg between two of its views
+    live: bool           # the navigator's pose and map follow the current chunk's loop closures (runtime.slam_live;
+    #                      needs enabled); false: shadow only
 
 
-SLAM_OFF = Slam(False, "~/navette/maps", "", 0.4, 380.0, 30.0)
+SLAM_OFF = Slam(False, "~/navette/maps", "", 0.4, 380.0, 30.0, False)
 
 
 @dataclass(frozen=True)
@@ -184,7 +187,7 @@ _NUMBER = {"float": (int, float), "int": (int,), "str": (str,)}
 # nothing), and the page port is a port.
 _OPTIONAL = {"slam": Slam}  # tables that may be absent (then: their *_OFF default)
 _POSITIVE = {"safety": ("v_max", "decel", "step", "n_speeds"), "slam": ("look_w", "look_deg", "view_deg"),
-             "perception": ("stale_s", "imu_max_age_s", "near_k", "near_n"),
+             "perception": ("stale_s", "imu_max_age_s", "near_k", "near_n", "map_size_m"),
              "camera": ("body_z",), "explore": ("spin_w_min",), "teleop": ("timeout_s",),
              "controller": ("v_max", "w_max", "cmd_hz", "start_timeout_s"),
              "page": ("port",), "glance": ("n_frames",)}

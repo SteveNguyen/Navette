@@ -52,6 +52,9 @@ near_n = 3
 # alignment came with the poses ~40 ms earlier, i.e. at the capture; at the base's turn rate that is ~1 deg of
 # heading on every scan put in the map. Replay of 4 runs: better aligned on 59-70 % of consecutive frame pairs.
 pose_at_capture = true
+# The navigator's map, centred where START happened (the core's default: 24 m). Office run 2026-11-24: the
+# exploration reached 17 m from its START, beyond the 12 m half-side. 40 m: 800 x 800 cells, 2.5 MB.
+map_size_m = 40.0
 
 [camera]
 # Height above the floor of the frame the SDK gives the head pose in, Mini on the base. That frame is the URDF's
@@ -168,6 +171,10 @@ vocab = "places/orb_vocab_k1000.npz"   # place vocabulary from synthetic renders
 look_w = 0.4          # rad/s, relocalisation turn in place (380 deg: ~17 s)
 look_deg = 380.0
 view_deg = 30.0       # deg between its views (~13 views)
+# The navigator's pose and map follow the loop closures of the current stretch (navette.runtime.slam_live): its map
+# is rebuilt (in a thread) after each one. Off: the navigator keeps the odometry's drift (office run 2026-11-24:
+# 1.6 m / 33 deg after 33 min). --slam-live turns it on for one run.
+live = false
 
 [adapter]
 # Files the robot needs, relative to this file (calib/: the reference unit's, in the repository; the model is not):
