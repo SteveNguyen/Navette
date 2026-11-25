@@ -140,9 +140,13 @@ class Slam:
     view_deg: float      # deg between two of its views
     live: bool           # the navigator's pose and map follow the current chunk's loop closures (runtime.slam_live;
     #                      needs enabled); false: shadow only
+    reloc: str           # "votes" (places.relocalise_views: ORB, the place of the matched image) or "geo"
+    #                      (slam.georeloc: XFeat, a relative pose per matched image; needs xfeat_model)
+    xfeat_model: str     # XFeat network (.onnx, navette.slam.xfeat), relative to the config file; "" = none
 
 
-SLAM_OFF = Slam(False, "~/navette/maps", "", 0.4, 380.0, 30.0, False)
+SLAM_OFF = Slam(False, "~/navette/maps", "", 0.4, 380.0, 30.0, False, "votes", "")
+RELOC_METHODS = ("votes", "geo")
 
 
 @dataclass(frozen=True)
@@ -249,4 +253,12 @@ def load(path):
     if "slam" in parts and parts["slam"].vocab:
         parts["slam"] = dataclasses.replace(parts["slam"],
                                             vocab=os.path.normpath(os.path.join(folder, parts["slam"].vocab)))
+    if "slam" in parts:
+        s = parts["slam"]
+        if s.reloc not in RELOC_METHODS:
+            raise ValueError(f"{path}: [slam] reloc must be one of {', '.join(RELOC_METHODS)}")
+        if s.reloc == "geo" and not s.xfeat_model:
+            raise ValueError(f"{path}: [slam] reloc = 'geo' needs xfeat_model")
+        if s.xfeat_model:
+            parts["slam"] = dataclasses.replace(s, xfeat_model=os.path.normpath(os.path.join(folder, s.xfeat_model)))
     return Config(path=os.path.abspath(path), adapter=adapter, **parts)

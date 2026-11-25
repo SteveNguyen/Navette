@@ -1,0 +1,296 @@
+"""XFeat features (navette.slam.xfeat: the numpy keypoint extraction, int8 matching, the map's storage) and the
+relocalisation with a relative pose per matched image (navette.slam.georeloc), on synthetic data: the network
+itself (an ONNX file, not in the repository) is not run here."""
+import math
+
+import numpy as np
+import pytest
+
+cv2 = pytest.importorskip("cv2")
+
+from navette.slam import georeloc, mapstore, xfeat  # noqa: E402
+from navette.slam.places import FloorCamera, PlaceDB, Vocabulary, orb_features, relocalise_views  # noqa: E402
+
+# --- XFeat keypoints from the network's outputs
+
+
+def outputs(peaks, h=20, w=40, seed=0):
+    """Network outputs of a 160 x 320 input with a keypoint at each pixel of peaks (x, y): its cell's logit for it
+    high, the dustbin elsewhere; a constant reliability; random descriptors."""
+    kp = np.zeros((65, h, w), np.float32)
+    kp[64] = 5.0  # dustbin: no keypoint
+    for x, y in peaks:
+        kp[8 * (y % 8) + (x % 8), y // 8, x // 8] = 12.0
+    feats = np.random.default_rng(seed).standard_normal((64, h, w)).astype(np.float32)
+    return feats, kp, np.full((h, w), 0.8, np.float32)
+
+
+def test_keypoints_are_the_peaks_of_the_cells_best_first():
+    peaks = [(13, 21), (100, 50), (250, 140)]
+    feats, kp, rel = outputs(peaks)
+    kp[8 * (50 % 8) + (100 % 8), 50 // 8, 100 // 8] = 14.0  # the strongest
+    k, d = xfeat.keypoints(feats, kp, rel, top_k=10)
+    assert {tuple(map(int, p)) for p in k} == set(peaks)
+    assert tuple(k[0]) == (100, 50)
+    np.testing.assert_allclose(np.linalg.norm(d, axis=1), 1.0, atol=1e-5)
+    assert len(xfeat.keypoints(feats, kp, rel, top_k=2)[0]) == 2
+
+
+def test_nms_keeps_one_of_two_close_peaks():
+    feats, kp, rel = outputs([(16, 16), (18, 17)])  # 2 px apart, two cells? no: one cell (16..23): one peak only
+    kp[8 * 1 + 2, 2, 2] = 11.0  # (18, 17), weaker, same cell: suppressed (5 x 5 max)
+    k, _ = xfeat.keypoints(feats, kp, rel, top_k=10)
+    assert [tuple(map(int, p)) for p in k] == [(16, 16)]
+
+
+def test_sample_is_bilinear_in_xfeats_coordinates():
+    """XFeat's grid: map coordinate u = x w / (W - 1) - 0.5."""
+    m = np.arange(2 * 4 * 6, dtype=np.float32).reshape(2, 4, 6)
+    H, W = 32, 48
+    xs, ys = np.array([10.0, 30.0]), np.array([5.0, 20.0])
+    got = xfeat.sample(m, xs, ys, H, W)
+    for k, (x, y) in enumerate(zip(xs, ys)):
+        u, v = x * 6 / (W - 1) - 0.5, y * 4 / (H - 1) - 0.5
+        x0, y0 = int(math.floor(u)), int(math.floor(v))
+        ax, ay = u - x0, v - y0
+        want = (m[:, y0, x0] * (1 - ax) * (1 - ay) + m[:, y0, x0 + 1] * ax * (1 - ay)
+                + m[:, y0 + 1, x0] * (1 - ax) * ay + m[:, y0 + 1, x0 + 1] * ax * ay)
+        np.testing.assert_allclose(got[k], want, rtol=1e-5)
+
+
+def test_int8_mutual_matches():
+    rng = np.random.default_rng(1)
+    d = rng.standard_normal((50, 64)).astype(np.float32)
+    d /= np.linalg.norm(d, axis=1, keepdims=True)
+    perm = rng.permutation(50)
+    i1, i2 = xfeat.mutual_matches(xfeat.quantise(d), xfeat.quantise(d[perm]), 0.82)
+    assert len(i1) == 50 and np.all(perm[i2] == i1)
+    assert len(xfeat.mutual_matches(xfeat.quantise(d), xfeat.quantise(-d), 0.82)[0]) == 0
+
+
+# --- the map's XFeat storage
+
+
+@pytest.fixture(scope="module")
+def vocab():
+    rng = np.random.default_rng(0)
+    return Vocabulary(rng.integers(0, 256, (16, 32), dtype=np.uint8))
+
+
+def xf_of(n, seed):
+    rng = np.random.default_rng(seed)
+    return rng.uniform(0, 300, (n, 2)).astype(np.float32), rng.integers(-127, 128, (n, 64)).astype(np.int8)
+
+
+def test_map_keeps_the_xfeat_features(tmp_path, vocab):
+    db = PlaceDB(vocab)
+    kp, d = np.zeros((3, 2), np.float32), np.zeros((3, 32), np.uint8)
+    db.add((0, 0, 0), kp, d, tag=1.0, xf=xf_of(5, 0))
+    db.add((1, 0, 0), kp, d, tag=2.0)            # no features (an old image)
+    db.add((2, 0, 0), kp, d, tag=3.0, xf=xf_of(7, 1))
+    assert not db.has_xfeat
+    m = mapstore.SavedMap([], np.zeros((0, 3)), db, {})
+    mapstore.save(str(tmp_path / "m.npz"), m)
+    back = mapstore.load(str(tmp_path / "m.npz"), vocab).places
+    assert back.xfs[1] is None
+    for k in (0, 2):
+        np.testing.assert_array_equal(back.xfs[k][0], db.xfs[k][0])
+        np.testing.assert_array_equal(back.xfs[k][1], db.xfs[k][1])
+    db2 = PlaceDB(vocab)
+    db2.extend(back, (1.0, 2.0, 0.5))
+    assert db2.xfs[2][1] is back.xfs[2][1] or np.array_equal(db2.xfs[2][1], back.xfs[2][1])
+
+
+def test_old_map_without_xfeat_loads(tmp_path, vocab):
+    db = PlaceDB(vocab)
+    db.add((0, 0, 0), np.zeros((3, 2), np.float32), np.zeros((3, 32), np.uint8))
+    arrays = db.arrays()
+    assert "place_xcounts" not in arrays
+    assert PlaceDB.from_arrays(vocab, arrays).xfs == [None]
+
+
+def test_add_to_map_from_recorded_frames(tmp_path, vocab):
+    run = tmp_path / "run"
+    (run / "frames").mkdir(parents=True)
+    with open(run / "frames.csv", "w") as f:
+        f.write("idx,t\n0,10.00\n1,10.12\n")
+    for i in range(2):
+        cv2.imwrite(str(run / "frames" / f"{i:06d}.jpg"), np.full((36, 64), 100 + i, np.uint8))
+    db = PlaceDB(vocab)
+    for tag in (10.04, 10.15, 11.0):  # the third: no frame within MAX_DT_S
+        db.add((0, 0, 0), np.zeros((1, 2), np.float32), np.zeros((1, 32), np.uint8), tag=tag)
+
+    class Fake:
+        def features(self, gray):
+            return np.array([[float(gray[0, 0]), 0]], np.float32), np.zeros((1, 64), np.int8)
+
+    assert xfeat.add_to_map(db, Fake(), [str(run)], log=lambda m: None) == 1
+    assert db.xfs[0][0][0, 0] == 100 and db.xfs[1][0][0, 0] == 101 and db.xfs[2] is None
+
+
+# --- relocalisation from relative poses: a synthetic room seen by the robot's camera
+
+CAM = FloorCamera(np.array([[400.0, 0, 320], [0, 400.0, 180], [0, 0, 1]]), np.zeros(5), 640, pitch_deg=15.0)
+CAM_H = 0.27
+
+
+def room(seed=0, n=3000, n_clutter=1500):
+    """Points on the walls of a 10 x 8 m room (x 0..10, y 0..8), 0.05-1.5 m high, and on furniture-like clutter
+    (20 boxes of points across the room: walls alone are planes, where a motion is ambiguous), each point with its
+    own descriptor."""
+    rng = np.random.default_rng(seed)
+    s = rng.uniform(0, 36, n)
+    xy = np.where(s[:, None] < 10, np.c_[s, np.zeros(n)],
+                  np.where(s[:, None] < 18, np.c_[np.full(n, 10.0), s - 10],
+                           np.where(s[:, None] < 28, np.c_[38 - s, np.full(n, 8.0)], np.c_[np.zeros(n), 36 - s])))
+    boxes = rng.uniform([0.5, 0.5], [9.5, 7.5], (20, 2))
+    clutter = boxes[rng.integers(0, 20, n_clutter)] + rng.uniform(-0.3, 0.3, (n_clutter, 2))
+    pts = np.r_[np.c_[xy, rng.uniform(0.05, 1.5, n)], np.c_[clutter, rng.uniform(0.05, 0.8, n_clutter)]]
+    n += n_clutter
+    d = rng.standard_normal((n, 64)).astype(np.float32)
+    return pts, xfeat.quantise(d / np.linalg.norm(d, axis=1, keepdims=True))
+
+
+def project(pts, pose, tilt_deg=0.0):
+    """Pixels and visible mask of world points from a camera at pose (x, y, heading), CAM_H high, pitched down by
+    CAM.pitch_deg (and rolled by tilt_deg: not a floor motion)."""
+    x, y, h = pose
+    d = pts[:, :2] - [x, y]
+    f, l = np.array([math.cos(h), math.sin(h)]), np.array([-math.sin(h), math.cos(h)])
+    lev = np.c_[-(d @ l), -(pts[:, 2] - CAM_H), d @ f]  # level camera frame: x right, y down, z forward
+    p = math.radians(CAM.pitch_deg)
+    level = np.array([[1, 0, 0], [0, math.cos(p), math.sin(p)], [0, -math.sin(p), math.cos(p)]])
+    c = lev @ level  # camera = level^T applied to each row
+    if tilt_deg:
+        r = math.radians(tilt_deg)
+        c = c @ np.array([[math.cos(r), -math.sin(r), 0], [math.sin(r), math.cos(r), 0], [0, 0, 1]])
+    z = c[:, 2]
+    px = (CAM.K @ (c / np.maximum(z, 1e-9)[:, None]).T).T[:, :2]
+    ok = (z > 0.3) & (px[:, 0] >= 0) & (px[:, 0] < 640) & (px[:, 1] >= 0) & (px[:, 1] < 360)
+    return px.astype(np.float32), ok
+
+
+def features_at(pts, desc, pose, rng, tilt_deg=0.0, n=300, noise_px=0.5):
+    px, ok = project(pts, pose, tilt_deg)
+    i = np.flatnonzero(ok)
+    i = rng.choice(i, min(n, len(i)), replace=False)
+    return (px[i] + rng.normal(0, noise_px, (len(i), 2))).astype(np.float32), desc[i]
+
+
+class Ref:
+    """What relocalise_geo needs of a PlaceDB: poses, xfs, retrieve (here: every usable image)."""
+
+    def __init__(self, poses, xfs):
+        self.poses, self.xfs = poses, xfs
+
+    def retrieve(self, desc, top_k, mask=None):
+        return [i for i in range(len(self.poses)) if mask is None or mask[i]]
+
+
+def map_ref(pts, desc, rng, tilt_deg=0.0):
+    """Map images every 1.5 m on a grid inside the room, 8 headings each."""
+    poses, xfs = [], []
+    for x in np.arange(1.5, 9.0, 1.5):
+        for y in np.arange(1.5, 7.0, 1.5):
+            for k in range(8):
+                pose = (float(x), float(y), k * math.pi / 4)
+                poses.append(pose)
+                xfs.append(features_at(pts, desc, pose, rng, tilt_deg))
+    return Ref(poses, xfs)
+
+
+def look(pts, desc, anchor, rng, n=12):
+    """A turn in place at anchor: n views every 30 deg (rel = heading relative to the anchor's)."""
+    out = []
+    for k in range(n):
+        rel = k * math.radians(30)
+        xf = features_at(pts, desc, (anchor[0], anchor[1], anchor[2] + rel), rng)
+        out.append((None, np.zeros((1, 32), np.uint8), rel, xf))
+    return out
+
+
+def drive_views(pts, desc, anchor, rng, n=6):
+    """Views along a drive ending at anchor (rel: each camera pose in the anchor's frame, as a retry's)."""
+    views = []
+    for k in range(n):
+        rel = np.array([-0.4 * k, 0.05 * k, -0.25 * k])  # earlier poses behind the anchor, turning
+        c, s = math.cos(anchor[2]), math.sin(anchor[2])
+        pose = (anchor[0] + c * rel[0] - s * rel[1], anchor[1] + s * rel[0] + c * rel[1], anchor[2] + rel[2])
+        views.append((None, np.zeros((1, 32), np.uint8), tuple(rel), features_at(pts, desc, pose, rng)))
+    return views
+
+
+def test_planar_pose_of_a_known_motion():
+    rng = np.random.default_rng(3)
+    pts, desc = room()
+    a, b = (4.0, 3.0, 0.3), (4.8, 3.5, 0.6)  # camera b: 0.94 m away, turned 0.3 rad left
+    ka, da = features_at(pts, desc, a, rng)
+    kb, db_ = features_at(pts, desc, b, rng)
+    i1, i2 = xfeat.mutual_matches(da, db_, 0.82)
+    p = georeloc.GeoParams()
+    r = georeloc.planar_pose(georeloc.level_points(ka[i1], CAM, 640), georeloc.level_points(kb[i2], CAM, 640),
+                             2.0 / 400.0, p)
+    yaw, bearing, inliers = r
+    assert abs(yaw - 0.3) < math.radians(1.5)
+    want = math.atan2(b[1] - a[1], b[0] - a[0]) - a[2]  # direction a -> b in a's frame
+    assert abs(georeloc.wrap(bearing - want)) < math.radians(4)
+    assert inliers > 0.8 * len(i1)
+
+
+def test_planar_pose_rejects_a_tilted_camera():
+    rng = np.random.default_rng(4)
+    pts, desc = room()
+    ka, da = features_at(pts, desc, (4.0, 3.0, 0.3), rng)
+    kb, db_ = features_at(pts, desc, (4.8, 3.5, 0.6), rng, tilt_deg=12.0)
+    i1, i2 = xfeat.mutual_matches(da, db_, 0.82)
+    p = georeloc.GeoParams()
+    r = georeloc.planar_pose(georeloc.level_points(ka[i1], CAM, 640), georeloc.level_points(kb[i2], CAM, 640),
+                             2.0 / 400.0, p)
+    assert r is None or r[2] < p.min_inliers  # no floor motion explains the matches: no ray
+
+
+def test_relocalise_between_the_map_images():
+    """The look's spot is 0.5-0.8 m from every map image: placed where it is (the ORB votes would put it on a
+    map image), heading right."""
+    rng = np.random.default_rng(5)
+    pts, desc = room()
+    ref = map_ref(pts, desc, rng)
+    anchor = (3.7, 3.6, 0.4)
+    r = georeloc.relocalise_geo(ref, look(pts, desc, anchor, rng), CAM)
+    assert r.accepted, r.reason
+    assert math.hypot(r.pose[0] - anchor[0], r.pose[1] - anchor[1]) < 0.15
+    assert abs(math.degrees(georeloc.wrap(r.pose[2] - anchor[2]))) < 3
+
+
+def test_relocalise_while_driving_views_placed_by_odometry():
+    """A retry: views along a drive, rel = each camera pose in the anchor's frame."""
+    rng = np.random.default_rng(6)
+    pts, desc = room()
+    ref = map_ref(pts, desc, rng)
+    anchor = np.array([5.2, 4.1, 2.0])
+    r = georeloc.relocalise_geo(ref, drive_views(pts, desc, anchor, rng), CAM)
+    assert r.accepted, r.reason
+    assert math.hypot(r.pose[0] - anchor[0], r.pose[1] - anchor[1]) < 0.2
+    assert abs(math.degrees(georeloc.wrap(r.pose[2] - anchor[2]))) < 3
+
+
+def test_no_place_when_the_map_never_saw_it():
+    """Views of another room: no match, not accepted."""
+    rng = np.random.default_rng(7)
+    pts, desc = room(0)
+    other_pts, other_desc = room(1)
+    r = georeloc.relocalise_geo(map_ref(pts, desc, rng), look(other_pts, other_desc, (5.0, 4.0, 0.0), rng), CAM)
+    assert not r.accepted and r.cluster == 0
+
+
+def test_the_orb_votes_ignore_a_views_xfeat():
+    """relocalise_views takes the 4-item views of a geo look (its XFeat features unused)."""
+    rng = np.random.default_rng(8)
+    img = rng.integers(0, 255, (360, 640), dtype=np.uint8)
+    img = cv2.GaussianBlur(img, (0, 0), 2.0)
+    kp, d = orb_features(img)
+    vocab = Vocabulary(d[:16].copy())
+    db = PlaceDB(vocab)
+    db.add((1.0, 2.0, 0.5), kp, d)
+    r = relocalise_views(db, [(kp, d, 0.0, None)] * 4)
+    assert r.votes == 4

@@ -175,6 +175,12 @@ view_deg = 30.0       # deg between its views (~13 views)
 # is rebuilt (in a thread) after each one. Off: the navigator keeps the odometry's drift (office run 2026-11-24:
 # 1.6 m / 33 deg after 33 min). --slam-live turns it on for one run.
 live = false
+# Relocalisation: "votes" = ORB, the robot put at the matched image's place; "geo" = XFeat matches, a relative
+# pose per matched image (navette.slam.georeloc; a morning map queried in the afternoon, offline 2026-11-25: 27 of
+# 52 looks placed, 2 wrong; "votes" 8, none wrong). "geo" needs XFeat features in the map: images saved by a run with
+# "geo", or added to an older map from its run's recorded frames (python -m navette.slam.xfeat).
+reloc = "votes"
+xfeat_model = "models/xfeat_320x160.onnx"   # not in the repository (INSTALL.md), like the floor model
 
 [adapter]
 # Files the robot needs, relative to this file (calib/: the reference unit's, in the repository; the model is not):

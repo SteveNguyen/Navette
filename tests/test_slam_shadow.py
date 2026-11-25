@@ -210,6 +210,56 @@ def test_a_failed_look_is_retried_while_driving(tmp_path, seq, monkeypatch):
     assert max(s.index for s in fits[0][0]) < min(s.index for s in fits[0][1])
 
 
+class FakeXFeat:
+    """navette.slam.xfeat.XFeat's interface: features of a frame."""
+
+    def __init__(self):
+        self.n = 0
+
+    def features(self, gray):
+        self.n += 1
+        return np.zeros((3, 2), np.float32), np.full((3, 64), self.n % 100, np.int8)
+
+
+def test_geo_relocalisation_keeps_xfeat_features_and_uses_them(tmp_path, seq, monkeypatch):
+    """[slam] reloc = "geo": every keyframe and view gets XFeat features (saved with the map); a reference with them
+    relocalises with georeloc, one without (an older map) with the ORB votes."""
+    from navette.slam import georeloc
+
+    cfg = slam_cfg(tmp_path, reloc="geo")
+    logs = []
+    a = SlamShadow(cfg, "flat", "run1", log=logs.append)
+    assert a.xfeat is None and any("ORB votes instead" in m for m in logs)  # no model file in the repository
+    a.xfeat = FakeXFeat()
+    gray = np.full((36, 64), 128, np.uint8)
+    for i in range(0, 200):
+        a.step(seq.t[i], tuple(seq.odom[i]), seq.scan(i), seq.cam_h[i], 0.0, gray, True)
+    assert len(a.chunk.db) > 3 and a.chunk.db.has_xfeat
+    a.save()
+    saved = mapstore.load(str(tmp_path / "maps" / "flat.npz"), a.vocab).places
+    assert saved.has_xfeat and len(saved) == len(a.chunk.db)
+
+    calls = []
+    monkeypatch.setattr(georeloc, "relocalise_geo", lambda db, views, cam, *x, **k: calls.append(("geo", views))
+                        or places.PlaceResult(False, "no", votes=0))
+    monkeypatch.setattr(places, "relocalise_views", lambda db, views, *x, **k: calls.append(("votes", views))
+                        or places.PlaceResult(False, "no", votes=0))
+    b = SlamShadow(cfg, "flat", "run2", log=lambda m: None)
+    b.xfeat = FakeXFeat()
+    b.begin_look(tuple(seq.odom[0]))
+    for i in range(0, 30):
+        b.step(seq.t[i], tuple(seq.odom[i]), seq.scan(i), seq.cam_h[i], 0.3 * i, gray, False)
+    b.end_look()
+    assert calls[-1][0] == "geo" and len(calls[-1][1][0]) == 4 and calls[-1][1][0][3] is not None
+
+    b.saved.places.xfs[0] = None  # an image saved before XFeat: the votes
+    b.begin_look(tuple(seq.odom[0]))
+    for i in range(0, 30):
+        b.step(seq.t[i], tuple(seq.odom[i]), seq.scan(i), seq.cam_h[i], 0.3 * i, gray, False)
+    b.end_look()
+    assert calls[-1][0] == "votes"
+
+
 def test_the_page_picture_shows_the_stretch_on_the_saved_map(tmp_path, seq, monkeypatch):
     """view_jpg: drawn while mapping; before a place, the saved map only; once placed, this stretch's walls
     (orange) on the saved map's (grey): with the right T they overlap."""

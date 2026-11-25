@@ -144,7 +144,7 @@ class Chunk:
         corr = self.fe.corrections()
         for k in range(len(self.db)):
             pose = compose(corr[self.kf_frames[k]], np.asarray(self.db.poses[k], float))
-            db.add(tuple(pose), self.db.kps[k], self.db.descs[k], self.db.tags[k], self.db.hists[k])
+            db.add(tuple(pose), self.db.kps[k], self.db.descs[k], self.db.tags[k], self.db.hists[k], self.db.xfs[k])
         return db
 
 
@@ -176,6 +176,16 @@ class SlamShadow:
         self.vocab = Vocabulary.load(self.cfg.vocab)
         calib = cfg.adapter.get("calib")
         self.camera = FloorCamera.from_calib(calib) if calib and os.path.exists(calib) else None
+        # [slam] reloc = "geo": XFeat features of every keyframe and view (navette.slam.georeloc); without the model
+        # or the calibration, the ORB votes as before
+        self.xfeat = None
+        if self.cfg.reloc == "geo":
+            if self.camera is not None and os.path.exists(self.cfg.xfeat_model):
+                from navette.slam.xfeat import XFeat
+
+                self.xfeat = XFeat(self.cfg.xfeat_model)
+            else:
+                log(f"slam: reloc 'geo' needs {self.cfg.xfeat_model} and the camera calibration: ORB votes instead")
         self.maps_dir = os.path.expanduser(self.cfg.maps_dir)
         self.path = os.path.join(self.maps_dir, f"{home}.npz")
         self.saved = mapstore.load(self.path, self.vocab) if os.path.exists(self.path) else None
@@ -297,13 +307,13 @@ class SlamShadow:
                                      abs(math.degrees(wrap(rel - self.look["last"]))) >= self.cfg.view_deg):
                 from navette.slam.places import orb_features
 
-                self.look["views"].append((*orb_features(gray), rel))
+                self.look["views"].append((*orb_features(gray), rel, self._xfeat(gray)))
                 self.look["grays"].append(gray)
                 self.look["last"] = rel
         elif driving and gray is not None and place_keyframe(c.last_kf, t, odom[0], odom[1], cam, self.cfg.view_deg):
             from navette.slam.places import orb_features
 
-            c.db.add((odom[0], odom[1], cam), *orb_features(gray), tag=t)
+            c.db.add((odom[0], odom[1], cam), *orb_features(gray), tag=t, xf=self._xfeat(gray))
             c.last_kf = (t, odom[0], odom[1], cam)
             c.kf_frames.append(c.frames - 1)
             if (c.T is None and len(c.kf_frames) >= RETRY_VIEWS and c.cum[-1] - c.last_retry >= RETRY_M
@@ -313,6 +323,10 @@ class SlamShadow:
         if t - self._view_t >= VIEW_S:
             self._view_t = t
             self._update_view()
+
+    def _xfeat(self, gray):
+        """The frame's XFeat features ([slam] reloc = "geo"), else None."""
+        return self.xfeat.features(gray) if self.xfeat is not None else None
 
     def _publish(self, c):
         """[slam] live: after a new loop closure of chunk c, its corrections for the navigator (runtime.slam_live;
@@ -379,7 +393,8 @@ class SlamShadow:
         n = len(c.db)
         anchor = np.asarray(c.db.poses[n - 1], float)
         views = [(c.db.kps[k], c.db.descs[k],
-                  tuple(float(v) for v in compose(inverse(anchor[None]), np.asarray(c.db.poses[k], float)[None])[0]))
+                  tuple(float(v) for v in compose(inverse(anchor[None]), np.asarray(c.db.poses[k], float)[None])[0]),
+                  c.db.xfs[k])
                  for k in range(n - RETRY_VIEWS, n)]
         look = {"anchor": tuple(float(v) for v in anchor), "views": views, "grays": [],
                 "start": c.kf_frames[n - RETRY_VIEWS], "retry": True}
@@ -393,7 +408,14 @@ class SlamShadow:
         from navette.slam.places import PlaceParams, relocalise_views
 
         ref = self.reference()
-        r = relocalise_views(ref, look["views"], PlaceParams(), camera=self.camera)
+        if self.xfeat is not None and ref.has_xfeat and all(v[3] is not None for v in look["views"]):
+            from navette.slam.georeloc import relocalise_geo
+
+            r = relocalise_geo(ref, look["views"], self.camera)
+        else:
+            if self.xfeat is not None:
+                self.log("slam: the reference has images without XFeat features: ORB votes")
+            r = relocalise_views(ref, look["views"], PlaceParams(), camera=self.camera)
         self.last = r
         self._inspect(look, ref, r)
         c = self.chunk

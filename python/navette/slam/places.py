@@ -129,32 +129,42 @@ def verify(kp1, d1, kp2, d2, p=None):
 
 class PlaceDB:
     """Map keyframe images: pose (x, y, camera heading) in the map frame, ORB keypoints / descriptors, word
-    histograms. add() at any time; query() after."""
+    histograms, and optionally XFeat features (navette.slam.xfeat; for navette.slam.georeloc). add() at any time;
+    query() after."""
 
     def __init__(self, vocab):
         self.vocab = vocab
         self.poses, self.kps, self.descs, self.hists, self.tags = [], [], [], [], []
+        self.xfs = []       # per entry: (XFeat keypoints (n, 2) float32, descriptors (n, 64) int8), or None
         self._index = None  # (normalised TF-IDF matrix, idf), rebuilt after add()
 
     def __len__(self):
         return len(self.poses)
 
-    def add(self, pose, kp, desc, tag=float("nan"), hist=None):
+    @property
+    def has_xfeat(self):
+        """Every entry has its XFeat features (a map saved before them has none)."""
+        return len(self) > 0 and all(x is not None for x in self.xfs)
+
+    def add(self, pose, kp, desc, tag=float("nan"), hist=None, xf=None):
         """pose: (x, y, camera heading rad) of the image in the map frame; tag: a number to find the image again
-        (its capture time); hist: its word histogram if already known. Returns the entry index."""
+        (its capture time); hist: its word histogram if already known; xf: its XFeat (keypoints, descriptors).
+        Returns the entry index."""
         self.poses.append(tuple(float(v) for v in pose))
         self.kps.append(np.asarray(kp, np.float32))
         self.descs.append(np.asarray(desc, np.uint8))
         self.hists.append(self.vocab.histogram(desc) if hist is None else hist)
         self.tags.append(float(tag))
+        self.xfs.append(None if xf is None else (np.asarray(xf[0], np.float32), np.asarray(xf[1], np.int8)))
         self._index = None
         return len(self.poses) - 1
 
     def extend(self, other, T=(0.0, 0.0, 0.0)):
         """Append another database's entries, their poses moved by T (map <- its frame); histograms reused."""
         c, s = math.cos(T[2]), math.sin(T[2])
-        for (x, y, h), kp, d, hist, tag in zip(other.poses, other.kps, other.descs, other.hists, other.tags):
-            self.add((T[0] + c * x - s * y, T[1] + s * x + c * y, h + T[2]), kp, d, tag, hist)
+        for (x, y, h), kp, d, hist, tag, xf in zip(other.poses, other.kps, other.descs, other.hists, other.tags,
+                                                    other.xfs):
+            self.add((T[0] + c * x - s * y, T[1] + s * x + c * y, h + T[2]), kp, d, tag, hist, xf)
 
     def _tfidf(self):
         if self._index is None:
@@ -169,6 +179,13 @@ class PlaceDB:
         """[(entry, inliers)] of the top_k entries by TF-IDF similarity (mask: bool (len,) of usable entries),
         best verified first."""
         p = p or PlaceParams()
+        top = self.retrieve(desc, p.top_k, mask)
+        out = [(i, verify(kp, desc, self.kps[i], self.descs[i], p)) for i in top]
+        return sorted(out, key=lambda e: -e[1])
+
+    def retrieve(self, desc, top_k, mask=None):
+        """The top_k entries by TF-IDF similarity of the ORB descriptors' words (mask: bool (len,) of usable
+        entries), most similar first."""
         if not len(self) or len(desc) == 0:
             return []
         m, idf = self._tfidf()
@@ -177,26 +194,37 @@ class PlaceDB:
         sim = m @ v
         if mask is not None:
             sim = np.where(mask, sim, -np.inf)
-        top = [int(i) for i in np.argsort(-sim)[:p.top_k] if np.isfinite(sim[i])]
-        out = [(i, verify(kp, desc, self.kps[i], self.descs[i], p)) for i in top]
-        return sorted(out, key=lambda e: -e[1])
+        return [int(i) for i in np.argsort(-sim)[:top_k] if np.isfinite(sim[i])]
 
     def arrays(self):
         """The database as flat arrays (map save): poses (n, 3), counts (n,), keypoints (sum, 2), descriptors
         (sum, 32)."""
         counts = np.array([len(k) for k in self.kps], np.int64)
-        return dict(place_poses=np.array(self.poses, float).reshape(-1, 3), place_counts=counts,
-                    place_kps=np.vstack(self.kps) if len(self) else np.zeros((0, 2), np.float32),
-                    place_descs=np.vstack(self.descs) if len(self) else np.zeros((0, DESC_BYTES), np.uint8),
-                    place_tags=np.array(self.tags, float))
+        out = dict(place_poses=np.array(self.poses, float).reshape(-1, 3), place_counts=counts,
+                   place_kps=np.vstack(self.kps) if len(self) else np.zeros((0, 2), np.float32),
+                   place_descs=np.vstack(self.descs) if len(self) else np.zeros((0, DESC_BYTES), np.uint8),
+                   place_tags=np.array(self.tags, float))
+        if any(x is not None for x in self.xfs):  # XFeat (navette.slam.xfeat): count -1 = none for that entry
+            xs = [x for x in self.xfs if x is not None]
+            out.update(place_xcounts=np.array([-1 if x is None else len(x[0]) for x in self.xfs], np.int64),
+                       place_xkps=np.vstack([x[0] for x in xs]).astype(np.float32),
+                       place_xdescs=np.vstack([x[1] for x in xs]).astype(np.int8))
+        return out
 
     @classmethod
     def from_arrays(cls, vocab, a):
         db = cls(vocab)
-        start = 0
-        tags = a["place_tags"] if "place_tags" in a else np.full(len(a["place_poses"]), np.nan)
-        for pose, n, tag in zip(a["place_poses"], a["place_counts"], tags):
-            db.add(pose, a["place_kps"][start:start + n], a["place_descs"][start:start + n], tag)
+        start = xstart = 0
+        n_img = len(a["place_poses"])
+        tags = a["place_tags"] if "place_tags" in a else np.full(n_img, np.nan)
+        xcounts = a["place_xcounts"] if "place_xcounts" in a else np.full(n_img, -1)
+        xkps, xdescs = (a["place_xkps"], a["place_xdescs"]) if "place_xcounts" in a else (None, None)
+        for pose, n, tag, xn in zip(a["place_poses"], a["place_counts"], tags, xcounts):
+            xf = None
+            if xn >= 0:
+                xf = (xkps[xstart:xstart + xn], xdescs[xstart:xstart + xn])
+                xstart += int(xn)
+            db.add(pose, a["place_kps"][start:start + n], a["place_descs"][start:start + n], tag, xf=xf)
             start += int(n)
         return db
 
@@ -285,7 +313,7 @@ def relocalise_views(db, views, p=None, mask=None, camera=None):
     camera there instead of at the keyframe's."""
     p = p or PlaceParams()
     votes = []
-    for vi, (kp, desc, rel) in enumerate(views):
+    for vi, (kp, desc, rel, *_) in enumerate(views):  # (a 4th item: the view's XFeat features, for georeloc)
         cands = db.query(kp, desc, p, mask)
         if not cands or cands[0][1] < p.min_inliers:
             continue
