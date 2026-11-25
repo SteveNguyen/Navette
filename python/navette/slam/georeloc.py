@@ -22,8 +22,9 @@ nearest-neighbour count; the best top_c (>= min_matches) get a relative pose (pl
      the anchor lies on (no scale from one image).
 A look: its rays clustered by anchor heading (cluster_deg); in the best cluster, the point the rays of the most
 distinct views pass near (within ray_deg seen from the map image, ray_near_m..ray_m; candidates: the rays'
-pairwise intersections and their own origins), then least squares over those rays; accepted with >= min_views
-views.
+pairwise intersections and their own origins) and triangulated (among its rays, two from map images spot_m
+apart crossing at cross_deg: rays from one map spot all meet there whatever the distance), then least squares
+over those rays; accepted with >= min_views views.
 
 CM4 cost (2026-11-25, 12 views, orb_top 30): ~2.2 s of matching, ~1.5 s of relative poses, plus the 12 views'
 XFeat features (0.1 s each, during the turn).
@@ -58,6 +59,12 @@ class GeoParams:
     min_views: int = 3          # distinct views supporting the place (a margin over the best other place, as the
     #                             ORB votes': offline, 1.5x lost 8 right looks and no false one)
     other_m: float = 1.0        # another place: this far (or another heading); reported as PlaceResult.second
+    spot_m: float = 0.3         # a place must be triangulated: supported by rays from two map images this far apart
+    cross_deg: float = 10.0     # ... crossing at this angle at least. Rays from one spot (a map look: its images
+    #                             all at one pose) all "meet" at that spot whatever the distance: robot run
+    #                             2026-11-25, placements put exactly on such spots, 1-2 m off
+    ray_min_m: float = 0.3      # a ray supports only points this far along it: near its map image every ray from
+    #                             that image passes (same run: a spot's 7 rays of random directions + 1 crossing)
 
 
 def level_points(px, camera, image_width):
@@ -274,9 +281,19 @@ def solve_rays(rays, p):
         dist = np.where(s < 0, np.hypot(D[..., 0], D[..., 1]), np.abs(D[..., 0] * S[:, 3] - D[..., 1] * S[:, 2]))
         tol = p.ray_m if p.ray_deg <= 0 else np.clip(np.maximum(s, 0) * math.tan(math.radians(p.ray_deg)),
                                                      p.ray_near_m, p.ray_m)
-        ok = dist <= tol
+        # a ray supports only points ray_min_m along it: nearer, a point is "on" every ray from that map image
+        # (and a short baseline's direction is noise)
+        ok = (dist <= tol) & (s >= p.ray_min_m)
+        # triangulated: among a point's supporting rays, two from map images spot_m apart crossing at cross_deg
+        far = np.hypot(S[:, None, 0] - S[None, :, 0], S[:, None, 1] - S[None, :, 1]) >= p.spot_m
+        crossing = np.abs(S[:, None, 2] * S[None, :, 3] - S[:, None, 3] * S[None, :, 2]) \
+            >= math.sin(math.radians(p.cross_deg))
+        okf = ok.astype(float)
+        tri = np.einsum("ki,ij,kj->k", okf, (far & crossing).astype(float), okf) > 0
         views = np.array([r[5] for r in sel])
         for k in range(len(pts)):
+            if not tri[k]:
+                continue
             n = len(set(views[ok[k]]))
             cands.append((n, pts[k], r0[0]))
             if n > best[0]:
@@ -307,6 +324,9 @@ def relocalise_geo(db, views, camera, p=None, mask=None, image_width=640):
     n = len({r[5] for r in sup})
     res = PlaceResult(False, "", votes=len(rays), cluster=n, second=second, entries=[r[6] for r in sup],
                       all_votes=[(r[1], r[2], r[0], float(r[7]), r[6], r[5]) for r in rays])
+    if pose is None and rays:
+        res.reason = f"no place where rays from distinct map images cross ({len(rays)} matched images)"
+        return res
     if n < p.min_views:
         res.reason = f"{n} agreeing views < {p.min_views} ({len(rays)} matched images)"
         return res

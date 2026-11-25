@@ -274,6 +274,45 @@ def test_relocalise_while_driving_views_placed_by_odometry():
     assert abs(math.degrees(georeloc.wrap(r.pose[2] - anchor[2]))) < 3
 
 
+def rays_to(spots, robot, heading=0.3):
+    """Rays (as view_rays) of one view per map spot, each from the spot towards the robot: u = from robot to spot."""
+    out = []
+    for vi, (qx, qy) in enumerate(spots):
+        d = math.hypot(qx - robot[0], qy - robot[1])
+        out.append((heading, qx, qy, (qx - robot[0]) / d, (qy - robot[1]) / d, vi, vi, 50))
+    return out
+
+
+def test_rays_from_one_map_spot_are_not_a_place():
+    """A map look (all its images at one pose) matched by 4 views: the rays all start at that spot and meet only
+    there, whatever the robot's distance: no place (robot run 2026-11-25: placements 1-2 m off)."""
+    spot = (3.0, 2.3)
+    robot_dirs = [(4.5, 2.3), (3.0, 4.0), (1.8, 1.0), (4.2, 3.4)]  # each view sees the spot from another side
+    rays = [(0.3, spot[0], spot[1], (spot[0] - x) / math.hypot(spot[0] - x, spot[1] - y),
+             (spot[1] - y) / math.hypot(spot[0] - x, spot[1] - y), vi, vi, 50) for vi, (x, y) in enumerate(robot_dirs)]
+    pose, sup, _ = georeloc.solve_rays(rays, georeloc.GeoParams())
+    assert pose is None and sup == []
+
+
+def test_a_spots_rays_and_one_crossing_ray_are_not_a_place():
+    """Rays of random directions from one spot (their origins all "meet" there) and one ray from another spot
+    through it: the near rays do not count, one ray is not a place."""
+    spot = (5.6, 2.9)
+    rays = [(0.0, spot[0], spot[1], math.cos(t), math.sin(t), vi, vi, 50)
+            for vi, t in enumerate(np.radians([-137, -8, -103, -146, 10]))]
+    rays += rays_to([(6.1, 3.7)], (5.6, 2.9))[:1]
+    rays[-1] = rays[-1][:5] + (9, 9, 50)
+    pose, _, _ = georeloc.solve_rays(rays, georeloc.GeoParams())
+    assert pose is None
+
+
+def test_rays_from_distinct_map_spots_meet_at_the_robot():
+    robot = (2.0, 1.0)
+    pose, sup, _ = georeloc.solve_rays(rays_to([(3.5, 1.2), (2.4, 2.8), (0.8, 2.5)], robot), georeloc.GeoParams())
+    assert pose is not None and len(sup) == 3
+    assert math.hypot(pose[0] - robot[0], pose[1] - robot[1]) < 0.01
+
+
 def test_no_place_when_the_map_never_saw_it():
     """Views of another room: no match, not accepted."""
     rng = np.random.default_rng(7)
