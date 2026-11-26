@@ -187,15 +187,14 @@ class Ref:
         return [i for i in range(len(self.poses)) if mask is None or mask[i]]
 
 
-def map_ref(pts, desc, rng, tilt_deg=0.0):
-    """Map images every 1.5 m on a grid inside the room, 8 headings each."""
+def map_ref(pts, desc, rng, tilt_deg=0.0, spots=None):
+    """Map images every 1.5 m on a grid inside the room (or at spots), 8 headings each."""
     poses, xfs = [], []
-    for x in np.arange(1.5, 9.0, 1.5):
-        for y in np.arange(1.5, 7.0, 1.5):
-            for k in range(8):
-                pose = (float(x), float(y), k * math.pi / 4)
-                poses.append(pose)
-                xfs.append(features_at(pts, desc, pose, rng, tilt_deg))
+    for x, y in spots or [(x, y) for x in np.arange(1.5, 9.0, 1.5) for y in np.arange(1.5, 7.0, 1.5)]:
+        for k in range(8):
+            pose = (float(x), float(y), k * math.pi / 4)
+            poses.append(pose)
+            xfs.append(features_at(pts, desc, pose, rng, tilt_deg))
     return Ref(poses, xfs)
 
 
@@ -249,26 +248,53 @@ def test_planar_pose_rejects_a_tilted_camera():
     assert r is None or r[2] < p.min_inliers  # no floor motion explains the matches: no ray
 
 
-def test_relocalise_between_the_map_images():
-    """The look's spot is 0.5-0.8 m from every map image: placed where it is (the ORB votes would put it on a
-    map image), heading right."""
+RAYS = georeloc.GeoParams(solver="rays")
+
+
+def test_rays_relocalise_between_the_map_images():
+    """The look's spot is 0.5-0.8 m from every map image: the rays solver places it where it is (synthetic: exact
+    matches all over the image; on real images the rays' directions are noise), heading right."""
     rng = np.random.default_rng(5)
     pts, desc = room()
     ref = map_ref(pts, desc, rng)
     anchor = (3.7, 3.6, 0.4)
-    r = georeloc.relocalise_geo(ref, look(pts, desc, anchor, rng), CAM)
+    r = georeloc.relocalise_geo(ref, look(pts, desc, anchor, rng), CAM, RAYS)
     assert r.accepted, r.reason
     assert math.hypot(r.pose[0] - anchor[0], r.pose[1] - anchor[1]) < 0.15
     assert abs(math.degrees(georeloc.wrap(r.pose[2] - anchor[2]))) < 3
 
 
+def test_snap_puts_a_look_at_the_nearby_map_spot_heading_right():
+    """The default solver: the look 0.15 m from a map spot (the others 3 m away or more) -> placed at that spot,
+    heading from the yaws. (On the dense grid every spot matches about equally: synthetic clutter, no nearest.)"""
+    rng = np.random.default_rng(5)
+    pts, desc = room()
+    ref = map_ref(pts, desc, rng, spots=[(4.5, 3.0), (1.5, 1.5), (7.5, 6.0)])
+    anchor = (4.6, 3.1, 0.4)  # map spot (4.5, 3.0)
+    r = georeloc.relocalise_geo(ref, look(pts, desc, anchor, rng), CAM)
+    assert r.accepted, r.reason
+    assert math.hypot(r.pose[0] - 4.5, r.pose[1] - 3.0) < 0.05
+    assert abs(math.degrees(georeloc.wrap(r.pose[2] - anchor[2]))) < 3
+
+
+def test_snap_counts_distinct_views_and_reports_the_other_place():
+    """Votes (ray origins): 3 views at one place (one of them twice), 2 at another 3 m away."""
+    def ray(x, y, vi, h=0.0):
+        return (h, x, y, 1.0, 0.0, vi, vi, 50)
+
+    rays = [ray(1.0, 1.0, 0), ray(1.2, 1.1, 1), ray(0.9, 1.3, 2), ray(1.1, 0.9, 2), ray(4.0, 1.0, 3), ray(4.1, 1.0, 4)]
+    pose, sup, second = georeloc.solve_snap(rays, georeloc.GeoParams())
+    assert len({r[5] for r in sup}) == 3 and second == 2
+    assert abs(pose[0] - 1.05) < 1e-9 and abs(pose[1] - 1.05) < 1e-9
+
+
 def test_relocalise_while_driving_views_placed_by_odometry():
-    """A retry: views along a drive, rel = each camera pose in the anchor's frame."""
+    """A retry (rays solver): views along a drive, rel = each camera pose in the anchor's frame."""
     rng = np.random.default_rng(6)
     pts, desc = room()
     ref = map_ref(pts, desc, rng)
     anchor = np.array([5.2, 4.1, 2.0])
-    r = georeloc.relocalise_geo(ref, drive_views(pts, desc, anchor, rng), CAM)
+    r = georeloc.relocalise_geo(ref, drive_views(pts, desc, anchor, rng), CAM, RAYS)
     assert r.accepted, r.reason
     assert math.hypot(r.pose[0] - anchor[0], r.pose[1] - anchor[1]) < 0.2
     assert abs(math.degrees(georeloc.wrap(r.pose[2] - anchor[2]))) < 3

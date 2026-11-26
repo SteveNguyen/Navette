@@ -41,7 +41,8 @@ from navette.slam.xfeat import mutual_matches
 @dataclass
 class GeoParams:
     orb_top: int = 30           # map images retrieved by ORB words per view
-    top_c: int = 3              # of those, the best by XFeat matches get a relative pose
+    top_c: int = 1              # of those, the best by XFeat matches get a relative pose (snap, 52 looks offline:
+    #                             3 -> 29 right 4 wrong 2 false; 1 -> 26, 2, 0; median error 0.54 m both)
     min_cos: float = 0.82       # XFeat match: mutual nearest neighbours above this cosine
     min_matches: int = 15       # a candidate needs this many matches
     ransac_px: float = 2.0      # planar model inliers threshold (Sampson error), image pixels
@@ -65,6 +66,10 @@ class GeoParams:
     #                             2026-11-25, placements put exactly on such spots, 1-2 m off
     ray_min_m: float = 0.3      # a ray supports only points this far along it: near its map image every ray from
     #                             that image passes (same run: a spot's 7 rays of random directions + 1 crossing)
+    solver: str = "snap"        # "snap": each view AT its matched map image (solve_snap); "rays": where the rays meet
+    #                             (solve_rays). Offline (644 pairs vs truth): the direction to the map image is noise
+    #                             (median error 65-112 deg at any distance), the yaw is not (7-12 deg within 1.5 m)
+    snap_m: float = 1.0         # snap: votes of one place lie within this (map images up to ~1 m apart share views)
 
 
 def level_points(px, camera, image_width):
@@ -254,6 +259,31 @@ def view_rays(db, view, vi, camera, p, mask=None, image_width=640):
     return rays
 
 
+def solve_snap(rays, p):
+    """(anchor pose, supporting rays, distinct views of the best other place) as solve_rays, each ray taken at its
+    origin: the anchor as if the view's camera stood at the matched map image (heading from the relative pose's
+    yaw). The place: the ray origins within snap_m and cluster_deg of one origin with the most distinct views;
+    pose = their median (heading: median offset from the circular mean). Precision: the views' distance to the
+    map images (the map's spots), ~1 m."""
+    def around(r0):
+        return [r for r in rays if math.hypot(r[1] - r0[1], r[2] - r0[2]) <= p.snap_m
+                and abs(math.degrees(wrap(r[0] - r0[0]))) <= p.cluster_deg]
+
+    def nviews(rs):
+        return len({r[5] for r in rs})
+
+    sup = max((around(r) for r in rays), key=nviews, default=[])
+    if not sup:
+        return None, [], 0
+    x, y = float(np.median([r[1] for r in sup])), float(np.median([r[2] for r in sup]))
+    h0 = math.atan2(sum(math.sin(r[0]) for r in sup), sum(math.cos(r[0]) for r in sup))
+    h = float(wrap(h0 + np.median([wrap(r[0] - h0) for r in sup])))
+    # the best other place: a cluster around a ray other_m away, or of another heading
+    second = max((nviews(around(r)) for r in rays if math.hypot(r[1] - x, r[2] - y) > p.other_m
+                  or abs(math.degrees(wrap(r[0] - h))) > p.cluster_deg), default=0)
+    return (x, y, h), sup, second
+
+
 def solve_rays(rays, p):
     """(anchor pose (x, y, heading), supporting rays, distinct views supporting the best other place) of the place
     the rays of the most distinct views meet, or (None, [], 0)."""
@@ -320,7 +350,7 @@ def relocalise_geo(db, views, camera, p=None, mask=None, image_width=640):
     not accepted (a places.PlaceResult: votes = rays, cluster = supporting views, entries = their map images)."""
     p = p or GeoParams()
     rays = [r for vi, v in enumerate(views) for r in view_rays(db, v, vi, camera, p, mask, image_width)]
-    pose, sup, second = solve_rays(rays, p)
+    pose, sup, second = (solve_snap if p.solver == "snap" else solve_rays)(rays, p)
     n = len({r[5] for r in sup})
     res = PlaceResult(False, "", votes=len(rays), cluster=n, second=second, entries=[r[6] for r in sup],
                       all_votes=[(r[1], r[2], r[0], float(r[7]), r[6], r[5]) for r in rays])
