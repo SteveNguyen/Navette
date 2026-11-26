@@ -359,3 +359,110 @@ def test_the_orb_votes_ignore_a_views_xfeat():
     db.add((1.0, 2.0, 0.5), kp, d)
     r = relocalise_views(db, [(kp, d, 0.0, None)] * 4)
     assert r.votes == 4
+
+
+# --- structure-based: the map images' landmarks, each view's pose by planar PnP
+
+# the synthetic camera's attitude (PlaceDB.atts): 'up' in the camera frame for CAM.pitch_deg down, CAM_H high,
+# at the base pose (no offset)
+P_RAD = math.radians(CAM.pitch_deg)
+ATT = np.array([0.0, -math.cos(P_RAD), -math.sin(P_RAD), CAM_H, 0.0, 0.0])
+
+
+class LmRef(Ref):
+    """Ref with what the landmarks and the PnP need: atts, lms, len."""
+
+    def __init__(self, poses, xfs, idx):
+        super().__init__(poses, xfs)
+        self.idx = idx  # the true world point of each keypoint (test only)
+        self.atts = [ATT] * len(poses)
+        self.lms = [None] * len(poses)
+
+    def __len__(self):
+        return len(self.poses)
+
+    @property
+    def has_landmarks(self):
+        return any(lm is not None for lm in self.lms)
+
+
+def features_idx(pts, desc, pose, rng, n=300, noise_px=0.5):
+    """features_at, with the index of each keypoint's world point."""
+    px, ok = project(pts, pose)
+    i = rng.choice(np.flatnonzero(ok), min(n, int(ok.sum())), replace=False)
+    return (px[i] + rng.normal(0, noise_px, (len(i), 2))).astype(np.float32), desc[i], i
+
+
+def lm_map(pts, desc, rng):
+    """Map images every 1.5 m (8 headings each), their landmarks built."""
+    poses, xfs, idx = [], [], []
+    for x in np.arange(1.5, 9.0, 1.5):
+        for y in np.arange(1.5, 7.0, 1.5):
+            for k in range(8):
+                pose = (float(x), float(y), k * math.pi / 4)
+                kp, d, i = features_idx(pts, desc, pose, rng)
+                poses.append(pose)
+                xfs.append((kp, d))
+                idx.append(i)
+    ref = LmRef(poses, xfs, idx)
+    georeloc.build_landmarks(ref, CAM, georeloc.GeoParams(lm_max_b=2.2))  # the grid's diagonal neighbours too
+    return ref
+
+
+def test_landmarks_are_the_world_points():
+    """Each map image's keypoints triangulated with its neighbours (known poses): the landmarks are the true
+    points (0.5 px noise)."""
+    pts, desc = room()
+    ref = lm_map(pts, desc, np.random.default_rng(10))
+    err = np.concatenate([np.linalg.norm(lm - pts[i], axis=1)[np.isfinite(lm[:, 0])]
+                          for lm, i in zip(ref.lms, ref.idx)])
+    assert len(err) > 20 * len(ref.lms) and np.median(err) < 0.03 and np.percentile(err, 95) < 0.15
+
+
+def test_planar_pnp_recovers_the_camera_with_half_outliers():
+    rng = np.random.default_rng(11)
+    pts, _ = room()
+    truth = (4.3, 3.1, 0.7)
+    px, ok = project(pts, truth)
+    i = rng.choice(np.flatnonzero(ok), 60, replace=False)
+    n = georeloc.level_points_att(px[i], CAM, 640, ATT)
+    n[30:] += rng.uniform(-0.3, 0.3, (30, 2))                       # half wrong matches
+    r = georeloc.planar_pnp(n, pts[i], CAM_H, georeloc.GeoParams(), 400.0)
+    (x, y, h), inl = r
+    assert math.hypot(x - truth[0], y - truth[1]) < 0.01 and abs(math.degrees(h - truth[2])) < 0.1
+    assert inl[:30].all() and inl[30:].sum() <= 2
+
+
+def test_pnp_relocalises_a_look_between_the_map_images():
+    """The look 0.5-0.8 m from every map image (the snap would put it on one): placed where it is."""
+    rng = np.random.default_rng(12)
+    pts, desc = room()
+    ref = lm_map(pts, desc, rng)
+    anchor = (3.7, 3.6, 0.4)
+    views = [(*v, ATT) for v in look(pts, desc, anchor, rng)]
+    r = georeloc.relocalise_geo(ref, views, CAM)
+    assert r.accepted, r.reason
+    assert math.hypot(r.pose[0] - anchor[0], r.pose[1] - anchor[1]) < 0.05
+    assert abs(math.degrees(georeloc.wrap(r.pose[2] - anchor[2]))) < 0.5
+    assert r.cluster >= 6
+    # views without their attitude, or a map without landmarks: the snap
+    snap = georeloc.relocalise_geo(ref, [v[:4] for v in views], CAM)
+    assert snap.reason.startswith("ok") and math.hypot(snap.pose[0] - anchor[0], snap.pose[1] - anchor[1]) > 0.3
+
+
+def test_map_keeps_attitudes_and_landmarks_and_moves_them(tmp_path, vocab):
+    db = PlaceDB(vocab)
+    kp, d = np.zeros((3, 2), np.float32), np.zeros((3, 32), np.uint8)
+    lm = np.array([[1.0, 0.0, 0.5], [np.nan] * 3, [2.0, 1.0, 0.2]], np.float32)
+    db.add((0, 0, 0), kp, d, xf=xf_of(3, 0), att=ATT, lm=lm)
+    db.add((1, 0, 0), kp, d, xf=xf_of(2, 1))                      # no attitude, no landmarks
+    db.add((2, 0, 0), kp, d)                                       # no features at all
+    m = mapstore.SavedMap([], np.zeros((0, 3)), db, {})
+    mapstore.save(str(tmp_path / "m.npz"), m)
+    back = mapstore.load(str(tmp_path / "m.npz"), vocab).places
+    assert np.allclose(back.atts[0], ATT) and back.atts[1] is None and back.atts[2] is None
+    np.testing.assert_array_equal(back.lms[0], lm)
+    assert back.lms[1] is None and back.has_landmarks
+    moved = PlaceDB(vocab)
+    moved.extend(back, (1.0, 2.0, math.pi / 2))                    # landmarks are map points: moved with T
+    np.testing.assert_allclose(moved.lms[0][0], [1.0, 3.0, 0.5], atol=1e-6)

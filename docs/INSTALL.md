@@ -51,6 +51,10 @@ The three calibration files are in the repository, `robots/calib/`: they are the
 Reachy Mini of the same hardware closely enough to start (same lens, same head). The calibration tools are not
 part of Navette yet. Only the floor model has to be fetched.
 
+Optional, for `[slam] reloc = "geo"` only: `[slam] xfeat_model`, `models/xfeat_640x352.onnx`, the XFeat network
+(Apache-2.0, arXiv 2404.19174) exported to ONNX for a 1 x 1 x 352 x 640 grayscale input, outputs `feats`,
+`keypoints`, `heatmap` (`xfeat_width = 640`). The export script is not part of Navette yet.
+
 Check `[adapter]` in the config: `base_link` (`"ble"` or `"usb"`), `ble_name` (the base's Bluetooth name, from its
 `[hello] name=`), `usb_port`. A base with another seat height (the reference one is 4 cm): `[camera] body_z` =
 0.177 + seat height (m); every distance the camera measures scales with it.

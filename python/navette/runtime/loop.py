@@ -453,9 +453,10 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
                                       ((c1 - c0) * 1e3, (c2 - c1) * 1e3, (c3 - c2) * 1e3))
                              + [ctrl.state, nav_run, f"{v_prev:.4f}", imu.name, f"{lat_ms:.1f}"] + ms_tail
                              + [f"{preview_ms:.1f}"] + attitude_row(up_c))
-            if slam is not None:
+            if slam is not None:  # with the camera's attitude: up, and its offset from the base (forward, left)
                 slam.step(t, loc.pose(), scan, cam_h, cam_heading, _gray(frame.image),
-                          ctrl.state == ctl.DRIVING and out.state != "RELOC")
+                          ctrl.state == ctl.DRIVING and out.state != "RELOC", up_c=up_c,
+                          cam_offset=(float(frame.T_base_cam[0, 3]), float(frame.T_base_cam[1, 3])))
             # keyframes only while the base drives: before START, after a STOP or a fault the robot may be
             # carried (odometry moves, the camera looks anywhere)
             if keyframes is not None and ctrl.state == ctl.DRIVING and keyframes.want(t, pose):

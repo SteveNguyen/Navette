@@ -83,7 +83,8 @@ def replay(robot, cfg, run_dir, shadow, until_run=None, log=print):
                 shadow.end_look()
         scan = fs.scan(camera.segment(frame), up_c, cam_h)
         shadow.step(t, loc.pose(), scan, cam_h, cam_heading, _gray(frame.image),
-                    ctrl == "DRIVING" and state != "RELOC")
+                    ctrl == "DRIVING" and state != "RELOC", up_c=up_c,
+                    cam_offset=(float(frame.T_base_cam[0, 3]), float(frame.T_base_cam[1, 3])))
 
 
 def main(argv=None):

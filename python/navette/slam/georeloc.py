@@ -30,7 +30,7 @@ CM4 cost (2026-11-25, 12 views, orb_top 30): ~2.2 s of matching, ~1.5 s of relat
 XFeat features (0.1 s each, during the turn).
 """
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -66,10 +66,32 @@ class GeoParams:
     #                             2026-11-25, placements put exactly on such spots, 1-2 m off
     ray_min_m: float = 0.3      # a ray supports only points this far along it: near its map image every ray from
     #                             that image passes (same run: a spot's 7 rays of random directions + 1 crossing)
-    solver: str = "snap"        # "snap": each view AT its matched map image (solve_snap); "rays": where the rays meet
-    #                             (solve_rays). Offline (644 pairs vs truth): the direction to the map image is noise
-    #                             (median error 65-112 deg at any distance), the yaw is not (7-12 deg within 1.5 m)
+    solver: str = "pnp"         # "pnp": each view's pose from the map's 3D landmarks (relocalise_pnp; needs a map
+    #                             with landmarks and views with their camera attitude, else "snap"); "snap": each
+    #                             view AT its matched map image (solve_snap); "rays": where the rays meet (solve_rays)
     snap_m: float = 1.0         # snap: votes of one place lie within this (map images up to ~1 m apart share views)
+    # --- landmarks (build_landmarks): each map image's points triangulated with nearby map images (known poses)
+    lm_partners: int = 8        # the nearest map images ...
+    lm_min_b: float = 0.25      # ... this far at least (baseline, m) ...
+    lm_max_b: float = 2.0
+    lm_max_dh: float = 40.0     # ... and turned less than this (deg)
+    lm_min_par: float = 2.0     # parallax of the two rays, deg
+    lm_max_d: float = 8.0       # depth in both cameras, m
+    lm_max_z: float = 2.5       # height above the floor, m
+    lm_px: float = 2.0          # reprojection in both images, px
+    lm_min_obs: int = 2         # a landmark: this many triangulations ...
+    lm_agree: float = 0.05      # ... agreeing within this share of its depth
+    # --- PnP (relocalise_pnp). Offline 2026-11-26 (52 afternoon looks, morning map, 640 px XFeat top_k 500): 27
+    # right / 0 wrong / 0 false, median 0.31 m 4.8 deg (a common +3.4 deg: the truth's own); snap: 26 / 2 / 0, 0.54 m
+    pnp_top: int = 3            # a view's map images with the most XFeat matches whose landmarks it matches
+    pnp_step_deg: float = 1.0   # heading hypotheses
+    pnp_hyp: int = 80           # ... times this many points (sampled: bounds the cost, CM4 ~0.15 s for 50 pairs)
+    pnp_px: float = 3.0         # inlier reprojection, px
+    pnp_min_v: float = 0.02     # a point this close to the horizon gives no distance (level y)
+    pnp_min_inliers: int = 8    # a view's pose
+    pnp_cluster_m: float = 0.3  # views of one place: anchors within this ...
+    pnp_cluster_deg: float = 5.0
+    pnp_min_views: int = 2
 
 
 def level_points(px, camera, image_width):
@@ -349,6 +371,10 @@ def relocalise_geo(db, views, camera, p=None, mask=None, image_width=640):
     places.relocalise_views; db: a PlaceDB with XFeat features (has_xfeat). The anchor pose in the map frame, or
     not accepted (a places.PlaceResult: votes = rays, cluster = supporting views, entries = their map images)."""
     p = p or GeoParams()
+    if p.solver == "pnp":
+        if getattr(db, "has_landmarks", False) and all(len(v) > 4 and v[4] is not None for v in views):
+            return relocalise_pnp(db, views, camera, p, mask, image_width)
+        p = replace(p, solver="snap")  # a map without landmarks, or views without their camera attitude
     rays = [r for vi, v in enumerate(views) for r in view_rays(db, v, vi, camera, p, mask, image_width)]
     pose, sup, second = (solve_snap if p.solver == "snap" else solve_rays)(rays, p)
     n = len({r[5] for r in sup})
@@ -366,3 +392,219 @@ def relocalise_geo(db, views, camera, p=None, mask=None, image_width=640):
 
 def wrap(a):
     return (a + math.pi) % (2 * math.pi) - math.pi
+
+
+# --- structure-based relocalisation: the map images' 3D points (landmarks), each view's pose from them (planar PnP)
+#
+# Why (2026-11-26): a relative pose between two images gives no scale, and here not even its direction (~16-30 deg
+# off). As hloc, the scale comes from the map instead: its images' poses are metric (the floor-scan SLAM), so their
+# matches triangulate into 3D points; a view matching them has one metric pose. Each image is levelled with its own
+# camera attitude (PlaceDB.atts: the IMU's 'up', the height; FloorCamera's fixed pitch was 7 deg off) and its camera
+# centre is offset from the base pose (head + hand-eye: ~6 cm ahead).
+
+
+def level_rotation(up):
+    """(3, 3): camera coordinates (x right, y down, z forward) -> level ones: y along -up, z the optical axis made
+    horizontal, x = y cross z."""
+    d = -np.asarray(up, float) / np.linalg.norm(up)
+    z = np.array([0.0, 0.0, 1.0]) - d[2] * d
+    z /= np.linalg.norm(z)
+    return np.stack([np.cross(d, z), d, z])
+
+
+def level_points_att(px, camera, image_width, att):
+    """Image pixels (n, 2) -> level normalised coordinates, levelled with the image's own attitude att (PlaceDB.atts)."""
+    import cv2
+
+    sc = camera.calib_width / image_width
+    n = cv2.undistortPoints((np.asarray(px, np.float64) * sc).reshape(-1, 1, 2), camera.K, camera.D).reshape(-1, 2)
+    r = np.c_[n, np.ones(len(n))] @ level_rotation(att[:3]).T
+    return r[:, :2] / r[:, 2:]
+
+
+def camera_centre(pose, att):
+    """The camera centre (x, y, z) in the map of an image at pose (x, y, camera heading) with attitude att: the base
+    pose moved by the camera's offset (forward, left), at the camera height. (The offset is turned by the camera's
+    heading, not the base's: a few degrees apart, < 1 cm here.)"""
+    x, y, h = pose
+    c, s = math.cos(h), math.sin(h)
+    return np.array([x + c * att[4] - s * att[5], y + s * att[4] + c * att[5], att[3]])
+
+
+def _rays(h, n):
+    """World unit rays (k, 3) of level coordinates n (x right, y down, z forward) of a camera heading h."""
+    d = np.c_[math.cos(h) + n[:, 0] * math.sin(h), math.sin(h) - n[:, 0] * math.cos(h), -n[:, 1]]
+    return d / np.linalg.norm(d, axis=1, keepdims=True)
+
+
+def _project(centre, h, X):
+    """Level coordinates (k, 2) and forward depth (k,) of world points X seen from centre with heading h."""
+    d = X - centre
+    f = math.cos(h) * d[:, 0] + math.sin(h) * d[:, 1]
+    lf = -math.sin(h) * d[:, 0] + math.cos(h) * d[:, 1]
+    f = np.where(np.abs(f) < 1e-6, 1e-6, f)
+    return np.c_[-lf / f, -d[:, 2] / f], f
+
+
+def build_landmarks(db, camera, p=None, image_width=640):
+    """db.lms of every image with XFeat features and an attitude: each keypoint's 3D point, triangulated with the
+    lm_partners nearest such images (baseline lm_min_b-lm_max_b, turned < lm_max_dh): midpoint of the two rays,
+    kept with parallax >= lm_min_par, depths in (0.2, lm_max_d), height in [-0.05, lm_max_z], reprojection <=
+    lm_px in both; a landmark: >= lm_min_obs such points agreeing within lm_agree of the depth (their median).
+    Offline (999 map images, 640 px, top_k 1000): ~110 per image. Returns the number of landmarks."""
+    p = p or GeoParams()
+    use = [i for i in range(len(db)) if db.xfs[i] is not None and db.atts[i] is not None]
+    f_px = camera.K[0, 0] * image_width / camera.calib_width
+    poses = np.array([db.poses[i] for i in use], float).reshape(-1, 3)
+    lev = {i: level_points_att(db.xfs[i][0], camera, image_width, db.atts[i]) for i in use}
+    ctr = {i: camera_centre(db.poses[i], db.atts[i]) for i in use}
+    tri = {i: [[] for _ in range(len(db.xfs[i][0]))] for i in use}
+    for a, i in enumerate(use):
+        b = np.hypot(*(poses[:, :2] - poses[a, :2]).T)
+        dh = np.degrees(np.abs(wrap(poses[:, 2] - poses[a, 2])))
+        near = np.flatnonzero((b >= p.lm_min_b) & (b <= p.lm_max_b) & (dh < p.lm_max_dh))
+        for bj in near[np.argsort(b[near])][:p.lm_partners]:
+            j = use[bj]
+            i1, i2 = mutual_matches(db.xfs[i][1], db.xfs[j][1], p.min_cos)
+            if len(i1) < 8:
+                continue
+            d1, d2 = _rays(db.poses[i][2], lev[i][i1]), _rays(db.poses[j][2], lev[j][i2])
+            w = ctr[i] - ctr[j]
+            bb = np.sum(d1 * d2, 1)
+            d, e = np.sum(d1 * w, 1), np.sum(d2 * w, 1)
+            den = np.maximum(1 - bb * bb, 1e-12)  # closest points of the two rays (unit directions)
+            s, t = (bb * e - d) / den, (e - bb * d) / den
+            X = 0.5 * ((ctr[i] + s[:, None] * d1) + (ctr[j] + t[:, None] * d2))
+            p1, f1 = _project(ctr[i], db.poses[i][2], X)
+            p2, f2 = _project(ctr[j], db.poses[j][2], X)
+            err = np.maximum(np.hypot(*(p1 - lev[i][i1]).T), np.hypot(*(p2 - lev[j][i2]).T)) * f_px
+            ok = ((np.degrees(np.arccos(np.clip(bb, -1, 1))) >= p.lm_min_par) & (f1 > 0.2) & (f2 > 0.2)
+                  & (f1 < p.lm_max_d) & (f2 < p.lm_max_d) & (X[:, 2] >= -0.05) & (X[:, 2] <= p.lm_max_z)
+                  & (err <= p.lm_px))
+            for k1, k2, x in zip(i1[ok], i2[ok], X[ok]):
+                tri[i][k1].append(x)
+                tri[j][k2].append(x)
+    total = 0
+    for i in use:
+        lm = np.full((len(db.xfs[i][0]), 3), np.nan, np.float32)
+        for k, xs in enumerate(tri[i]):
+            if len(xs) < p.lm_min_obs:
+                continue
+            xs = np.array(xs)
+            med = np.median(xs, 0)
+            if np.median(np.linalg.norm(xs - med, axis=1)) <= p.lm_agree * np.hypot(*(med[:2] - ctr[i][:2])):
+                lm[k] = med
+                total += 1
+        db.lms[i] = lm
+    return total
+
+
+def planar_pnp(n, X, h, p, f_px):
+    """(camera pose (x, y, heading), inlier mask) of a level camera at height h seeing world points X at level
+    coordinates n, or None (f_px: the focal length in the image's pixels). For a heading, one point gives the
+    camera position in closed form (its v: the forward distance f = -dz / v; its u: the lateral -u f): hypotheses
+    = headings every pnp_step_deg x up to pnp_hyp points, scored by the points reprojecting within pnp_px; then
+    Gauss-Newton on the inliers (twice)."""
+    thr = p.pnp_px / f_px
+    use = np.flatnonzero(np.abs(n[:, 1]) >= p.pnp_min_v)
+    if len(use) < 3:
+        return None
+    if len(use) > p.pnp_hyp:  # deterministic sample (the same look gives the same answer)
+        use = np.sort(np.random.default_rng(0).choice(use, p.pnp_hyp, replace=False))
+    best = (0, None)
+    for t in np.radians(np.arange(-180.0, 180.0, p.pnp_step_deg)):
+        c, s = math.cos(t), math.sin(t)
+        f = -(X[use, 2] - h) / n[use, 1]
+        lf = -n[use, 0] * f
+        cx, cy = X[use, 0] - (f * c - lf * s), X[use, 1] - (f * s + lf * c)
+        dX, dY = X[None, :, 0] - cx[:, None], X[None, :, 1] - cy[:, None]
+        ff = c * dX + s * dY
+        ll = -s * dX + c * dY
+        ff = np.where(np.abs(ff) < 1e-6, 1e-6, ff)
+        e = np.hypot(-ll / ff - n[None, :, 0], -(X[None, :, 2] - h) / ff - n[None, :, 1])
+        cnt = np.sum((e < thr) & (ff > 0.1), 1) * (f > 0.1)
+        k = int(np.argmax(cnt))
+        if cnt[k] > best[0]:
+            best = (int(cnt[k]), np.array([cx[k], cy[k], t]))
+    if best[1] is None:
+        return None
+    q = best[1]
+
+    def res(q, sel):
+        return (_project(np.array([q[0], q[1], h]), q[2], X[sel])[0] - n[sel]).ravel()
+
+    for _ in range(2):
+        pr, f = _project(np.array([q[0], q[1], h]), q[2], X)
+        inl = (np.hypot(*(pr - n).T) < thr) & (f > 0.1)
+        if inl.sum() < 3:
+            return None
+        for _ in range(10):
+            r = res(q, inl)
+            J = np.stack([(res(q + dq, inl) - r) / 1e-6 for dq in np.eye(3) * 1e-6], 1)
+            step = np.linalg.lstsq(J, -r, rcond=None)[0]
+            q = q + step
+            if np.max(np.abs(step)) < 1e-7:
+                break
+    pr, f = _project(np.array([q[0], q[1], h]), q[2], X)
+    return (float(q[0]), float(q[1]), float(wrap(q[2]))), (np.hypot(*(pr - n).T) < thr) & (f > 0.1)
+
+
+def view_pnp(db, view, camera, p, mask=None, image_width=640):
+    """(base pose (x, y, camera heading) of one view, its inliers, its best map image) or None. view: (ORB
+    keypoints, descriptors, rel, (XFeat keypoints, descriptors), att)."""
+    _, desc, _, (xk, xd), att = view[:5]
+    scored = []
+    for e in db.retrieve(desc, p.orb_top, mask):
+        if db.xfs[e] is None or db.lms[e] is None:
+            continue
+        i1, i2 = mutual_matches(xd, db.xfs[e][1], p.min_cos)
+        if len(i1) >= p.min_matches:
+            scored.append((len(i1), e, i1, i2))
+    if not scored:
+        return None
+    scored.sort(key=lambda s: -s[0])
+    lev = level_points_att(xk, camera, image_width, att)
+    n, X = [], []
+    for _, e, i1, i2 in scored[:p.pnp_top]:
+        lm = db.lms[e][i2]
+        ok = np.isfinite(lm[:, 0])
+        n.append(lev[i1[ok]])
+        X.append(lm[ok])
+    n, X = np.vstack(n), np.vstack(X)
+    f_px = camera.K[0, 0] * image_width / camera.calib_width
+    r = planar_pnp(n, X, float(att[3]), p, f_px) if len(n) >= 3 else None
+    if r is None or r[1].sum() < p.pnp_min_inliers:
+        return None
+    (cx, cy, t), inl = r
+    c, s = math.cos(t), math.sin(t)  # the base pose: the camera centre minus its offset
+    return (cx - c * att[4] + s * att[5], cy - s * att[4] - c * att[5], t), int(inl.sum()), scored[0][1]
+
+
+def relocalise_pnp(db, views, camera, p=None, mask=None, image_width=640):
+    """The look's anchor from each view's PnP pose (view_pnp) moved back by its rel (views as relocalise_geo, with
+    their attitude as a 5th item); the anchors of one place: within pnp_cluster_m / pnp_cluster_deg (solve_snap's
+    clustering), >= pnp_min_views views -> their median. A places.PlaceResult (votes: views solved, cluster:
+    agreeing views, entries: their best map images)."""
+    p = p or GeoParams()
+    anchors = []  # as solve_snap's rays: (heading, x, y, -, -, view, entry, inliers)
+    for vi, v in enumerate(views):
+        r = view_pnp(db, v, camera, p, mask, image_width)
+        if r is None:
+            continue
+        pose, inl, e = r
+        rel = v[2]
+        rel = np.array([0.0, 0.0, float(rel)]) if np.ndim(rel) == 0 else np.asarray(rel, float)
+        # anchor = view o rel^-1
+        c, s = math.cos(pose[2] - rel[2]), math.sin(pose[2] - rel[2])
+        ax, ay = pose[0] - (c * rel[0] - s * rel[1]), pose[1] - (s * rel[0] + c * rel[1])
+        anchors.append((float(wrap(pose[2] - rel[2])), ax, ay, 0.0, 0.0, vi, e, inl))
+    q = replace(p, snap_m=p.pnp_cluster_m, cluster_deg=p.pnp_cluster_deg)
+    pose, sup, second = solve_snap(anchors, q)
+    n = len({a[5] for a in sup})
+    res = PlaceResult(False, "", votes=len(anchors), cluster=n, second=second, entries=[a[6] for a in sup],
+                      all_votes=[(a[1], a[2], a[0], float(a[7]), a[6], a[5]) for a in anchors])
+    if n < p.pnp_min_views:
+        res.reason = f"{n} agreeing views < {p.pnp_min_views} (PnP: {len(anchors)} of {len(views)} views solved)"
+        return res
+    res.pose, res.accepted, res.reason = pose, True, "ok"
+    return res

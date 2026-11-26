@@ -221,6 +221,37 @@ class FakeXFeat:
         return np.zeros((3, 2), np.float32), np.full((3, 64), self.n % 100, np.int8)
 
 
+def test_the_camera_attitude_goes_with_keyframes_and_views_and_is_saved(tmp_path, seq, monkeypatch):
+    """step(up_c, cam_offset): every keyframe and look view keeps (up, height, offset) (the PnP relocalisation levels
+    each image with its own); saved with the map."""
+    from navette.slam import georeloc
+
+    cfg = slam_cfg(tmp_path, reloc="geo")
+    a = SlamShadow(cfg, "flat", "run1", log=lambda m: None)
+    a.xfeat = FakeXFeat()
+    gray = np.full((36, 64), 128, np.uint8)
+    up = (0.01, -0.92, -0.39)  # ~23 deg down
+    for i in range(0, 200):
+        a.step(seq.t[i], tuple(seq.odom[i]), seq.scan(i), seq.cam_h[i], 0.0, gray, True, up_c=up,
+               cam_offset=(0.057, 0.0))
+    att = a.chunk.db.atts[0]
+    assert np.allclose(att[:3], up) and att[3] == pytest.approx(seq.cam_h[0]) and tuple(att[4:]) == (0.057, 0.0)
+    a.save()
+    saved = mapstore.load(str(tmp_path / "maps" / "flat.npz"), a.vocab).places
+    assert all(np.allclose(x, y) for x, y in zip(saved.atts, a.chunk.db.atts))
+
+    calls = []
+    monkeypatch.setattr(georeloc, "relocalise_geo", lambda db, views, cam, *x, **k: calls.append(views)
+                        or places.PlaceResult(False, "no", votes=0))
+    b = SlamShadow(cfg, "flat", "run2", log=lambda m: None)
+    b.xfeat = FakeXFeat()
+    b.begin_look(tuple(seq.odom[0]))
+    for i in range(0, 30):
+        b.step(seq.t[i], tuple(seq.odom[i]), seq.scan(i), seq.cam_h[i], 0.3 * i, gray, False, up_c=up)
+    b.end_look()
+    assert np.allclose(calls[-1][0][4][:3], up)
+
+
 def test_geo_relocalisation_keeps_xfeat_features_and_uses_them(tmp_path, seq, monkeypatch):
     """[slam] reloc = "geo": every keyframe and view gets XFeat features (saved with the map); a reference with them
     relocalises with georeloc, one without (an older map) with the ORB votes."""
@@ -250,7 +281,9 @@ def test_geo_relocalisation_keeps_xfeat_features_and_uses_them(tmp_path, seq, mo
     for i in range(0, 30):
         b.step(seq.t[i], tuple(seq.odom[i]), seq.scan(i), seq.cam_h[i], 0.3 * i, gray, False)
     b.end_look()
-    assert calls[-1][0] == "geo" and len(calls[-1][1][0]) == 4 and calls[-1][1][0][3] is not None
+    # views: (ORB kp, desc, rel, XFeat, attitude); no 'up' given here: no attitude
+    assert calls[-1][0] == "geo" and len(calls[-1][1][0]) == 5 and calls[-1][1][0][3] is not None
+    assert calls[-1][1][0][4] is None
 
     b.saved.places.xfs[0] = None  # an image saved before XFeat: the votes
     b.begin_look(tuple(seq.odom[0]))

@@ -376,6 +376,27 @@ checks. Same 12 looks, window +-2.5 m / 15 deg, fit after +1 m:
 | score >= 0.6 | 10 / 2 | 11 / 2 (2.8 m, 2.3 m off) | 0.07 m |
 Wrong fits still score high: the agreement rule stays.
 
+Relocalisation across lighting ([slam] reloc = "geo", slam/georeloc.py, 2026-11-25/26). ORB words find a morning
+map's images in the afternoon, but ORB matches do not survive the light: XFeat (arXiv 2404.19174) matches them.
+Placing the view: tried in order, offline on 52 afternoon looks against a morning map:
+| Method | right / wrong (1 m, 20 deg) | median error |
+|---|---|---|
+| ORB votes (the view at its matched image) | 8 / 0 | |
+| XFeat, a relative pose per matched image, rays meeting | 27 / 2 | 0.55 m, but mostly the snap below in disguise |
+| XFeat snap (the view at its matched image, heading from the relative yaw) | 26 / 2 | 0.54 m |
+| XFeat + the map's 3D landmarks, planar PnP | 27 / 0 (0 false with the near images removed) | 0.31 m, 4.8 deg |
+A relative pose between two images has no scale, and its direction came out as noise. Found on same-run pairs
+(exact relative poses): the images were levelled with a fixed 15 deg pitch and 0.273 m height, while the camera
+is ~22.5 deg down, rolled 1-3 deg, at 0.257 m (each frame's IMU 'up' and height are in steps.csv); and XFeat at
+320 px matched mostly the carpet's texture wrong (21% of the matches consistent; 45% at 640 px). Fixed, the
+direction is still 16-30 deg off: the scale and position come from the map instead, as structure-based
+relocalisation does (hloc): its images' poses are metric, their matches triangulate into 3D points, and one view
+matching them has a metric pose (x, y, heading: the camera's height and attitude are known). Each image keeps its
+camera attitude (PlaceDB.atts: up, height, the camera's offset from the base, ~6 cm ahead); the landmarks are built
+when the map is saved (CM4 ~1 min for 1000 images) or by python -m navette.slam.xfeat --cam-forward for an older
+map. Per view on the CM4: XFeat 640 px ~0.19 s (4 threads), matching 30 candidates ~0.19 s, PnP ~0.15 s. The
+remaining error has a common +3.4 deg heading part, the offline truth's own (estimated with the old geometry).
+
 Robot test 2026-11-22 evening (run 174531, 5 STARTs, 3 lifts; frames stopped at 535 s: < 1 GB free on the disk):
 the refinement was used once (0.11 m / 4 deg correction, room walls on the map's) and rejected twice, both
 rightly (overlays: one fit or both slid ~2 m on doubled walls; the vote kept, roughly right). A look one view

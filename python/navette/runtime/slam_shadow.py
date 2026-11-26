@@ -147,7 +147,8 @@ class Chunk:
         corr = self.fe.corrections()
         for k in range(len(self.db)):
             pose = compose(corr[self.kf_frames[k]], np.asarray(self.db.poses[k], float))
-            db.add(tuple(pose), self.db.kps[k], self.db.descs[k], self.db.tags[k], self.db.hists[k], self.db.xfs[k])
+            db.add(tuple(pose), self.db.kps[k], self.db.descs[k], self.db.tags[k], self.db.hists[k], self.db.xfs[k],
+                   self.db.atts[k])
         return db
 
 
@@ -186,7 +187,7 @@ class SlamShadow:
             if self.camera is not None and os.path.exists(self.cfg.xfeat_model):
                 from navette.slam.xfeat import XFeat
 
-                self.xfeat = XFeat(self.cfg.xfeat_model)
+                self.xfeat = XFeat(self.cfg.xfeat_model, width=self.cfg.xfeat_width)
             else:
                 log(f"slam: reloc 'geo' needs {self.cfg.xfeat_model} and the camera calibration: ORB votes instead")
         self.maps_dir = os.path.expanduser(self.cfg.maps_dir)
@@ -240,10 +241,12 @@ class SlamShadow:
             return self.has_reference(include_current=True)
         return self.chunk.T is None and self.has_reference()
 
-    def step(self, t, odom, scan, cam_h, cam_heading, gray, driving):
+    def step(self, t, odom, scan, cam_h, cam_heading, gray, driving, up_c=None, cam_offset=(0.0, 0.0)):
         """One navigation step's data (odom: base pose (x, y, theta) in odom; gray: the frame as a grayscale
-        image or None)."""
-        self._submit(self._step, t, odom, scan, cam_h, cam_heading, gray, driving)
+        image or None; up_c: the 'up' the scan used, in the camera frame; cam_offset: the camera's horizontal
+        offset from the base pose (forward, left m)). The camera's attitude goes with the frame's images
+        (PlaceDB.atts: the PnP relocalisation levels each image with it)."""
+        self._submit(self._step, t, odom, scan, cam_h, cam_heading, gray, driving, up_c, cam_offset)
 
     def begin_look(self, cam_pose):
         """cam_pose: (x, y, camera heading) in odom at the look's start: its anchor (views are relative to its
@@ -287,7 +290,7 @@ class SlamShadow:
                 if fn == self.end_look:
                     self.relocalising = False
 
-    def _step(self, t, odom, scan, cam_h, cam_heading, gray, driving):
+    def _step(self, t, odom, scan, cam_h, cam_heading, gray, driving, up_c=None, cam_offset=(0.0, 0.0)):
         self._after_handling()
         # only frames of a drive or of the relocalisation turn: idle frames add nothing, and the robot may be
         # handled while idle (robot test 2026-11-22: frames before the first START made a chunk without images,
@@ -304,19 +307,20 @@ class SlamShadow:
         if c.refine is not None and self.look is None:
             self._try_refine(c)
         cam = odom[2] + cam_heading
+        att = None if up_c is None else np.r_[np.asarray(up_c, float), cam_h, cam_offset[0], cam_offset[1]]
         if self.look is not None:
             rel = wrap(cam - self.look["anchor"][2])
             if gray is not None and (self.look["last"] is None or
                                      abs(math.degrees(wrap(rel - self.look["last"]))) >= self.cfg.view_deg):
                 from navette.slam.places import orb_features
 
-                self.look["views"].append((*orb_features(gray), rel, self._xfeat(gray)))
+                self.look["views"].append((*orb_features(gray), rel, self._xfeat(gray), att))
                 self.look["grays"].append(gray)
                 self.look["last"] = rel
         elif driving and gray is not None and place_keyframe(c.last_kf, t, odom[0], odom[1], cam, self.cfg.view_deg):
             from navette.slam.places import orb_features
 
-            c.db.add((odom[0], odom[1], cam), *orb_features(gray), tag=t, xf=self._xfeat(gray))
+            c.db.add((odom[0], odom[1], cam), *orb_features(gray), tag=t, xf=self._xfeat(gray), att=att)
             c.last_kf = (t, odom[0], odom[1], cam)
             c.kf_frames.append(c.frames - 1)
             if (c.T is None and len(c.kf_frames) >= RETRY_VIEWS and c.cum[-1] - c.last_retry >= RETRY_M
@@ -397,7 +401,7 @@ class SlamShadow:
         anchor = np.asarray(c.db.poses[n - 1], float)
         views = [(c.db.kps[k], c.db.descs[k],
                   tuple(float(v) for v in compose(inverse(anchor[None]), np.asarray(c.db.poses[k], float)[None])[0]),
-                  c.db.xfs[k])
+                  c.db.xfs[k], c.db.atts[k])
                  for k in range(n - RETRY_VIEWS, n)]
         look = {"anchor": tuple(float(v) for v in anchor), "views": views, "grays": [],
                 "start": c.kf_frames[n - RETRY_VIEWS], "retry": True}
@@ -586,6 +590,16 @@ class SlamShadow:
             home = m if home is None else merge(home, m)
         if home is not None and home is not self.saved:
             home.meta.setdefault("home", self.home)
+            if self.xfeat is not None and self.camera is not None and home.places is not None:
+                # the map images' 3D points for the PnP relocalisation (all of them again: merged images add
+                # partners to the old ones). CM4: ~1 min for 1000 images
+                import time
+
+                from navette.slam.georeloc import build_landmarks
+
+                t0 = time.monotonic()
+                n = build_landmarks(home.places, self.camera)
+                self.log(f"slam: {n} landmarks in {len(home.places)} images, {time.monotonic() - t0:.0f} s")
             mapstore.save(self.path, home)
             written.append(self.path)
         self.log(f"slam: saved {', '.join(written) if written else 'nothing'}")

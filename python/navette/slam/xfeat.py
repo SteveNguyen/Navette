@@ -117,35 +117,66 @@ def mutual_matches(d1, d2, min_cos):
     return i, m12[i]
 
 
-def add_to_map(db, xf, runs, log=print):
-    """XFeat features for the entries of PlaceDB db that have none, from the runs' recorded frames (run folders
-    with frames.csv (idx, t) and frames/<idx:06d>.jpg). Returns the number of entries still without."""
+def frame_attitudes(run):
+    """{frame idx: (up in the camera frame (3,), camera height m)} of a recorded run (its steps.csv's attitude
+    columns: runs recorded since they exist), or {}."""
+    import csv
+    import os
+
+    out = {}
+    with open(os.path.join(run, "steps.csv")) as f:
+        for r in csv.DictReader(f):
+            if not r.get("up_x"):
+                return {}
+            out.setdefault(int(r["frame"]), (np.array([float(r["up_x"]), float(r["up_y"]), float(r["up_z"])]),
+                                             float(r["cam_h"])))
+    return out
+
+
+def add_to_map(db, xf, runs, log=print, redo=False, cam_forward=None):
+    """XFeat features for the entries of PlaceDB db that have none (redo: all of them, e.g. at another input
+    width), from the runs' recorded frames (run folders with frames.csv (idx, t) and frames/<idx:06d>.jpg). With
+    cam_forward (the camera's offset ahead of the base pose, m): also each entry's camera attitude (PlaceDB.atts)
+    from the frame's steps.csv row. Returns the number of entries still without features."""
     import csv
     import os
 
     import cv2
 
-    frames = []  # (t, path) of every recorded frame
+    frames = []  # (t, path, run, idx) of every recorded frame
+    atts = {}
     for run in runs:
         with open(os.path.join(run, "frames.csv")) as f:
-            frames += [(float(r["t"]), os.path.join(run, "frames", f"{int(r['idx']):06d}.jpg")) for r in csv.DictReader(f)]
+            frames += [(float(r["t"]), os.path.join(run, "frames", f"{int(r['idx']):06d}.jpg"), run, int(r["idx"]))
+                       for r in csv.DictReader(f)]
+        if cam_forward is not None and os.path.exists(os.path.join(run, "steps.csv")):
+            atts[run] = frame_attitudes(run)
     if not frames:
         return sum(x is None for x in db.xfs)
     frames.sort()
-    ts = np.array([t for t, _ in frames])
-    missing = 0
+    ts = np.array([f[0] for f in frames])
+    missing = n_att = 0
     for k, tag in enumerate(db.tags):
-        if db.xfs[k] is not None:
+        if db.xfs[k] is not None and not redo and (cam_forward is None or db.atts[k] is not None):
             continue
         i = int(np.clip(np.searchsorted(ts, tag), 1, len(ts) - 1))
         i = i - 1 if abs(ts[i - 1] - tag) <= abs(ts[i] - tag) else i
-        gray = cv2.imread(frames[i][1], cv2.IMREAD_GRAYSCALE) if abs(ts[i] - tag) <= MAX_DT_S else None
-        if gray is None:
-            missing += 1
+        if abs(ts[i] - tag) > MAX_DT_S:
+            missing += db.xfs[k] is None or redo
             continue
-        k_, d_ = xf.features(gray)
-        db.xfs[k] = (k_, d_)
-    log(f"{len(db) - missing} of {len(db)} map images with XFeat features")
+        _, path, run, idx = frames[i]
+        if db.xfs[k] is None or redo:
+            gray = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
+            if gray is None:
+                missing += 1
+                continue
+            db.xfs[k] = xf.features(gray)
+        a = atts.get(run, {}).get(idx)
+        if a is not None:
+            db.atts[k] = np.r_[a[0], a[1], cam_forward, 0.0]
+            n_att += 1
+    log(f"{len(db) - missing} of {len(db)} map images with XFeat features" +
+        (f", {n_att} with their camera attitude" if cam_forward is not None else ""))
     return missing
 
 
@@ -157,18 +188,29 @@ def main(argv=None):
     from navette.slam.places import Vocabulary
 
     ap = argparse.ArgumentParser(prog="python -m navette.slam.xfeat",
-                                 description="add XFeat features to a saved map from its runs' recorded frames")
-    ap.add_argument("--robot", required=True, help="robot config (its [slam] vocab and xfeat_model)")
+                                 description="add XFeat features (and, with --cam-forward, the camera attitudes and "
+                                             "the landmarks) to a saved map from its runs' recordings")
+    ap.add_argument("--robot", required=True, help="robot config (its [slam] vocab, xfeat_model, xfeat_width)")
     ap.add_argument("--map", required=True, help="the map (.npz), rewritten in place")
+    ap.add_argument("--redo", action="store_true", help="recompute every image's features (another model width)")
+    ap.add_argument("--cam-forward", type=float,
+                    help="the camera's offset ahead of the base pose, m (Reachy Mini on Poussah: 0.057): adds each "
+                         "image's camera attitude from steps.csv and builds the landmarks (PnP relocalisation)")
     ap.add_argument("runs", nargs="+", help="run folders whose frames made the map")
     a = ap.parse_args(argv)
     cfg = config.load(a.robot)
     m = mapstore.load(a.map, Vocabulary.load(cfg.slam.vocab))
     if m.places is None:
         raise SystemExit(f"{a.map}: no images")
-    missing = add_to_map(m.places, XFeat(cfg.slam.xfeat_model, threads=4), a.runs)
+    missing = add_to_map(m.places, XFeat(cfg.slam.xfeat_model, width=cfg.slam.xfeat_width, threads=4), a.runs,
+                         redo=a.redo, cam_forward=a.cam_forward)
     if missing:
         raise SystemExit(f"{missing} images not found in the runs' frames: map not written")
+    if a.cam_forward is not None:
+        from navette.slam.georeloc import build_landmarks
+        from navette.slam.places import FloorCamera
+
+        print(f"{build_landmarks(m.places, FloorCamera.from_calib(cfg.adapter['calib']))} landmarks")
     mapstore.save(a.map, m)
     print(f"-> {a.map}")
 

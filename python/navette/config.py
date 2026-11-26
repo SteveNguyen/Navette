@@ -143,9 +143,10 @@ class Slam:
     reloc: str           # "votes" (places.relocalise_views: ORB, the place of the matched image) or "geo"
     #                      (slam.georeloc: XFeat, a relative pose per matched image; needs xfeat_model)
     xfeat_model: str     # XFeat network (.onnx, navette.slam.xfeat), relative to the config file; "" = none
+    xfeat_width: int     # its input width (px; the model's: 320 for xfeat_320x160, 640 for xfeat_640x352)
 
 
-SLAM_OFF = Slam(False, "~/navette/maps", "", 0.4, 380.0, 30.0, False, "votes", "")
+SLAM_OFF = Slam(False, "~/navette/maps", "", 0.4, 380.0, 30.0, False, "votes", "", 320)
 RELOC_METHODS = ("votes", "geo")
 
 

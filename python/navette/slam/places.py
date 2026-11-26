@@ -136,6 +136,10 @@ class PlaceDB:
         self.vocab = vocab
         self.poses, self.kps, self.descs, self.hists, self.tags = [], [], [], [], []
         self.xfs = []       # per entry: (XFeat keypoints (n, 2) float32, descriptors (n, 64) int8), or None
+        # per entry: the camera at capture, (6,) float: its 'up' in the camera frame (3; the floor scan's, from the
+        # IMU), its height above the floor (m), its horizontal offset from the base pose (forward, left m); or None
+        self.atts = []
+        self.lms = []       # per entry: world point (n, 3) float32 of each XFeat keypoint (nan: none), or None
         self._index = None  # (normalised TF-IDF matrix, idf), rebuilt after add()
 
     def __len__(self):
@@ -146,25 +150,35 @@ class PlaceDB:
         """Every entry has its XFeat features (a map saved before them has none)."""
         return len(self) > 0 and all(x is not None for x in self.xfs)
 
-    def add(self, pose, kp, desc, tag=float("nan"), hist=None, xf=None):
+    @property
+    def has_landmarks(self):
+        """Some entry has landmarks (navette.slam.georeloc.build_landmarks): the PnP relocalisation can run."""
+        return any(lm is not None for lm in self.lms)
+
+    def add(self, pose, kp, desc, tag=float("nan"), hist=None, xf=None, att=None, lm=None):
         """pose: (x, y, camera heading rad) of the image in the map frame; tag: a number to find the image again
-        (its capture time); hist: its word histogram if already known; xf: its XFeat (keypoints, descriptors).
-        Returns the entry index."""
+        (its capture time); hist: its word histogram if already known; xf: its XFeat (keypoints, descriptors);
+        att: its camera at capture (see atts); lm: its landmarks (see lms). Returns the entry index."""
         self.poses.append(tuple(float(v) for v in pose))
         self.kps.append(np.asarray(kp, np.float32))
         self.descs.append(np.asarray(desc, np.uint8))
         self.hists.append(self.vocab.histogram(desc) if hist is None else hist)
         self.tags.append(float(tag))
         self.xfs.append(None if xf is None else (np.asarray(xf[0], np.float32), np.asarray(xf[1], np.int8)))
+        self.atts.append(None if att is None else np.asarray(att, float).reshape(6))
+        self.lms.append(None if lm is None else np.asarray(lm, np.float32).reshape(-1, 3))
         self._index = None
         return len(self.poses) - 1
 
     def extend(self, other, T=(0.0, 0.0, 0.0)):
-        """Append another database's entries, their poses moved by T (map <- its frame); histograms reused."""
+        """Append another database's entries, their poses and landmarks moved by T (map <- its frame); histograms
+        reused."""
         c, s = math.cos(T[2]), math.sin(T[2])
-        for (x, y, h), kp, d, hist, tag, xf in zip(other.poses, other.kps, other.descs, other.hists, other.tags,
-                                                    other.xfs):
-            self.add((T[0] + c * x - s * y, T[1] + s * x + c * y, h + T[2]), kp, d, tag, hist, xf)
+        for (x, y, h), kp, d, hist, tag, xf, att, lm in zip(other.poses, other.kps, other.descs, other.hists,
+                                                             other.tags, other.xfs, other.atts, other.lms):
+            if lm is not None:
+                lm = np.c_[T[0] + c * lm[:, 0] - s * lm[:, 1], T[1] + s * lm[:, 0] + c * lm[:, 1], lm[:, 2]]
+            self.add((T[0] + c * x - s * y, T[1] + s * x + c * y, h + T[2]), kp, d, tag, hist, xf, att, lm)
 
     def _tfidf(self):
         if self._index is None:
@@ -209,6 +223,11 @@ class PlaceDB:
             out.update(place_xcounts=np.array([-1 if x is None else len(x[0]) for x in self.xfs], np.int64),
                        place_xkps=np.vstack([x[0] for x in xs]).astype(np.float32),
                        place_xdescs=np.vstack([x[1] for x in xs]).astype(np.int8))
+            if self.has_landmarks:  # one row per XFeat keypoint (nan: none), as place_xkps
+                out["place_xlms"] = np.vstack([np.full((len(x[0]), 3), np.nan, np.float32) if lm is None else lm
+                                               for x, lm in zip(self.xfs, self.lms) if x is not None])
+        if any(a is not None for a in self.atts):  # the camera at capture, nan rows: unknown
+            out["place_atts"] = np.array([np.full(6, np.nan) if a is None else a for a in self.atts], float)
         return out
 
     @classmethod
@@ -219,12 +238,17 @@ class PlaceDB:
         tags = a["place_tags"] if "place_tags" in a else np.full(n_img, np.nan)
         xcounts = a["place_xcounts"] if "place_xcounts" in a else np.full(n_img, -1)
         xkps, xdescs = (a["place_xkps"], a["place_xdescs"]) if "place_xcounts" in a else (None, None)
-        for pose, n, tag, xn in zip(a["place_poses"], a["place_counts"], tags, xcounts):
-            xf = None
+        xlms = a.get("place_xlms")
+        atts = a["place_atts"] if "place_atts" in a else np.full((n_img, 6), np.nan)
+        for pose, n, tag, xn, att in zip(a["place_poses"], a["place_counts"], tags, xcounts, atts):
+            xf = lm = None
             if xn >= 0:
                 xf = (xkps[xstart:xstart + xn], xdescs[xstart:xstart + xn])
+                if xlms is not None and np.isfinite(xlms[xstart:xstart + xn, 0]).any():
+                    lm = xlms[xstart:xstart + xn]
                 xstart += int(xn)
-            db.add(pose, a["place_kps"][start:start + n], a["place_descs"][start:start + n], tag, xf=xf)
+            db.add(pose, a["place_kps"][start:start + n], a["place_descs"][start:start + n], tag, xf=xf,
+                   att=att if np.isfinite(att).all() else None, lm=lm)
             start += int(n)
         return db
 
