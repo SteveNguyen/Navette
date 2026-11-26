@@ -363,6 +363,19 @@ so it runs once (no "refine until it converges"; continuous correction is step 2
 Implemented in the shadow mode (runtime/slam_shadow.py, refine_agree): the vote gives T at once, the agreeing
 fit replaces it after 1 m driven; refine.json in the look's inspection folder. Caveat: 12 cases, one home.
 
+The fit itself, 2026-11-26 (robot run 2026-11-25: 3 chunks placed by XFeat images 0.5-1.6 m / 6-9 deg off, their
+fits slid ~2 m and none was confirmed). Two flaws of reloc.local: (1) the search turned the points about their
+anchor, for a chunk its odometry origin (10+ m away): a few degrees swung them out of the xy window; it now turns
+them about their centre. (2) Likelihood sigma 5 cm for floor-scan walls 10-20 cm thick: right placements scored
+0.52-0.64; with 10 cm, 0.75-0.88. The 3 chunks then land on the map's walls (overlays), one passing its own
+checks. Same 12 looks, window +-2.5 m / 15 deg, fit after +1 m:
+| Rule | refined / wrong, old fit | new fit | final median, new |
+|---|---|---|---|
+| fit's sigma check | 2 / 0 | 1 / 0 | 0.27 m |
+| look-only and +1 m fits agree (refine_agree) | 8 / 0 | 9 / 0 | 0.10 m |
+| score >= 0.6 | 10 / 2 | 11 / 2 (2.8 m, 2.3 m off) | 0.07 m |
+Wrong fits still score high: the agreement rule stays.
+
 Robot test 2026-11-22 evening (run 174531, 5 STARTs, 3 lifts; frames stopped at 535 s: < 1 GB free on the disk):
 the refinement was used once (0.11 m / 4 deg correction, room walls on the map's) and rejected twice, both
 rightly (overlays: one fit or both slid ~2 m on doubled walls; the vote kept, roughly right). A look one view

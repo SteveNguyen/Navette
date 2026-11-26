@@ -61,12 +61,15 @@ KF_MOVE_M = 0.5  # place keyframes: driven this far
 KF_GAP_S = 0.3   # ... at least this long after the last one
 # Scan refinement of an accepted image vote (refine_agree; offline, 12 looks of 5 recorded runs: 7 refined, 0
 # wrong, median error 0.27 -> 0.12 m, heading 13-18 -> < 1.5 deg; the fits' own scores and sigmas cannot tell a
-# wrong fit from a right one)
+# wrong fit from a right one). 2026-11-26, the fit searched about the points' centre with 10 cm walls
+# (reloc.local) in a +-2.5 m / 15 deg window: 9 refined, 0 wrong, median 0.10 m (its own checks alone: 1 of 12)
 REFINE_M = 1.0        # the second fit: the look + the submaps begun within this distance driven after it
 REFINE_MAX_M = 3.0    # ... or what is closed when this far driven (a long open submap)
 REFINE_AGREE_M = 0.2  # the two fits must agree within this ...
 REFINE_AGREE_DEG = 5.0
 REFINE_MAX_JUMP_M = 1.0  # ... and the second stay this close to the vote
+REFINE_XY_M = 2.5     # the fits' window around the vote
+REFINE_TH_DEG = 15.0
 CELL_M = 0.05         # a fit's points: one per cell of this size (the submaps' grid resolution)
 # Retry while driving (a chunk without a place: its START's look failed): every RETRY_M driven, the last
 # RETRY_VIEWS place keyframes (poses relative to the newest by odometry) vote as a look's views. Offline (9
@@ -505,7 +508,7 @@ class SlamShadow:
         vote, anchor = np.asarray(f["vote"], float), np.asarray(f["anchor"], float)
         subs, poses = self._scan_reference()
         rp, ro = map_layers(subs, poses)
-        params = RelocParams(local_xy_m=2.0, local_th_deg=30.0, max_cond_m=0.15)
+        params = RelocParams(local_xy_m=REFINE_XY_M, local_th_deg=REFINE_TH_DEG, max_cond_m=0.15)
 
         def fit(sms):
             """The submaps' points in the look's anchor frame, fitted around the vote (None: nothing to fit)."""

@@ -11,6 +11,7 @@ from navette.slam import mapstore  # noqa: E402
 from navette.slam.frontend import Submap  # noqa: E402
 from navette.slam.places import (FloorCamera, PlaceDB, PlaceParams, Vocabulary, cluster_votes,  # noqa: E402
                                  floor_relpose, orb_features, relocalise_views, train_vocabulary, verify)
+from navette.slam.metrics import compose  # noqa: E402
 from navette.slam.reloc import local, map_layers, relocalise  # noqa: E402
 
 
@@ -147,6 +148,27 @@ def test_local_scan_refinement_recovers_an_offset():
     r = local(pts, obs, q, (truth[0] + 0.3, truth[1] - 0.2, truth[2] + math.radians(10)))
     assert math.hypot(r.pose[0] - truth[0], r.pose[1] - truth[1]) < 0.06
     assert abs(math.degrees(r.pose[2] - truth[2])) < 2
+
+
+def test_local_fit_with_the_anchor_far_from_its_points():
+    """A chunk's anchor (its odometry origin) 12 m from its points; the guess places the points 0.3 m and 8 deg
+    off (turned about their centre, as an image placement errs where the robot is). The search turns the points
+    about their centre: about the anchor, undoing the 8 deg needs a ~1.7 m shift, out of the 0.8 m window
+    (robot run 2026-11-25: fits slid 2 m)."""
+    pts, obs = room()
+    anchor = np.array([-9.0, -7.0, math.radians(35)])
+    near = pts[np.hypot(pts[:, 0] - 2.5, pts[:, 1] - 2.0) < 2.5]
+    q = to_anchor(near, anchor)
+    centre = np.r_[near.mean(0), 0.0]
+    # the guess: the truth turned 8 deg about the points' centre, then shifted (0.3, -0.2)
+    turn = compose(np.array([[*centre[:2], math.radians(8)]]), compose(-centre[None] * [1, 1, 0], anchor[None]))[0]
+    guess = (turn[0] + 0.3, turn[1] - 0.2, turn[2])
+    r = local(pts, obs, q, guess)
+    assert r.pose is not None and abs(math.degrees(r.pose[2] - anchor[2])) < 1
+    c = q.mean(0)  # where the points' centre lands, fitted vs true
+    placed = [r.pose[0] + math.cos(r.pose[2]) * c[0] - math.sin(r.pose[2]) * c[1],
+              r.pose[1] + math.sin(r.pose[2]) * c[0] + math.cos(r.pose[2]) * c[1]]
+    assert math.hypot(placed[0] - near[:, 0].mean(), placed[1] - near[:, 1].mean()) < 0.06
 
 
 def test_relocalise_takes_the_image_vote_and_rejects_without_one(db, monkeypatch):

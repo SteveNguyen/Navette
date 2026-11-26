@@ -30,7 +30,8 @@ class RelocParams:
     local_xy_m: float = 0.8      # local(): window half-widths around the given pose (the vote's error is
     local_th_deg: float = 30.0   # < 0.6 m / 13 deg offline)
     match_res: float = 0.05      # likelihood grid, as SlamParams
-    match_sigma: float = 0.05
+    match_sigma: float = 0.10    # walls of a floor-scan map are 10-20 cm thick (robot run 2026-11-25: right
+    #                              placements of 3 chunks scored 0.52-0.64 with 0.05, 0.75-0.88 with 0.10)
 
 
 @dataclass
@@ -79,7 +80,12 @@ def local(map_points, map_observed, query, guess, params=None, floor_at_guess=Fa
     """The query points (anchor frame) matched in one window (local_xy_m, local_th_deg) around guess (map pose),
     with the loop-closure checks. floor_at_guess: the observed-score floor is also the fraction observed at the
     guess (as the loop closures, frontend._match_run): a pose that moves points out of the mapped area then no
-    longer scores higher for it."""
+    longer scores higher for it.
+
+    The search runs in the query's centre frame (its points relative to their centroid): a heading turns the
+    points in place. About the anchor, a heading change also moves points far from it (a chunk's anchor, its
+    odometry origin, is often 10+ m away: 5 deg swings them 1 m, out of the xy window; robot run 2026-11-25:
+    fits slid 2 m). The xy conditioning (sigma_xy) is the centre's."""
     from navette import LikelihoodGrid, match_points
 
     p = params or RelocParams()
@@ -87,15 +93,20 @@ def local(map_points, map_observed, query, guess, params=None, floor_at_guess=Fa
         return RelocResult(False, f"points: query {len(query)}, map {len(map_points)}")
     lg = LikelihoodGrid(map_points, res=p.match_res, sigma=p.match_sigma, margin=3 * p.match_sigma,
                         observed=map_observed if len(map_observed) else None)
+    query = np.asarray(query, float)
+    c = query.mean(0)
+    q = query - c                                                   # in the centre frame
+    g = tuple(float(v) for v in compose(np.asarray(guess, float)[None], np.array([[c[0], c[1], 0.0]]))[0])
     frac = p.min_observed_frac
     if floor_at_guess and map_observed is not None and len(map_observed):
-        at = match_points(lg, query, tuple(float(v) for v in guess), dx=0.0, dy=0.0, dtheta=0.0, min_observed_frac=0.0)
+        at = match_points(lg, q, g, dx=0.0, dy=0.0, dtheta=0.0, min_observed_frac=0.0)
         frac = max(frac, at["observed"] / max(at["n"], 1))
-    r = match_points(lg, query, tuple(float(v) for v in guess), dx=p.local_xy_m, dy=p.local_xy_m,
-                     dtheta=math.radians(p.local_th_deg), min_observed_frac=frac)
+    r = match_points(lg, q, g, dx=p.local_xy_m, dy=p.local_xy_m, dtheta=math.radians(p.local_th_deg),
+                     min_observed_frac=frac)
     why = _check(r, p)
     cov = np.asarray(r["covariance"], float)
-    return RelocResult(why is None, why or "ok", tuple(float(v) for v in r["pose"]), "scan", float(r["score"]),
+    pose = compose(np.asarray(r["pose"], float)[None], np.array([[-c[0], -c[1], 0.0]]))[0]  # back to the anchor
+    return RelocResult(why is None, why or "ok", tuple(float(v) for v in pose), "scan", float(r["score"]),
                        int(r["n"]), int(r["observed"]), math.sqrt(r["xy_eigenvalues"][1]), math.sqrt(cov[2, 2]))
 
 
