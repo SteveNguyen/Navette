@@ -85,6 +85,13 @@ class GeoParams:
     # right / 0 wrong / 0 false, median 0.31 m 4.8 deg (a common +3.4 deg: the truth's own); snap: 26 / 2 / 0, 0.54 m
     pnp_top: int = 3            # a view's map images with the most XFeat matches whose landmarks it matches
     pnp_step_deg: float = 1.0   # heading hypotheses
+    pnp_coarse_deg: float = 4.0  # > 0: first every pnp_coarse_deg with a threshold pnp_coarse_factor x looser, then
+    pnp_coarse_factor: float = 6.0  # pnp_step_deg around the pnp_coarse_keep best (fewer headings: CM4 cost)
+    pnp_coarse_keep: int = 3
+    pnp_stop_views: int = 3     # > 0: stop at the first view after which this many views agree on a place (a look's
+    #                             views in their order; the rest are not matched: CM4 cost). Offline (52 looks,
+    #                             2026-11-27): neither speed-up 26 right; coarse 4 + stop 3: 28 right, 0 wrong,
+    #                             0 false, time 0.87 -> 0.43 s per look (laptop); orb_top 15 lost 2-4 looks
     pnp_hyp: int = 80           # ... times this many points (sampled: bounds the cost, CM4 ~0.15 s for 50 pairs)
     pnp_px: float = 3.0         # inlier reprojection, px
     pnp_min_v: float = 0.02     # a point this close to the horizon gives no distance (level y)
@@ -511,8 +518,9 @@ def planar_pnp(n, X, h, p, f_px):
         return None
     if len(use) > p.pnp_hyp:  # deterministic sample (the same look gives the same answer)
         use = np.sort(np.random.default_rng(0).choice(use, p.pnp_hyp, replace=False))
-    best = (0, None)
-    for t in np.radians(np.arange(-180.0, 180.0, p.pnp_step_deg)):
+
+    def score(t, th):
+        """(inliers, camera x, y) of the best hypothesis at heading t, inliers within th."""
         c, s = math.cos(t), math.sin(t)
         f = -(X[use, 2] - h) / n[use, 1]
         lf = -n[use, 0] * f
@@ -522,10 +530,24 @@ def planar_pnp(n, X, h, p, f_px):
         ll = -s * dX + c * dY
         ff = np.where(np.abs(ff) < 1e-6, 1e-6, ff)
         e = np.hypot(-ll / ff - n[None, :, 0], -(X[None, :, 2] - h) / ff - n[None, :, 1])
-        cnt = np.sum((e < thr) & (ff > 0.1), 1) * (f > 0.1)
+        cnt = np.sum((e < th) & (ff > 0.1), 1) * (f > 0.1)
         k = int(np.argmax(cnt))
-        if cnt[k] > best[0]:
-            best = (int(cnt[k]), np.array([cx[k], cy[k], t]))
+        return int(cnt[k]), float(cx[k]), float(cy[k])
+
+    if p.pnp_coarse_deg > 0:  # coarse headings with a loose threshold, then the fine grid around the best few
+        coarse = [(score(t, thr * p.pnp_coarse_factor)[0], t)
+                  for t in np.radians(np.arange(-180.0, 180.0, p.pnp_coarse_deg))]
+        tops = sorted(coarse, reverse=True)[:p.pnp_coarse_keep]
+        step = math.radians(p.pnp_step_deg)
+        half = math.radians(p.pnp_coarse_deg)
+        headings = np.unique(np.concatenate([np.arange(t - half, t + half + 1e-9, step) for _, t in tops]))
+    else:
+        headings = np.radians(np.arange(-180.0, 180.0, p.pnp_step_deg))
+    best = (0, None)
+    for t in headings:
+        cnt, cx, cy = score(t, thr)
+        if cnt > best[0]:
+            best = (cnt, np.array([cx, cy, t]))
     if best[1] is None:
         return None
     q = best[1]
@@ -586,6 +608,7 @@ def relocalise_pnp(db, views, camera, p=None, mask=None, image_width=640):
     clustering), >= pnp_min_views views -> their median. A places.PlaceResult (votes: views solved, cluster:
     agreeing views, entries: their best map images)."""
     p = p or GeoParams()
+    q = replace(p, snap_m=p.pnp_cluster_m, cluster_deg=p.pnp_cluster_deg)
     anchors = []  # as solve_snap's rays: (heading, x, y, -, -, view, entry, inliers)
     for vi, v in enumerate(views):
         r = view_pnp(db, v, camera, p, mask, image_width)
@@ -598,7 +621,8 @@ def relocalise_pnp(db, views, camera, p=None, mask=None, image_width=640):
         c, s = math.cos(pose[2] - rel[2]), math.sin(pose[2] - rel[2])
         ax, ay = pose[0] - (c * rel[0] - s * rel[1]), pose[1] - (s * rel[0] + c * rel[1])
         anchors.append((float(wrap(pose[2] - rel[2])), ax, ay, 0.0, 0.0, vi, e, inl))
-    q = replace(p, snap_m=p.pnp_cluster_m, cluster_deg=p.pnp_cluster_deg)
+        if p.pnp_stop_views and len({a[5] for a in solve_snap(anchors, q)[1]}) >= p.pnp_stop_views:
+            break  # enough views agree: the rest would not change the place (CM4: each view ~0.4 s)
     pose, sup, second = solve_snap(anchors, q)
     n = len({a[5] for a in sup})
     res = PlaceResult(False, "", votes=len(anchors), cluster=n, second=second, entries=[a[6] for a in sup],

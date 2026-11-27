@@ -419,7 +419,9 @@ def test_landmarks_are_the_world_points():
     assert len(err) > 20 * len(ref.lms) and np.median(err) < 0.03 and np.percentile(err, 95) < 0.15
 
 
-def test_planar_pnp_recovers_the_camera_with_half_outliers():
+@pytest.mark.parametrize("coarse_deg", [0.0, 4.0])
+def test_planar_pnp_recovers_the_camera_with_half_outliers(coarse_deg):
+    """Every heading on the 1 deg grid, or the coarse-to-fine search (4 deg, then 1 deg around the best)."""
     rng = np.random.default_rng(11)
     pts, _ = room()
     truth = (4.3, 3.1, 0.7)
@@ -427,7 +429,7 @@ def test_planar_pnp_recovers_the_camera_with_half_outliers():
     i = rng.choice(np.flatnonzero(ok), 60, replace=False)
     n = georeloc.level_points_att(px[i], CAM, 640, ATT)
     n[30:] += rng.uniform(-0.3, 0.3, (30, 2))                       # half wrong matches
-    r = georeloc.planar_pnp(n, pts[i], CAM_H, georeloc.GeoParams(), 400.0)
+    r = georeloc.planar_pnp(n, pts[i], CAM_H, georeloc.GeoParams(pnp_coarse_deg=coarse_deg), 400.0)
     (x, y, h), inl = r
     assert math.hypot(x - truth[0], y - truth[1]) < 0.01 and abs(math.degrees(h - truth[2])) < 0.1
     assert inl[:30].all() and inl[30:].sum() <= 2
@@ -444,7 +446,9 @@ def test_pnp_relocalises_a_look_between_the_map_images():
     assert r.accepted, r.reason
     assert math.hypot(r.pose[0] - anchor[0], r.pose[1] - anchor[1]) < 0.05
     assert abs(math.degrees(georeloc.wrap(r.pose[2] - anchor[2]))) < 0.5
-    assert r.cluster >= 6
+    assert r.cluster == r.votes == 3  # stopped once 3 views agreed (pnp_stop_views): the other 9 not matched
+    full = georeloc.relocalise_geo(ref, views, CAM, georeloc.GeoParams(pnp_stop_views=0))
+    assert full.cluster >= 6 and math.hypot(full.pose[0] - r.pose[0], full.pose[1] - r.pose[1]) < 0.05
     # views without their attitude, or a map without landmarks: the snap
     snap = georeloc.relocalise_geo(ref, [v[:4] for v in views], CAM)
     assert snap.reason.startswith("ok") and math.hypot(snap.pose[0] - anchor[0], snap.pose[1] - anchor[1]) > 0.3
