@@ -142,6 +142,9 @@ def test_reachy_camera_saves_kept_frames_with_their_arrival_time(tmp_path, monke
 
 
 def test_reachy_camera_stops_saving_when_the_disk_is_nearly_full(tmp_path, monkeypatch):
+    from navette.robots.reachy_poussah import robot as rr
+
+    monkeypatch.setattr(rr, "MAX_PENDING_FRAMES", 1000)  # saved faster than written here: none dropped
     free = [50.0]
     rr, cam, logs = reachy_camera(tmp_path, monkeypatch, free)
     img = np.zeros((36, 64, 3), np.uint8)
@@ -153,6 +156,30 @@ def test_reachy_camera_stops_saving_when_the_disk_is_nearly_full(tmp_path, monke
     assert cam.disk_full and len(logs) == 1 and "no longer saved" in logs[0]
 
 
+def test_a_slow_disk_never_blocks_the_loop(tmp_path, monkeypatch):
+    """The writer thread saves the frames: with the disk stuck, save() still returns at once, frames past
+    MAX_PENDING_FRAMES are dropped (counted, logged once), the queued ones are written when it recovers."""
+    import threading
+    import time
+
+    cv2 = pytest.importorskip("cv2")
+    rr, cam, logs = reachy_camera(tmp_path, monkeypatch, [50.0])
+    stuck = threading.Event()
+    real = cv2.imwrite
+    monkeypatch.setattr(cv2, "imwrite", lambda *a, **k: stuck.wait() and real(*a, **k))
+    img = np.zeros((36, 64, 3), np.uint8)
+    n = rr.MAX_PENDING_FRAMES + 10
+    t0 = time.perf_counter()
+    for i in range(n):
+        cam.save(Frame(i, float(i), img))
+    assert time.perf_counter() - t0 < 0.5
+    assert 9 <= cam.dropped <= 10 and len(logs) == 1 and "not keeping up" in logs[0]
+    stuck.set()
+    cam.close()
+    assert len(list((tmp_path / "frames").iterdir())) == n - cam.dropped
+    assert len((tmp_path / "frames.csv").read_text().splitlines()) == 1 + n - cam.dropped
+
+
 def test_reachy_camera_checks_the_disk_at_start(tmp_path, monkeypatch):
     rr, cam, logs = reachy_camera(tmp_path, monkeypatch, [0.2])
     cam.save(Frame(0, 0.0, np.zeros((36, 64, 3), np.uint8)))
@@ -161,6 +188,38 @@ def test_reachy_camera_checks_the_disk_at_start(tmp_path, monkeypatch):
 
 
 # ------------------------------------------------------------------ command line
+
+CLOSE_SCRIPT = """
+import sys, time
+from navette.runtime import cli
+
+class Robot:
+    def __init__(self, s):
+        self.s = s
+    def close(self):
+        time.sleep(self.s)  # a shutdown step that does not return in time
+
+cli.close_robot(Robot(float(sys.argv[1])), print, deadline_s=0.5)
+time.sleep(1.0)  # the deadline, if left armed, would end the process here
+print("exited normally")
+"""
+
+
+@pytest.mark.parametrize("close_s,hangs", [(0.05, False), (60.0, True)])
+def test_a_hanging_robot_shutdown_is_cut_with_the_stacks_in_the_log(close_s, hangs):
+    """close_robot: a shutdown stuck past its deadline prints every thread's stack and ends the process (exit
+    code 1, within seconds, not the 60 s); one that returns in time disarms the deadline."""
+    import subprocess
+    import sys
+
+    t0 = time.monotonic()
+    r = subprocess.run([sys.executable, "-c", CLOSE_SCRIPT, str(close_s)], capture_output=True, text=True,
+                       timeout=30)
+    if hangs:
+        assert r.returncode != 0 and time.monotonic() - t0 < 20
+        assert "Timeout" in r.stderr and "close" in r.stderr and "exited normally" not in r.stdout
+    else:
+        assert r.returncode == 0 and "exited normally" in r.stdout
 
 def test_record_option_and_the_replay_skips_a_keyframes_run(tmp_path, capsys):
     ap = cli.build_parser()

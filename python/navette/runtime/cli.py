@@ -132,7 +132,25 @@ def run_robot(args, stop_event, web_app=None, log=print, **adapter_kw):
                  dry_run=args.dry_run, web_app=web_app, log=log, session=args.session,
                  keyframes=KeyframeSelector() if record == "keyframes" else None, slam=slam)
     finally:
+        close_robot(robot, log)
+
+
+CLOSE_DEADLINE_S = 30.0  # the robot's shutdown (sidecars, Bluetooth, camera, SDK) must end within this
+
+
+def close_robot(robot, log, deadline_s=None):
+    """robot.close() under a deadline: past it, every thread's stack goes to stderr (the run's log) and the
+    process exits (code 1). Robot 1, 2026-11-27: with the base rebooted during the exit, the shutdown hung after
+    the IMU sidecar stopped and the process had to be killed; where it waited was not in the log."""
+    import faulthandler
+    import sys
+
+    deadline_s = CLOSE_DEADLINE_S if deadline_s is None else deadline_s
+    faulthandler.dump_traceback_later(deadline_s, exit=True, file=sys.stderr)
+    try:
         robot.close()
+    finally:
+        faulthandler.cancel_dump_traceback_later()
 
 
 def main_robot(args):

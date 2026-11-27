@@ -25,6 +25,7 @@ import csv
 import importlib.metadata
 import json
 import os
+import queue
 import threading
 import time
 
@@ -37,6 +38,10 @@ SCALE = 0.5             # frames saved and processed at half size (1280x720 -> 6
 JPEG_QUALITY = 90
 MIN_FREE_GB = 1.0       # free disk below which frames are no longer saved (a frame: ~52 kB; all frames ~1.4 GB/h)
 DISK_CHECK_EVERY = 100  # frames saved between two free-disk checks
+# Frames are written by a thread of their own: the loop only queues them. Robot 1, 2026-11-27: one JPEG write to
+# the SD card (91% full) took 485 ms inside the loop and the watchdog stopped the base. Past this many frames
+# waiting (~4 s at 7.5 Hz), new ones are dropped (counted, logged), never waited for.
+MAX_PENDING_FRAMES = 30
 STATE_POLL_HZ = 200.0
 GLANCE_MOVE_S = 0.5     # head move duration of a glance (each way)
 ANTENNA_REST = [-0.1745, 0.1745]  # rad, the SDK's rest position of the antennas
@@ -102,12 +107,15 @@ class ReachyCamera:
     def __init__(self, mini, model, X, rays, rays_low, out_dir, latency_s, save_all=True, log=print):
         self.mini, self.model, self.X, self.rays, self.rays_low = mini, model, X, rays, rays_low
         self.out_dir, self.latency_s, self.idx, self.save_all, self.log = out_dir, latency_s, 0, save_all, log
-        self.n_saved, self.disk_full = 0, False
+        self.n_saved, self.disk_full, self.dropped = 0, False, 0
         os.makedirs(os.path.join(out_dir, "frames"))
         self.frames_f = open(os.path.join(out_dir, "frames.csv"), "w", newline="", buffering=1)
         self.frames_w = csv.writer(self.frames_f)
         self.frames_w.writerow(["idx", "t"])
         self._check_disk()
+        self._pending = queue.Queue(maxsize=MAX_PENDING_FRAMES)
+        self._writer = threading.Thread(target=self._write_frames, daemon=True)
+        self._writer.start()
 
     def _check_disk(self):
         """Stop saving frames for good once the free disk is below MIN_FREE_GB."""
@@ -117,16 +125,34 @@ class ReachyCamera:
             self.log(f"WARNING: {free:.2f} GB free on the disk (< {MIN_FREE_GB} GB): frames are no longer saved")
 
     def _write(self, idx, t, bgr):
-        """frames/NNNNNN.jpg + its frames.csv row, unless the disk is (nearly) full."""
-        import cv2
-
+        """Queue frames/NNNNNN.jpg + its frames.csv row for the writer thread (never blocks: a full queue drops
+        the frame), unless the disk is (nearly) full."""
         if self.disk_full:
             return
-        cv2.imwrite(os.path.join(self.out_dir, "frames", f"{idx:06d}.jpg"), bgr, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
-        self.frames_w.writerow([idx, f"{t:.6f}"])
-        self.n_saved += 1
-        if self.n_saved % DISK_CHECK_EVERY == 0:
-            self._check_disk()
+        try:
+            self._pending.put_nowait((idx, t, bgr))
+        except queue.Full:
+            self.dropped += 1
+            if self.dropped == 1 or self.dropped % 100 == 0:
+                self.log(f"WARNING: the disk is not keeping up: {self.dropped} frames not saved")
+
+    def _write_frames(self):
+        """The writer thread: the queued frames in order, until close() queues None."""
+        import cv2
+
+        while True:
+            item = self._pending.get()
+            if item is None:
+                return
+            idx, t, bgr = item
+            if self.disk_full:
+                continue
+            cv2.imwrite(os.path.join(self.out_dir, "frames", f"{idx:06d}.jpg"), bgr,
+                        [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
+            self.frames_w.writerow([idx, f"{t:.6f}"])
+            self.n_saved += 1
+            if self.n_saved % DISK_CHECK_EVERY == 0:
+                self._check_disk()
 
     def save(self, frame):
         """Save a frame read earlier (its arrival time: capture + latency, as frames.csv has it)."""
@@ -156,6 +182,9 @@ class ReachyCamera:
         return drive
 
     def close(self):
+        """Let the writer save what is queued, then close frames.csv."""
+        self._pending.put(None)
+        self._writer.join()
         self.frames_f.close()
 
 
