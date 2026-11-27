@@ -49,6 +49,10 @@ LIVE_COLS = ["ctrl", "run", "v_prev", "imu", "lat_ms", "wait_ms", "head_ms", "im
 # keep their places (runs recorded before have none: read steps.csv by column name)
 ATT_COLS = ["roll_deg", "up_x", "up_y", "up_z"]
 STOP_WAIT_S = 4.0  # at exit: time given to the command thread to finish the stop (park)
+# A camera that saves every frame (camera.pause_saving exists) stops saving after this long IDLE, and saves again
+# from the next START. Robot 1, 2026-11-27: the Wi-Fi was lost, Navette stayed IDLE for an hour and its frames
+# filled the disk. A short stop keeps its frames (the replay stays continuous).
+IDLE_SAVE_S = 30.0
 
 
 @dataclass
@@ -342,6 +346,7 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
         preview = _preview_or_none(log)
         t0, t_prev, t_preview, preview_ms, w0 = None, None, 0.0, 0.0, None
         mount_checked = False
+        idle_since = None  # frame time the controller became IDLE (IDLE_SAVE_S)
         status.message = "ready" + (" (DRY RUN)" if dry_run else "")
         log(status.message)
         while not stop_event.is_set():
@@ -363,6 +368,14 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
             in_read = sum(frame.ms.values())  # the adapter's own stages inside read()
             wait_ms, w0 = (w1 - w0) * 1e3 - in_read, None
             t = frame.t
+            if ctrl.state == ctl.IDLE:
+                idle_since = t if idle_since is None else idle_since
+            else:
+                idle_since = None
+            pause = idle_since is not None and t - idle_since > IDLE_SAVE_S
+            if pause != getattr(camera, "pause_saving", pause):  # a camera without it: nothing to do
+                camera.pause_saving = pause
+                log(f"frames: {'not saved (idle for' if pause else 'saved again (was idle'} > {IDLE_SAVE_S:g} s)")
             w2 = time.perf_counter()
             samples = imu.read()
             up.add(samples)

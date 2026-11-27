@@ -14,6 +14,10 @@
 //! - Full look (only with `look360_m` > 0, off by default): every `look360_m` driven, the robot stops and turns
 //!   LOOK360_DEG in place in one direction (state Look), for a complete local view (the camera sees ~70 deg).
 //!   See [`ExploreParams::look360_m`] and [`FrontierExplore::full_look`].
+//! - Look again (only with `look_again_m` > 0, off by default): with no reachable frontier, the planner's
+//!   target is a viewpoint near an unreachable frontier; there the robot does a full look (as above, turning
+//!   first toward that frontier), so that cells wrongly marked obstacle can be seen free again. See
+//!   [`ExploreParams::look_again_m`].
 //!
 //! Numerics follow the Python prototype (the side of the recovery turn sums as numpy does).
 
@@ -47,7 +51,12 @@ struct FullLook {
     theta: f64,
     /// Start time (s).
     t0: f64,
+    /// A look again (look_again_m) rather than a look360_m one: replan as soon as it ends.
+    again: bool,
 }
+
+/// Look again: the robot is at its viewpoint within this distance (m) of it.
+const LOOK_AGAIN_AT_M: f64 = 0.2;
 
 /// The sum of `a` in numpy's order (pairwise, 8 partial sums per block of at most 128 values): sums that
 /// are compared must round the same way.
@@ -107,6 +116,8 @@ pub struct FrontierGoals {
     last_goal: Option<f64>,
     /// Direction of the last turn in place the controller asked for (+1 left, -1 right).
     pub last_turn: Option<f64>,
+    /// The controller's look_again_m, given to the planner at each plan.
+    look_again_m: f64,
 }
 
 impl FrontierGoals {
@@ -120,6 +131,8 @@ impl FrontierGoals {
                 .collect();
             half = ((s.bearing_deg[1] - s.bearing_deg[0]).abs() / 2.0).to_radians();
         }
+        // set here, not at construction: the Python bindings swap the planner in and out
+        self.planner.look_again_m = self.look_again_m;
         self.planner.plan(t, pose, grid, &near, half);
         self.last_plan = t;
     }
@@ -287,6 +300,7 @@ impl FrontierExplore {
             hold: None,
             last_goal: None,
             last_turn: None,
+            look_again_m: params.look_again_m,
         };
         Ok(Self {
             controller: ArcController::new(params, safety)?,
@@ -313,7 +327,8 @@ impl FrontierExplore {
     fn full_look(&mut self, t: f64, pose: Pose2) -> Option<(f64, f64)> {
         let p = &self.controller.params;
         if self.full_look.is_none() {
-            let start = self.driven >= p.look360_m
+            let start = p.look360_m > 0.0
+                && self.driven >= p.look360_m
                 && self.controller.state == State::Drive
                 && self.goals.recover.is_none()
                 && !self.goals.planner.done();
@@ -321,19 +336,18 @@ impl FrontierExplore {
                 return None;
             }
             let toward = self.controller.goal.map_or(0.0, |g| wrap_angle(g - pose.theta));
-            self.full_look = Some(FullLook {
-                dir: if toward < 0.0 { -1.0 } else { 1.0 },
-                turned: 0.0,
-                theta: pose.theta,
-                t0: t,
-            });
-            self.full_looks += 1;
+            self.begin_full_look(t, pose, toward, false);
         }
+        let p = &self.controller.params;
         let look = self.full_look.as_mut().expect("set above");
         look.turned += wrap_angle(pose.theta - look.theta) * look.dir;
         look.theta = pose.theta;
         let total = LOOK360_DEG.to_radians();
         if look.turned >= total || t - look.t0 > total / p.spin_w_min {
+            if look.again {
+                self.goals.last_plan = f64::NEG_INFINITY; // replan now, from what the look saw,
+                self.looked = TAU; // and if nothing is left, done without another look-around
+            }
             self.full_look = None;
             self.driven = 0.0;
             // a fresh start, as after the look-around: the time spent turning is not "no progress"
@@ -346,6 +360,33 @@ impl FrontierExplore {
         }
         self.controller.state = State::Look;
         Some((0.0, spin_rate(p, total - look.turned).copysign(look.dir)))
+    }
+
+    /// Start a full look, turning toward the side of `toward` (rad, robot frame; >= 0: left).
+    fn begin_full_look(&mut self, t: f64, pose: Pose2, toward: f64, again: bool) {
+        self.full_look = Some(FullLook {
+            dir: if toward < 0.0 { -1.0 } else { 1.0 },
+            turned: 0.0,
+            theta: pose.theta,
+            t0: t,
+            again,
+        });
+        self.full_looks += 1;
+    }
+
+    /// Look again: at the planner's viewpoint, start the full look there (turning first toward the frontier
+    /// it looks at) and tell the planner that viewpoint is used.
+    fn look_again(&mut self, t: f64, pose: Pose2) {
+        let planner = &mut self.goals.planner;
+        let (Some(f), Some(v)) = (planner.look_again(), planner.target()) else {
+            return;
+        };
+        if self.full_look.is_some() || (v[0] - pose.x).hypot(v[1] - pose.y) > LOOK_AGAIN_AT_M {
+            return;
+        }
+        planner.looked_again();
+        let toward = wrap_angle((f[1] - pose.y).atan2(f[0] - pose.x) - pose.theta);
+        self.begin_full_look(t, pose, toward, true);
     }
 
     /// Drive, Spin, Look or Done.
@@ -383,9 +424,10 @@ impl FrontierExplore {
                 self.driven += (pose.x - last.x).hypot(pose.y - last.y);
             }
             self.last_pose = Some(pose);
-            if let Some(cmd) = self.full_look(t, pose) {
-                return cmd;
-            }
+        }
+        self.look_again(t, pose);
+        if let Some(cmd) = self.full_look(t, pose) {
+            return cmd;
         }
         let c = &mut self.controller;
         if self.goals.planner.done() && self.goals.recover.is_none() {
@@ -481,6 +523,47 @@ mod tests {
         let n_look = cmds.iter().filter(|c| c.0 == 0.0 && c.1 > 0.0).count();
         assert!((n_look as f64 * 0.1 * 1.0 - TAU).abs() < 0.2); // one full turn
         assert_eq!((fe.state(), cmds[99]), (State::Done, (0.0, 0.0)));
+    }
+
+    #[test]
+    fn look_again_does_one_full_look_at_the_viewpoint_then_done() {
+        // door too narrow to pass, the robot 0.5 m from its frontier: it stands on the viewpoint. It turns as
+        // asked.
+        let g = room(0.3);
+        let at_viewpoint = Pose2::new(0.475, 0.0, 0.0);
+        let run = |look_again_m: f64| {
+            let params = ExploreParams {
+                rotate_in_place: true,
+                look_again_m,
+                ..Default::default()
+            };
+            let mut fe =
+                FrontierExplore::new(params, SafetyParams::default(), FrontierParams::default()).unwrap();
+            let (mut pose, mut turned, mut states) = (at_viewpoint, 0.0, Vec::new());
+            for k in 0..400 {
+                let (v, w) = fe.step(k as f64 * 0.1, pose, None, &g, 0.0, w_of(&states), None);
+                assert_eq!(v, 0.0);
+                pose.theta = wrap_angle(pose.theta + w * 0.1);
+                turned += w.abs() * 0.1;
+                states.push((fe.state(), w));
+            }
+            (fe, turned, states)
+        };
+        fn w_of(states: &[(State, f64)]) -> f64 {
+            states.last().map_or(0.0, |s| s.1)
+        }
+        // without: the look-around (one turn), then done
+        let (fe, turned, _) = run(0.0);
+        assert_eq!((fe.state(), fe.full_looks), (State::Done, 0));
+        assert!((turned - TAU).abs() < 0.2, "{turned}");
+        // with: one full look (380 deg) at the viewpoint, no look-around after it, then done
+        let (fe, turned, states) = run(1.2);
+        assert_eq!((fe.state(), fe.full_looks), (State::Done, 1));
+        assert!((turned - LOOK360_DEG.to_radians()).abs() < 0.2, "{turned}");
+        assert!(fe.goals.planner.done() && fe.goals.planner.look_again().is_none());
+        // the full look starts at once (the robot stands on the viewpoint), in one direction throughout
+        let looks: Vec<f64> = states.iter().filter(|s| s.0 == State::Look).map(|s| s.1).collect();
+        assert!(states[0].0 == State::Look && looks.iter().all(|w| w * looks[0] > 0.0));
     }
 
     #[test]

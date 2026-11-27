@@ -169,7 +169,8 @@ def test_restart_hysteresis_avoids_short_bursts():
 ROBOT_TOML = Path(__file__).parents[1] / "robots" / "reachy_poussah.toml"
 # the [explore] switches at the core's defaults: the prototype's behaviour
 PROTOTYPE = {"near_known": False, "spin_flip_deg": 0.0, "spin_lead_s": 0.0, "spin_accel": 0.0, "blocked_s": 1.0,
-             "blocked_progress": False, "recover_replan": False, "recover_hold_s": 0.0, "look360_m": 0.0}
+             "blocked_progress": False, "recover_replan": False, "recover_hold_s": 0.0, "look360_m": 0.0,
+             "look_again_m": 0.0}
 SWITCHES = {"A": ("near_known",), "B": ("spin_flip_deg", "spin_lead_s", "spin_accel"),
             "D": ("blocked_s", "blocked_progress"), "C": ("recover_replan", "recover_hold_s"), "E": ("look360_m",)}
 DELAY = 4  # frames: commands reach the base ~0.46 s after their frame (the robot: 0.4-0.9 s)
@@ -226,8 +227,9 @@ def test_exploration_switches_turn_less_in_a_cluttered_corridor_with_latency():
     """Off (the core's defaults, the prototype's behaviour) against on (the reference robot's config). Measured
     when this was written: reversals 8 -> 3, time turning in place 39 % -> 16 %, blocks 6 -> 0, free cells
     4850 -> 4858, finished in 137 -> 171 s (on drives more: 17 m instead of 11), no collision. The full look
-    (look360_m) is left out here: its turns in place are on purpose (see the next test)."""
-    off, on = explore_corridor(PROTOTYPE), explore_corridor({"look360_m": 0.0})
+    (look360_m) is left out here: its turns in place are on purpose (see the next test), and so is look again
+    (look_again_m, test_look_again_reopens_a_doorway_closed_by_bad_frames)."""
+    off, on = explore_corridor(PROTOTYPE), explore_corridor({"look360_m": 0.0, "look_again_m": 0.0})
     print(f"\noff {off}\non  {on}")
     assert not off["collided"] and not on["collided"]
     assert on["min_clearance"] > 0.13 + 0.05  # the collision monitor's clearance (radius + margin) held
@@ -259,7 +261,8 @@ def full_looks(trace):
 
 
 def test_full_looks_every_look360_m_and_exploration_still_finishes():
-    """The reference robot's config (all its switches) without and with its full look (look360_m = 2.5), in the
+    """The reference robot's config (all its switches) without and with its full look (look360_m 2.5 then, 5.0
+    since 2026-11-27: 2 looks in this corridor, every 5.01-5.02 m, 381 deg), in the
     corridor with latency. On: a look once look360_m has been driven since the last one (later if the robot is
     then turning toward a goal: the look waits for DRIVE), each turning >= 360 deg (380 measured on the pose);
     exploration still finishes, with no collision and the same coverage. Measured when this was written: 5 looks
@@ -269,16 +272,94 @@ def test_full_looks_every_look360_m_and_exploration_still_finishes():
 
     look360_m = config.load(ROBOT_TOML).explore.look360_m
     trace = []
-    off, on = explore_corridor({"look360_m": 0.0}), explore_corridor({}, trace=trace)
+    # without look again: its looks (at the end, if anything is left unreachable) are not every look360_m
+    off = explore_corridor({"look360_m": 0.0, "look_again_m": 0.0})
+    on = explore_corridor({"look_again_m": 0.0}, trace=trace)
     looks = full_looks(trace)
     print(f"\noff {off}\non  {on}\nlooks (m driven, deg turned) "
           f"{[(round(float(d), 2), round(float(a))) for d, a in looks]}")
-    assert look360_m > 0 and off["looks"] == 0 and on["looks"] == len(looks) >= 3
+    assert look360_m > 0 and off["looks"] == 0 and on["looks"] == len(looks) >= 2
     for driven, turned in looks:
         assert look360_m <= driven < look360_m + 0.3, looks
         assert turned >= 360.0, looks
     assert not on["collided"] and on["min_clearance"] > 0.13 + 0.05
     assert on["finished_s"] is not None and on["free"] >= 0.95 * off["free"]
+
+
+class PhantomSim(sim2d.Sim):
+    """sim2d.Sim whose scans also see `phantom` (wall segments that are not there) while `active(t, pose)`: a
+    floor model marking real floor as not floor for a few frames."""
+
+    def __init__(self, walls, pose, phantom, active, **kw):
+        super().__init__(walls, pose, **kw)
+        self.real, self.phantom, self.active, self.t = self.walls, np.asarray(phantom, float), active, 0.0
+
+    def scan(self, closest=None, max_range=None):
+        self.walls = np.vstack([self.real, self.phantom]) if self.active(self.t, self.pose) else self.real
+        s = super().scan(closest, max_range)
+        self.walls = self.real  # collisions and clearance: the real walls only
+        return s
+
+    def step(self, v_cmd, w_cmd, dt):
+        self.t += dt
+        return super().step(v_cmd, w_cmd, dt)
+
+
+def explore_doorway_with_phantom(look_again_m, steps=3000, seed=1):
+    """The reference robot's navigator in sim2d's "doorway" world (a 2.9 x 3.2 m room, x 4.1-7, y -1-2.2, with a
+    doorway 0.8 m wide, y 0.2-1.0, into a corridor 1.2 m wide, x 0-4), with latency as explore_corridor. It
+    starts in the room, facing the doorway from 2 m. Unless it is within 0.5 m of the doorway, its scans see a
+    phantom wall across the doorway's far side (x = 3.95), with a 0.3 m hole in its middle: a frontier, but too
+    narrow to pass (unreachable). As the robot's doorstep: wrong from afar, right up close
+    (robot 1, v10b: clean frames at the doorstep itself). Nothing else brings the robot that close. Returns
+    dict(min_x: the robot's smallest x, < 3.5 once it entered the corridor; phantom seen, full looks,
+    finished_s, collided, min_clearance)."""
+    from navette import config
+    from navette.runtime import loop
+    from navette.runtime.controller import cap_speed
+
+    cfg = config.load(ROBOT_TOML)
+    cfg = cfg.replace("explore", look_again_m=look_again_m).replace("perception", map_size_m=24.0)
+    nav = loop.new_navigator(cfg, "explore", cfg.behaviour.forward_v, True)
+    walls, _ = sim2d.room("doorway")
+    start, door = (6.0, 0.6, np.pi), np.array([4.05, 0.6])
+    seen = []
+
+    def active(t, pose):
+        on = bool(np.hypot(*(pose[:2] - door)) > 0.5)
+        seen.append(on)
+        return on
+
+    # x = 3.95 across the corridor (y 0 .. 1.2: rays through the doorway at an angle hit it too), but for
+    # y 0.45 .. 0.75
+    phantom = np.vstack([sim2d.polygon((3.95, 0.0), (3.95, 0.45))[:1],
+                         sim2d.polygon((3.95, 0.75), (3.95, 1.2))[:1]])
+    sim = PhantomSim(walls, start, phantom, active, seed=seed, noise=0.01, w_lag_s=W_LAG_S)
+
+    def step(t, dt, pose, scan, cam_h, a, v, w, v_prev):
+        out = nav.step(t, dt, pose, Scan(**scan), cam_h, a, v, w, v_prev)
+        v, w = cap_speed(out.v, out.w, cfg.controller.v_max, cfg.controller.w_max)
+        return SimpleNamespace(v=v, w=w, finished=out.finished, blind_stop=out.blind_stop)
+
+    frames, summary = sim2d.run(sim, step, steps=steps, delay=DELAY)
+    min_x = min(f["pose"][0] for f in frames)  # how far into the corridor the robot went
+    return dict(min_x=min_x, phantom=any(seen), looks=nav.full_looks,
+                finished_s=None if summary["finished_at"] is None else summary["finished_at"] * sim2d.DT,
+                collided=summary["collided"], min_clearance=summary["min_clearance"])
+
+
+def test_look_again_reopens_a_doorway_closed_by_bad_frames():
+    """Robot 1 at home (run 20261127-153019): a few frames past a doorstep segmented the far floor as not floor;
+    the map closed the doorway, only cells seen free again clear, and exploration "finished" short of the next
+    room. Here a phantom wall seen past the doorway from afar does the same: without look again the corridor
+    beyond is never entered; with it (the reference robot's look_again_m) the robot goes back to look, sees the
+    corridor free, and explores it; both finish, without collision."""
+    off, on = explore_doorway_with_phantom(0.0), explore_doorway_with_phantom(1.2)
+    print(f"\noff {off}\non  {on}")
+    assert off["phantom"] and on["phantom"]
+    assert off["finished_s"] is not None and on["finished_s"] is not None
+    assert not off["collided"] and not on["collided"] and on["min_clearance"] > 0.13 + 0.05
+    assert off["min_x"] > 4.0 and on["min_x"] < 2.0  # off: never through the doorway; on: down the corridor
 
 
 def forward_with_flicker(near_k, near_n, seed=3, p=0.3):

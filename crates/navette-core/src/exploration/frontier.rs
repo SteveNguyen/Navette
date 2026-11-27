@@ -17,6 +17,9 @@
 //!    after target_timeout_s, or one the robot gets blocked on, is banned for ban_s (ban_r around it); if only
 //!    banned frontiers are left, the oldest ban is lifted.
 //! 4. FOLLOW     the goal heading for the arc controller is the path point `lookahead` ahead.
+//! 5. LOOK AGAIN (only with `look_again_m` > 0) no reachable frontier: the target is a viewpoint near an
+//!    unreachable one instead of "done", where the behaviour turns a full circle; each viewpoint once
+//!    ([`FrontierPlanner::choose_viewpoint`]).
 //!
 //! Frames: poses, path, target and frontier points are in the fixed frame. The planner works on the window
 //! of the grid holding the known cells and the robot, row-major (h, w): index i along fixed x, j along y.
@@ -403,6 +406,18 @@ fn distance(a: Point2, b: Point2) -> f64 {
     (a[0] - b[0]).hypot(a[1] - b[1])
 }
 
+/// The path from the start to window cell `c`: its predecessors back-tracked, as fixed-frame cell centres.
+fn back_track(win: &Window, grid: &OccupancyGrid, pred: &[u32], c: usize) -> Vec<Point2> {
+    let mut path = Vec::new();
+    let mut c = c as u32;
+    while c != NO_PRED {
+        path.push(win.centre(grid, c as usize));
+        c = pred[c as usize];
+    }
+    path.reverse();
+    path
+}
+
 /// Frontier planner: [`Self::plan`], every `replan_s`, chooses the target and the path to it;
 /// [`Self::heading`] gives the direction to follow at each step.
 #[derive(Clone, Debug)]
@@ -420,6 +435,14 @@ pub struct FrontierPlanner {
     banned: Vec<(f64, Point2)>,
     /// Frontier cell centres of the last plan (for display).
     frontier: Vec<Point2>,
+    /// Look again (ExploreParams::look_again_m, set before each plan by the exploration behaviour; 0: off):
+    /// with no reachable frontier, the target is a viewpoint from which to look at an unreachable one.
+    pub look_again_m: f64,
+    /// The frontier point the current target (a viewpoint) looks at; None: the target is a frontier.
+    look: Option<Point2>,
+    /// Viewpoints already used (looked from, or given up): frontier cells within look_again_m + blind of one
+    /// get no new viewpoint (its full look saw them), so the looks end.
+    looked: Vec<Point2>,
 }
 
 impl FrontierPlanner {
@@ -434,7 +457,24 @@ impl FrontierPlanner {
             done: false,
             banned: Vec::new(),
             frontier: Vec::new(),
+            look_again_m: 0.0,
+            look: None,
+            looked: Vec::new(),
         })
+    }
+
+    /// Look again: the frontier point the current target (a viewpoint) looks at, or None.
+    pub fn look_again(&self) -> Option<Point2> {
+        self.look
+    }
+
+    /// Look again: the look from the current viewpoint is done (or given up): it is not chosen again, nor
+    /// another one within look_again_m of the same frontier.
+    pub fn looked_again(&mut self) {
+        if let Some(v) = self.target.take() {
+            self.looked.push(v);
+        }
+        (self.look, self.path) = (None, None);
     }
 
     pub fn path(&self) -> Option<&[Point2]> {
@@ -459,7 +499,12 @@ impl FrontierPlanner {
     }
 
     /// Give the current target up for `ban_s`: it was not reached, or the robot got blocked on the way.
+    /// A viewpoint (look again) is not banned but given up for good ([`Self::looked_again`]).
     pub fn ban(&mut self, t: f64) {
+        if self.look.is_some() {
+            self.looked_again();
+            return;
+        }
         if let Some(target) = self.target.take() {
             self.banned.push((t, target));
         }
@@ -557,10 +602,14 @@ impl FrontierPlanner {
                     self.banned.remove(0);
                     continue;
                 }
-                (self.done, self.path, self.target) = (true, None, None);
+                // No reachable frontier (d holds the whole search then: no target cell settled it early).
+                if self.look_again_m > 0.0 && self.choose_viewpoint(t, &win, grid, &d, &pred, &cells, &centres) {
+                    return;
+                }
+                (self.done, self.path, self.target, self.look) = (true, None, None, None);
                 return;
             }
-            self.done = false;
+            (self.done, self.look) = (false, None);
             let mut k = argmin(fc.iter().copied());
             if let Some(target) = self.target {
                 // hysteresis: keep the current target if it is still a frontier
@@ -585,15 +634,75 @@ impl FrontierPlanner {
             break k;
         };
         self.target = Some(centres[k]);
-        // path: back-track the predecessors from the target cell
-        let mut path = Vec::new();
-        let mut c = cells[k] as u32;
-        while c != NO_PRED {
-            path.push(win.centre(grid, c as usize));
-            c = pred[c as usize];
+        self.path = Some(back_track(&win, grid, &pred, cells[k]));
+    }
+
+    /// Look again (no reachable frontier): choose a viewpoint, set it as the target with its path and return
+    /// true; false if there is none left. A viewpoint is a reached cell (d finite) between `blind` (closer,
+    /// the camera would not see the frontier) and look_again_m from a frontier cell that is not within
+    /// look_again_m + blind of a viewpoint already used (the rest of a frontier group just beyond look_again_m
+    /// was seen by that full look too: obstacles are mapped up to 2.5 m), and not within SAME_TARGET_M of
+    /// one; the current look's frontier first (hysteresis, as for the frontier targets), then the viewpoint
+    /// nearest to its frontier cell (as close as the camera sees: bad masks are those of a far floor; a
+    /// sealed doorway in the closed-loop sim reopened in 1 of 3 seeds when the cheapest path chose, ~1.2 m
+    /// away), then the cheapest path. A viewpoint not reached within target_timeout_s is given
+    /// up. No line-of-sight test: the full look there turns all the way round, and each viewpoint is used
+    /// once, so a poor one costs one look.
+    #[allow(clippy::too_many_arguments)]
+    fn choose_viewpoint(
+        &mut self,
+        t: f64,
+        win: &Window,
+        grid: &OccupancyGrid,
+        d: &[f64],
+        pred: &[u32],
+        cells: &[usize],
+        centres: &[Point2],
+    ) -> bool {
+        let (h, w, res) = (win.h as isize, win.w as isize, grid.params().res);
+        let (r_max, r_min) = (self.look_again_m, self.params.blind);
+        let rc = (r_max / res).ceil() as isize;
+        loop {
+            // best: (not the current look's frontier, distance to the frontier, path cost, viewpoint cell,
+            // frontier point)
+            let mut best: Option<(bool, f64, f64, usize, Point2)> = None;
+            for (&c, &f) in cells.iter().zip(centres) {
+                if self.looked.iter().any(|&q| distance(q, f) <= r_max + r_min) {
+                    continue;
+                }
+                let other = !self.look.is_some_and(|l| distance(l, f) < SAME_TARGET_M);
+                let (ci, cj) = ((c / win.w) as isize, (c % win.w) as isize);
+                for i in (ci - rc).max(0)..=(ci + rc).min(h - 1) {
+                    for j in (cj - rc).max(0)..=(cj + rc).min(w - 1) {
+                        let r = ((i - ci) as f64).hypot((j - cj) as f64) * res;
+                        let v = (i * w + j) as usize;
+                        if r < r_min || r > r_max || !d[v].is_finite() {
+                            continue;
+                        }
+                        let q = win.centre(grid, v);
+                        if self.looked.iter().any(|&u| distance(u, q) < SAME_TARGET_M) {
+                            continue; // looked from (about) there already
+                        }
+                        if best.is_none_or(|b| (other, r, d[v]) < (b.0, b.1, b.2)) {
+                            best = Some((other, r, d[v], v, f));
+                        }
+                    }
+                }
+            }
+            let Some((other, _, _, v, f)) = best else {
+                return false;
+            };
+            if other || self.target.is_none() {
+                self.target_since = t; // a new look
+            } else if t - self.target_since > self.params.target_timeout_s {
+                self.looked_again(); // not reached in time: give it up and choose again
+                continue;
+            }
+            self.done = false;
+            (self.look, self.target) = (Some(f), Some(win.centre(grid, v)));
+            self.path = Some(back_track(win, grid, pred, v));
+            return true;
         }
-        path.reverse();
-        self.path = Some(path);
     }
 
     /// Fixed-frame heading from `pose` to the path point `lookahead` ahead: the first point at least that far
@@ -867,6 +976,72 @@ mod tests {
             assert!(pl.done() && pl.path().is_none() && pl.target().is_none());
             assert_eq!(pl.heading(Pose2::default()), None);
         }
+    }
+
+    /// A planner with look again at 1.2 m.
+    fn looking_again() -> FrontierPlanner {
+        let mut pl = FrontierPlanner::new(FrontierParams::default()).unwrap();
+        pl.look_again_m = 1.2;
+        pl
+    }
+
+    #[test]
+    fn look_again_gives_a_viewpoint_near_an_unreachable_frontier_once() {
+        // door 0.3 m: a frontier (6 cells) but too narrow to pass (clearance <= 0.158 < 0.18): done without
+        // look again
+        let g = room(0.3);
+        let far = Pose2::new(-0.8, -0.8, 0.0);
+        let mut pl = FrontierPlanner::new(FrontierParams::default()).unwrap();
+        pl.plan(0.0, far, &g, &[], 0.0);
+        assert!(pl.done() && !pl.frontier().is_empty());
+        // with it: a viewpoint 0.5-1.2 m from the door's frontier, with a path from the robot
+        let mut pl = looking_again();
+        pl.plan(0.0, far, &g, &[], 0.0);
+        let (f, v) = (pl.look_again().unwrap(), pl.target().unwrap());
+        assert!(!pl.done() && f[0] > 0.9 && f[1].abs() < 0.2);
+        assert!((0.5 - 0.05..=1.2 + 0.05).contains(&distance(f, v)), "{f:?} {v:?}");
+        let path = pl.path().unwrap();
+        assert_eq!((g.cell(path[0]), path[path.len() - 1]), (g.cell([far.x, far.y]), v));
+        // as close to the door's frontier as the camera sees (blind = 0.5 m), not the nearest to the robot
+        assert!(distance(f, v) < 0.5 + 0.06, "{f:?} {v:?}");
+        // looked from there: no other viewpoint for the same frontier, done
+        pl.looked_again();
+        pl.plan(1.0, Pose2::new(v[0], v[1], 0.0), &g, &[], 0.0);
+        assert!(pl.done() && pl.look_again().is_none() && pl.target().is_none());
+    }
+
+    #[test]
+    fn look_again_viewpoint_can_be_where_the_robot_stands_and_is_given_up_on_timeout() {
+        let g = room(0.3);
+        let mut pl = looking_again();
+        // 0.5 m from the door's frontier (x 0.975): here is the viewpoint
+        pl.plan(0.0, Pose2::new(0.475, 0.0, 0.0), &g, &[], 0.0);
+        assert_eq!(g.cell(pl.target().unwrap()), g.cell([0.475, 0.0]));
+        // a farther robot that never gets to its viewpoint: given up after target_timeout_s, then done
+        let mut pl = looking_again();
+        let far = Pose2::new(-0.8, -0.8, 0.0);
+        pl.plan(0.0, far, &g, &[], 0.0);
+        let v = pl.target().unwrap();
+        pl.plan(20.0, far, &g, &[], 0.0);
+        assert_eq!(pl.target(), Some(v)); // kept
+        pl.plan(31.0, far, &g, &[], 0.0);
+        // given up: the door's frontier is within 1.2 + 0.5 m of the used viewpoint: none left
+        assert!(pl.done() && pl.target().is_none());
+        // a ban (blocked twice) gives it up too
+        let mut pl = looking_again();
+        pl.plan(0.0, far, &g, &[], 0.0);
+        pl.ban(1.0);
+        assert!(pl.banned().is_empty());
+        pl.plan(2.0, far, &g, &[], 0.0);
+        assert!(pl.done());
+    }
+
+    #[test]
+    fn a_reachable_frontier_comes_before_look_again() {
+        let mut pl = looking_again();
+        pl.plan(0.0, Pose2::new(-0.5, 0.5, 0.0), &room(0.8), &[], 0.0);
+        assert!(!pl.done() && pl.look_again().is_none());
+        assert!(pl.target().unwrap()[0] > 0.9);
     }
 
     #[test]

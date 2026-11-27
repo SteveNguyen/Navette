@@ -44,6 +44,8 @@ use crate::scan::PyScan;
 ///   recover_hold_s   s, after that recovery the goal does not turn back toward the blocked direction (0: no hold)
 ///   look360_m        m, exploration: after driving this far since the last full look, turn in place a full
 ///                    circle (380 deg) in one direction, for a complete local view; 0: never (the prototype)
+///   look_again_m     m, exploration: with no reachable frontier, drive to a viewpoint this close to an
+///                    unreachable one and do a full look there, each viewpoint once; 0: never (the prototype)
 /// ValueError on an invalid value (an empty v_set or a speed <= 0 in it, n_w = 0, clear_cap, w_spin or
 /// spin_w_min <= 0,
 /// a negative or non-finite value): at construction, and where the parameters are used (the attributes can
@@ -76,6 +78,7 @@ pub struct PyExploreParams {
     recover_replan: bool,
     recover_hold_s: f64,
     look360_m: f64,
+    look_again_m: f64,
 }
 
 impl PyExploreParams {
@@ -107,6 +110,7 @@ impl PyExploreParams {
             recover_replan: self.recover_replan,
             recover_hold_s: self.recover_hold_s,
             look360_m: self.look360_m,
+            look_again_m: self.look_again_m,
         };
         p.validate().map_err(param_err)?;
         Ok(p)
@@ -139,6 +143,7 @@ impl PyExploreParams {
             recover_replan: p.recover_replan,
             recover_hold_s: p.recover_hold_s,
             look360_m: p.look360_m,
+            look_again_m: p.look_again_m,
         }
     }
 }
@@ -151,7 +156,7 @@ impl PyExploreParams {
                         blocked_s=1.0, rotate_in_place=false, moving_v=0.05, near_known=false, spin_flip_deg=0.0,
                         spin_lead_s=0.0, spin_accel=0.0, spin_w_min=0.3, blocked_progress=false,
                         progress_m=0.05, progress_deg=17.0, recover_replan=false, recover_hold_s=0.0,
-                        look360_m=0.0))]
+                        look360_m=0.0, look_again_m=0.0))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         v_set: Vec<f64>,
@@ -179,6 +184,7 @@ impl PyExploreParams {
         recover_replan: bool,
         recover_hold_s: f64,
         look360_m: f64,
+        look_again_m: f64,
     ) -> PyResult<Self> {
         let p = Self {
             v_set,
@@ -206,6 +212,7 @@ impl PyExploreParams {
             recover_replan,
             recover_hold_s,
             look360_m,
+            look_again_m,
         };
         p.to_core()?;
         Ok(p)
@@ -218,7 +225,7 @@ impl PyExploreParams {
              blocked_s={:?}, rotate_in_place={}, moving_v={:?}, near_known={}, spin_flip_deg={:?}, \
              spin_lead_s={:?}, spin_accel={:?}, spin_w_min={:?}, blocked_progress={}, \
              progress_m={:?}, progress_deg={:?}, recover_replan={}, recover_hold_s={:?}, \
-             look360_m={:?})",
+             look360_m={:?}, look_again_m={:?})",
             self.v_set,
             self.w_max,
             self.n_w,
@@ -243,7 +250,8 @@ impl PyExploreParams {
             self.progress_deg,
             if self.recover_replan { "True" } else { "False" },
             self.recover_hold_s,
-            self.look360_m
+            self.look360_m,
+            self.look_again_m
         )
     }
 }

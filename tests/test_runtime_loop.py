@@ -22,7 +22,7 @@ ROBOT_TOML = Path(__file__).parents[1] / "robots" / "reachy_poussah.toml"
 # [explore] keys the reference robot sets away from the core defaults, on purpose (see its config file)
 REACHY_SWITCHES = {"near_known": True, "spin_flip_deg": 45.0, "spin_lead_s": 0.5, "spin_accel": 0.5,
                    "blocked_s": 3.0, "blocked_progress": True,
-                   "look360_m": 2.5}  # recover_replan stays off (unproven)
+                   "look360_m": 5.0, "look_again_m": 1.2}  # recover_replan stays off (unproven)
 IMU_MAX_AGE_S = 0.1
 
 
@@ -415,6 +415,21 @@ def test_loop_base_fault_halts(tmp_path):
     r.wait(lambda: r.ctrl.state == ctl.IDLE, "the halt")
     assert r.ctrl.reason == "watchdog: event estop" and world.v == 0.0
     r.end()
+
+
+def test_loop_pauses_frame_saving_after_a_long_idle_and_resumes_at_start(tmp_path, monkeypatch):
+    """A camera with pause_saving: paused once IDLE for longer than IDLE_SAVE_S (logged once), saving again from
+    START."""
+    monkeypatch.setattr(loop, "IDLE_SAVE_S", 0.3)
+    world = FakeWorld()
+    r = Run(tmp_path, world)
+    r.robot.camera.pause_saving = False
+    r.wait(lambda: r.robot.camera.pause_saving, "the pause after 0.3 s idle")
+    r.ctrl.start()
+    r.wait(lambda: not r.robot.camera.pause_saving, "saving again at START")
+    r.end()
+    assert [m for m in r.logs if m.startswith("frames:")] == [
+        "frames: not saved (idle for > 0.3 s)", "frames: saved again (was idle > 0.3 s)"]
 
 
 def test_loop_stale_imu_stops_stepping_and_the_watchdog_halts(tmp_path):

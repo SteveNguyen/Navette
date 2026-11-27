@@ -117,7 +117,15 @@ recover_hold_s = 0.0
 # ones; in the recorded explorations this robot's turns spanned 60-260 deg (back-and-forth looks), never a full
 # circle, so few submaps could be matched. A full turn sees all around (camera ~70 deg wide): loop closures,
 # later relocalisation, and the map. Cost: ~15 s per look at the ~0.43 rad/s this base turns (controller.w_max).
-look360_m = 2.5
+# 5.0, not 2.5 (2026-11-27): at 2.5 the looks took 41% of a home run (217 of 531 s); offline, a map with every
+# second look's images removed still relocalised 27 of the 52 afternoon office looks (28 with all, 24 with none).
+look360_m = 5.0
+# Look again before giving up (the core default 0: never): with no reachable frontier left, drive to a viewpoint
+# within look_again_m of an unreachable frontier and do a full look there (each viewpoint once). Why: robot 1 at
+# home, 2026-11-27 (run 20261127-153019): a few frames past the kitchen doorstep, the corridor floor not
+# segmented as floor, marked the doorway's far side as obstacle; the map only clears cells seen free again, the
+# robot never looked there again, and exploration "finished" in the kitchen.
+look_again_m = 1.2
 
 [behaviour]
 default = "explore"

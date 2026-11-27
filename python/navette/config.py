@@ -82,6 +82,8 @@ class Explore:
     recover_hold_s: float  # s, after that recovery the goal does not turn back toward the blocked way (0 = off)
     look360_m: float  # m, after driving this far since the last full look, turn in place a full circle (380 deg)
     #                   in one direction, for a complete local view (SLAM submaps); 0 = never (the core default)
+    look_again_m: float  # m, with no reachable frontier left, drive to a viewpoint this close to an unreachable
+    #                      one and do a full look there, each viewpoint once; 0 = never (the core default)
 
 
 @dataclass(frozen=True)

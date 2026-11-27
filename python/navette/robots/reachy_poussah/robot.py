@@ -108,6 +108,7 @@ class ReachyCamera:
         self.mini, self.model, self.X, self.rays, self.rays_low = mini, model, X, rays, rays_low
         self.out_dir, self.latency_s, self.idx, self.save_all, self.log = out_dir, latency_s, 0, save_all, log
         self.n_saved, self.disk_full, self.dropped = 0, False, 0
+        self.pause_saving = False  # set by the loop: True after a long IDLE (runtime.loop.IDLE_SAVE_S)
         os.makedirs(os.path.join(out_dir, "frames"))
         self.frames_f = open(os.path.join(out_dir, "frames.csv"), "w", newline="", buffering=1)
         self.frames_w = csv.writer(self.frames_f)
@@ -169,7 +170,7 @@ class ReachyCamera:
         T_head = np.asarray(self.mini.get_current_head_pose(), float)
         w1 = time.perf_counter()
         bgr = cv2.resize(raw, None, fx=SCALE, fy=SCALE, interpolation=cv2.INTER_AREA)
-        if self.save_all:
+        if self.save_all and not self.pause_saving:
             self._write(self.idx, t, bgr)
         w2 = time.perf_counter()
         frame = Frame(t - self.latency_s, self.idx, T_head @ self.X, image=bgr,

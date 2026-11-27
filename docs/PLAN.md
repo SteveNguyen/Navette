@@ -202,8 +202,26 @@ inputs the prototype handled unsafely, and on purpose:
     time limit of 380 deg / `spin_w_min` if the base does not follow. It waits while the robot turns toward a
     goal (SPIN) or recovers, and never replaces the no-frontier look-around. Why: the SLAM front end makes a
     submap from each turn in place, and the robot's turns spanned 60-260 deg, never a full circle
-    (docs/SLAM.md); a full turn sees all around (camera ~70 deg). Reference robot: every 2.5 m; in the 2-D
-    corridor with latency, 4-5 looks per exploration, ~+21 s (of ~165 s) to finish, same coverage.
+    (docs/SLAM.md); a full turn sees all around (camera ~70 deg). Reference robot: every 2.5 m at first (in
+    the 2-D corridor with latency, 4-5 looks per exploration, ~+21 s of ~165 s, same coverage), 5.0 m since
+    2026-11-27: at home the looks took 217 of 531 s; offline, a map without every second look's images
+    relocalised 27 of the 52 afternoon office looks (28 with all, 24 with none).
+  - Look again, `look_again_m` (`exploration/frontier.rs`, `frontier_explore.rs`): with no reachable frontier
+    left, the planner's target is a viewpoint instead of "done": a reachable cell between `blind` and
+    `look_again_m` from an unreachable frontier cell, the nearest to that cell (ties: the cheapest path; the
+    cheapest alone chose ~1.2 m away and reopened the 2-D doorway below in 1 of 3 seeds, the nearest in 5 of
+    5, look360_m 5.0); there the robot does a full look (as above, turning
+    first toward that frontier). A used viewpoint (looked from, banned, or not reached within
+    `target_timeout_s`) covers the frontier cells within `look_again_m + blind`: each is looked at once, and
+    exploration still ends. Why: robot 1 at home (run 20261127-153019), a few frames past the kitchen
+    doorstep segmented the corridor floor as not floor, the doorway's far side became obstacle, the log-odds
+    map only clears cells seen free again, and the robot finished in the kitchen without looking back.
+    Reference robot: 1.2 m. 2-D test (tests/test_closed_loop.py): a doorway closed by a phantom seen from
+    afar; off, the robot finishes without going through; on, it goes back, looks and explores beyond.
+    Later (not done): the grid itself could make a few far, one-off obstacle observations need confirming.
+    Open: at the end of a home run (20261127-191044) the unreachable frontiers were mostly slivers along walls
+    (0.18-0.32 m, unknown pockets behind wall edges), and look again toured them; their length does not tell
+    them from the kitchen doorway's (0.32 m). A cap on viewpoints per run is the candidate.
 - **Runtime** (`runtime/up.py`, `runtime/loop.py`): no navigation step without a finite 'up', a finite
   odometry and a finite camera height above the floor; the stale-perception watchdog then halts a drive.
 - **Parameters**: invalid values are refused (the prototype looped for ever on an arc step of 0).

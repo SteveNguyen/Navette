@@ -109,6 +109,13 @@ pub struct ExploreParams {
     /// front end builds a submap from each turn in place, and the robot's own turns span 60-260 deg (back and
     /// forth looks), never a full circle, so few submaps could be matched (docs/SLAM.md).
     pub look360_m: f64,
+    /// Exploration only: look again before giving up. With no reachable frontier left, drive to a viewpoint
+    /// at most this far (m; and at least the planner's blind radius) from a frontier the robot cannot reach,
+    /// and do a full look there (as look360_m's); each viewpoint once, so exploration still ends. 0: never
+    /// (the prototype). Why: a few wrongly segmented frames can mark a doorway as obstacle; the log-odds map
+    /// only clears cells seen free again, which needs the robot to look at them again (see
+    /// [`crate::exploration::frontier::FrontierPlanner::plan`]).
+    pub look_again_m: f64,
 }
 
 impl Default for ExploreParams {
@@ -139,6 +146,7 @@ impl Default for ExploreParams {
             recover_replan: false,
             recover_hold_s: 0.0,
             look360_m: 0.0,
+            look_again_m: 0.0,
         }
     }
 }
@@ -172,6 +180,7 @@ impl ExploreParams {
             ("progress_deg", self.progress_deg),
             ("recover_hold_s", self.recover_hold_s),
             ("look360_m", self.look360_m),
+            ("look_again_m", self.look_again_m),
         ] {
             params::non_negative(&format!("ExploreParams.{name}"), value)?;
         }
