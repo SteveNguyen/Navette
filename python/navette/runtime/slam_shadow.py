@@ -173,7 +173,7 @@ class SlamShadow:
     """cfg: the robot config (its [slam] table and the adapter's calib); home: the map's name; run: this run's
     name (in the map's meta); out_dir: the run folder (inspection files), or None."""
 
-    def __init__(self, cfg, home, run="", log=print, threaded=False, out_dir=None):
+    def __init__(self, cfg, home, run="", log=print, threaded=False, out_dir=None, reloc_process=False):
         from navette.slam.places import FloorCamera, Vocabulary
 
         self.cfg, self.home, self.run, self.log = cfg.slam, home, run, log
@@ -193,6 +193,14 @@ class SlamShadow:
         self.maps_dir = os.path.expanduser(self.cfg.maps_dir)
         self.path = os.path.join(self.maps_dir, f"{home}.npz")
         self.saved = mapstore.load(self.path, self.vocab) if os.path.exists(self.path) else None
+        # relocalisations in a low-priority process of their own (runtime.reloc_worker; the runtime: the loop's
+        # timing must not suffer), else in the shadow's thread
+        self.reloc = None
+        if reloc_process:
+            from navette.runtime.reloc_worker import RelocWorker
+
+            self.reloc = RelocWorker(self.path, self.cfg.vocab, calib if calib and os.path.exists(calib) else None,
+                                     log)
         self.out_dir = out_dir
         self.looks = 0
         self.handling = HandlingDetector()
@@ -260,11 +268,14 @@ class SlamShadow:
         self._submit(self.end_look)
 
     def close(self, timeout_s=60.0):
-        """Let the worker finish its queue, then stop it."""
+        """Let the worker finish its queue, then stop it (and the relocalisation process)."""
         if self._worker is not None:
             self._q.put(None)
             self._worker.join(timeout_s)
             self._worker = None
+        if self.reloc is not None:
+            self.reloc.close()
+            self.reloc = None
 
     def _submit(self, fn, *args):
         if self._q is None:
@@ -411,20 +422,25 @@ class SlamShadow:
 
     def _relocalise(self, look, what, quiet_fail=False):
         """The look's views voted in the reference; on success the current chunk gets its T (not confirmed: the
-        scan refinement may confirm it)."""
-        from navette.slam.places import PlaceParams, relocalise_views
+        scan refinement may confirm it). With reloc_process: in the low-priority worker process (reloc_worker)."""
+        from navette.runtime.reloc_worker import entries_info, relocalise_reference
+        from navette.slam.places import PlaceResult
 
-        ref = self.reference()
-        if self.xfeat is not None and ref.has_xfeat and all(v[3] is not None for v in look["views"]):
-            from navette.slam.georeloc import relocalise_geo
-
-            r = relocalise_geo(ref, look["views"], self.camera)
+        use_geo = self.xfeat is not None
+        if self.reloc is not None:
+            extras = [(c.places().arrays(), tuple(c.T)) for c in self.chunks[:-1] if c.T is not None]
+            try:
+                r, note, info = self.reloc.relocalise(look["views"], extras, use_geo)
+            except RuntimeError as e:
+                r, note, info = PlaceResult(False, str(e)), None, {}
         else:
-            if self.xfeat is not None:
-                self.log("slam: the reference has images without XFeat features: ORB votes")
-            r = relocalise_views(ref, look["views"], PlaceParams(), camera=self.camera)
+            ref = self.reference()
+            r, note = relocalise_reference(ref, look["views"], self.camera, use_geo)
+            info = entries_info(ref, r)
+        if note:
+            self.log(f"slam: {note}")
         self.last = r
-        self._inspect(look, ref, r)
+        self._inspect(look, info, r)
         c = self.chunk
         if r.accepted:
             c.T = tuple(float(v) for v in compose(np.array([r.pose]), inverse(np.array([look["anchor"]])))[0])
@@ -453,8 +469,9 @@ class SlamShadow:
                 db.extend(c.places(), tuple(c.T))
         return db
 
-    def _inspect(self, look, ref, r):
-        """The look's views and votes in <out_dir>/slam/look_<n>/ (see the module docstring)."""
+    def _inspect(self, look, info, r):
+        """The look's views and votes in <out_dir>/slam/look_<n>/ (see the module docstring). info: {entry: (tag,
+        pose)} of the voted map images."""
         if not self.out_dir:
             return
         import json
@@ -466,7 +483,7 @@ class SlamShadow:
         os.makedirs(d, exist_ok=True)
         for k, g in enumerate(look["grays"]):
             cv2.imwrite(os.path.join(d, f"view_{k:02d}.jpg"), g, [cv2.IMWRITE_JPEG_QUALITY, 85])
-        votes = [dict(view=int(v[5]), entry=int(v[4]), entry_tag=ref.tags[v[4]], entry_pose=list(ref.poses[v[4]]),
+        votes = [dict(view=int(v[5]), entry=int(v[4]), entry_tag=info[int(v[4])][0], entry_pose=list(info[int(v[4])][1]),
                       inliers=int(v[3]), pose=[float(v[0]), float(v[1]), float(v[2])], in_cluster=int(v[4]) in r.entries)
                  for v in r.all_votes]
         with open(os.path.join(d, "votes.json"), "w") as f:

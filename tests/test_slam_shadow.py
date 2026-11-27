@@ -221,6 +221,47 @@ class FakeXFeat:
         return np.zeros((3, 2), np.float32), np.full((3, 64), self.n % 100, np.int8)
 
 
+def test_with_reloc_process_the_worker_relocalises_and_a_failure_is_clean(tmp_path, seq, monkeypatch):
+    """reloc_process: the look goes to the worker (runtime.reloc_worker) with this run's placed stretches; a worker
+    failure is a failed relocalisation (logged reason), nothing else."""
+    from navette.runtime import reloc_worker
+
+    calls = []
+
+    class FakeWorker:
+        def __init__(self, map_path, vocab_path, calib_path, log=print):
+            self.map_path = map_path
+
+        def relocalise(self, views, extras, use_geo):
+            calls.append((len(views), [T for _, T in extras], use_geo))
+            if len(calls) == 2:
+                raise RuntimeError("relocalisation worker silent for 180 s")
+            return places.PlaceResult(False, "0 agreeing views < 2", votes=0), None, {}
+
+        def close(self):
+            calls.append("closed")
+
+    monkeypatch.setattr(reloc_worker, "RelocWorker", FakeWorker)
+    cfg = slam_cfg(tmp_path)
+    a = SlamShadow(cfg, "flat", "run1", log=lambda m: None)
+    feed(a, seq, 0, 200)
+    a.save()
+    logs = []
+    b = SlamShadow(cfg, "flat", "run2", log=logs.append, reloc_process=True)
+    assert b.reloc.map_path == str(tmp_path / "maps" / "flat.npz")
+    gray = np.full((36, 64), 128, np.uint8)
+    for _ in range(2):
+        b.begin_look(tuple(seq.odom[0]))
+        for i in range(0, 30):
+            b.step(seq.t[i], tuple(seq.odom[i]), seq.scan(i), seq.cam_h[i], 0.3 * i, gray, False)
+        r = b.end_look()
+        assert not r.accepted
+    assert calls[0][0] > 0 and calls[0][1] == [] and r.reason.startswith("relocalisation worker silent")
+    assert b.status.startswith("not relocalised: relocalisation worker silent")
+    b.save()
+    assert calls[-1] == "closed"
+
+
 def test_the_camera_attitude_goes_with_keyframes_and_views_and_is_saved(tmp_path, seq, monkeypatch):
     """step(up_c, cam_offset): every keyframe and look view keeps (up, height, offset) (the PnP relocalisation levels
     each image with its own); saved with the map."""
