@@ -449,6 +449,10 @@ def test_pnp_relocalises_a_look_between_the_map_images():
     assert r.cluster == r.votes == 3  # stopped once 3 views agreed (pnp_stop_views): the other 9 not matched
     full = georeloc.relocalise_geo(ref, views, CAM, georeloc.GeoParams(pnp_stop_views=0))
     assert full.cluster >= 6 and math.hypot(full.pose[0] - r.pose[0], full.pose[1] - r.pose[1]) < 0.05
+    # featureless views (too few ORB keypoints) are not matched at all
+    blank = [(np.zeros((50, 2), np.float32), *v[1:]) for v in views]
+    assert georeloc.view_pnp(ref, blank[0], CAM, georeloc.GeoParams()) is None
+    assert georeloc.view_pnp(ref, blank[0], CAM, georeloc.GeoParams(view_min_orb=0)) is not None
     # views without their attitude, or a map without landmarks: the snap
     snap = georeloc.relocalise_geo(ref, [v[:4] for v in views], CAM)
     assert snap.reason.startswith("ok") and math.hypot(snap.pose[0] - anchor[0], snap.pose[1] - anchor[1]) > 0.3

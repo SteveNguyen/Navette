@@ -85,6 +85,11 @@ class GeoParams:
     # right / 0 wrong / 0 false, median 0.31 m 4.8 deg (a common +3.4 deg: the truth's own); snap: 26 / 2 / 0, 0.54 m
     pnp_top: int = 3            # a view's map images with the most XFeat matches whose landmarks it matches
     pnp_step_deg: float = 1.0   # heading hypotheses
+    # CM4 cost of a view: XFeat matching of its orb_top candidates (~10 ms each). Offline (52 looks, 2026-11-27):
+    view_kp: int = 0            # > 0: a view's best this many XFeat keypoints only: 300 -> 26 right instead of 28,
+    #                             a third faster; 200 -> 21
+    view_min_orb: int = 100     # a view with fewer ORB keypoints is skipped (featureless: a blank wall, the floor;
+    #                             100 or 200: the same 28 right; a home look's only solved view had 238)
     pnp_coarse_deg: float = 4.0  # > 0: first every pnp_coarse_deg with a threshold pnp_coarse_factor x looser, then
     pnp_coarse_factor: float = 6.0  # pnp_step_deg around the pnp_coarse_keep best (fewer headings: CM4 cost)
     pnp_coarse_keep: int = 3
@@ -574,7 +579,11 @@ def planar_pnp(n, X, h, p, f_px):
 def view_pnp(db, view, camera, p, mask=None, image_width=640):
     """(base pose (x, y, camera heading) of one view, its inliers, its best map image) or None. view: (ORB
     keypoints, descriptors, rel, (XFeat keypoints, descriptors), att)."""
-    _, desc, _, (xk, xd), att = view[:5]
+    kp, desc, _, (xk, xd), att = view[:5]
+    if p.view_min_orb and kp is not None and len(kp) < p.view_min_orb:
+        return None  # a featureless view (a blank wall, the floor): nothing to match
+    if p.view_kp:  # the view's best keypoints only (XFeat's are sorted best first)
+        xk, xd = xk[:p.view_kp], xd[:p.view_kp]
     scored = []
     for e in db.retrieve(desc, p.orb_top, mask):
         if db.xfs[e] is None or db.lms[e] is None:
