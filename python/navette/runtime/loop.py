@@ -285,12 +285,13 @@ class Goto:
     map's walls as the grid's prior (moved again when T moves GOTO_PRIOR_M / GOTO_PRIOR_DEG). Without a placement
     once the START's relocalisation is over: why (the runtime stops)."""
 
-    def __init__(self, goal, slam, log):
-        self.goal, self.slam, self.log = np.asarray(goal, float), slam, log
-        self.prior_T, self.state = None, ""
+    def __init__(self, goal, slam, log, out_dir=None):
+        self.goal, self.slam, self.log, self.out_dir = np.asarray(goal, float), slam, log, out_dir
+        self.prior_T, self.state, self.n_unreachable = None, "", 0
 
-    def update(self, nav, relocalising):
-        """Before a navigator step. Returns None, or the reason to stop."""
+    def update(self, nav, relocalising, pose=None):
+        """Before a navigator step (pose: the one given to it, for unreachable()). Returns None, or the reason
+        to stop."""
         from navette.slam.metrics import compose, inverse
 
         T = self.slam.chunk.T
@@ -315,7 +316,33 @@ class Goto:
         if state != self.state:
             self.state = state
             self.log(f"goto: {state}")
+            if state == "unreachable" and pose is not None and nav.grid is not None and nav.grid.x0 is not None:
+                self.unreachable(nav, pose, g)
         return None
+
+    def unreachable(self, nav, pose, g):
+        """Why no path (robot 1, 2026-11-28: unreachable from everywhere, not reproduced offline): the obstacle
+        cells (blocked included) near the robot and the goal, logged; the grid saved to
+        goto_unreachable_<n>.npz in the run folder."""
+        grid = nav.grid
+        obst, free = grid.masks()
+        cells = np.argwhere(obst)
+        centres = (cells + 0.5) * grid.res + [grid.x0, grid.y0]
+
+        def near(p):  # (nearest obstacle cell centre's distance, obstacle cells within 0.3 m)
+            d = np.hypot(*(centres - np.asarray(p[:2], float)).T) if len(centres) else np.array([np.inf])
+            return float(d.min()), int((d < 0.3).sum())
+
+        (dr, nr), (dg, ng) = near(pose), near(g)
+        self.log(f"goto: unreachable from x {pose[0]:.2f} y {pose[1]:.2f}: nearest obstacle {dr:.2f} m "
+                 f"({nr} cells within 0.3 m, {int(np.asarray(grid.forbidden).sum())} blocked in all); goal: "
+                 f"nearest obstacle {dg:.2f} m ({ng} within 0.3 m)")
+        if self.out_dir:
+            path = os.path.join(self.out_dir, f"goto_unreachable_{self.n_unreachable}.npz")
+            np.savez_compressed(path, obst=obst, free=free, forbidden=np.asarray(grid.forbidden),
+                                log_odds=np.asarray(grid.log_odds), x0=grid.x0,
+                                y0=grid.y0, res=grid.res, pose=np.asarray(pose, float), goal=np.asarray(g, float))
+            self.n_unreachable += 1
 
     def path_map(self, nav, max_points=100):
         """The navigator's current path in the map frame (list of [x, y], at most max_points, for the page), or
@@ -414,8 +441,6 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
         ctrl = ctl.Controller(base, cfg.controller.v_max, cfg.controller.w_max, dry_run,
                               stale_s=cfg.perception.stale_s, start_timeout_s=cfg.controller.start_timeout_s,
                               on_command=on_command, log=log, page_timeout_s=cfg.page.timeout_s)
-        if slam is not None:  # a START waits while the map is saved (SlamShadow.request_checkpoint)
-            ctrl.start_block = lambda: "saving the map" if slam.saving else ""
         threading.Thread(target=ctl.command_loop, args=(ctrl, threads_stop, log, cfg.controller.cmd_hz),
                          daemon=True).start()
         robot.on_stop(ctrl.stop)
@@ -526,7 +551,7 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
 
                     nav = reloc_look = RelocLook(nav, slam, cfg, lambda: ctrl.state == ctl.DRIVING, log,
                                                  then_stop=mode == "relocalise")
-                goto = Goto(status.goal, slam, log) if mode == "goto" else None
+                goto = Goto(status.goal, slam, log, out_dir) if mode == "goto" else None
                 status.goal_path = None
             if glance_pending:
                 # hold until the base is ready (STARTING -> DRIVING: a stand-up moves the camera a lot), then glance
@@ -570,9 +595,12 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
             req = joystick.get() if mode == "teleop" else None
             if req is not None:  # teleop: the operator's last request, aged by the navigator
                 nav.set_request(*req)
-            if goto is not None and ctrl.state == ctl.DRIVING:  # the goal in this navigator's frame
+            # the goal in this navigator's frame, from its first step: while STARTING too (robot 1, 2026-11-28:
+            # given only once DRIVING, the navigator explored meanwhile, found the run's exploration over and
+            # began its last look, then finished: "exploration finished" in goto)
+            if goto is not None and ctrl.state in (ctl.STARTING, ctl.DRIVING):
                 relocalising = reloc_look is not None and (not reloc_look.done or slam.relocalising)
-                why = goto.update(nav, relocalising)
+                why = goto.update(nav, relocalising, pose)
                 status.goal_state, status.goal_path = goto.state, goto.path_map(nav)
                 if why:
                     log(why)

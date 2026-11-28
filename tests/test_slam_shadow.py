@@ -124,6 +124,44 @@ def test_the_map_is_saved_at_each_stop_once_and_mapping_goes_on(tmp_path, seq):
     assert n_full <= len(m2.submaps) <= n_full + 2
 
 
+def test_a_later_save_builds_only_the_images_since_the_last_one(tmp_path, seq, monkeypatch):
+    """Robot 1, 2026-11-28: each STOP rebuilt the landmarks of the run's images from its start (71, 83, 95, ...
+    images, 28-44 s each). Now only those since the last save; the others keep theirs, moved with their image when
+    its pose changed since (here: the chunk's place refined)."""
+    from navette.slam import georeloc
+
+    calls = []
+
+    def fake_build(db, camera, p=None, image_width=640, only=None):
+        """Each image's landmark: one point at its pose (x, y) and z 0.5."""
+        only = list(only)
+        calls.append((only, [None if lm is None else lm.copy() for lm in db.lms], [tuple(p) for p in db.poses]))
+        for i in only:
+            db.lms[i] = np.array([[db.poses[i][0], db.poses[i][1], 0.5]], np.float32)
+        return len(only)
+
+    monkeypatch.setattr(georeloc, "build_landmarks", fake_build)
+    a = SlamShadow(slam_cfg(tmp_path, reloc="geo"), "flat", "run1", log=lambda m: None)
+    a.xfeat, a.camera = FakeXFeat(), object()  # the camera: only its presence matters here
+    gray = np.full((36, 64), 128, np.uint8)
+
+    def drive(lo, hi):  # with images (keyframes)
+        for i in range(lo, hi):
+            a.step(seq.t[i], tuple(seq.odom[i]), seq.scan(i), seq.cam_h[i], 0.0, gray, True)
+
+    drive(0, 300)
+    a.request_checkpoint()
+    n1 = len(calls[0][0])
+    assert calls[0][0] == list(range(n1)) and n1 > 2
+    a.chunk.T = (0.3, -0.2, math.radians(10))  # the chunk's place refined before the next save
+    drive(300, 600)
+    a.request_checkpoint()
+    only, lms, poses = calls[1]
+    assert only == list(range(n1, len(lms))) and len(only) > 0
+    for i in range(n1):  # built at the first save, moved with their image
+        assert np.allclose(lms[i], [[poses[i][0], poses[i][1], 0.5]], atol=1e-5)
+
+
 def test_a_stop_save_onto_a_saved_map_leaves_the_live_chunk_intact(tmp_path, seq, monkeypatch):
     """Robot 1, 2026-11-28: the save at a STOP merged the chunk into the saved map, and the merge renumbered the
     chunk's own submaps (index 104+ of 21): every later step and picture failed (IndexError)."""
@@ -209,16 +247,6 @@ def test_a_short_look_or_an_unplaced_chunk_gives_no_fix(tmp_path, seq):
     full_look(b, seq, 200.0, slam_shadow.FIX_MIN_VIEWS - 1)  # placed, but the look stopped early
     full_look(b, seq, 300.0, 12, full=False)  # turning, not a full look (a SPIN toward a target)
     assert calls == []
-
-
-def test_start_waits_while_the_map_is_saved():
-    c = ctl.Controller(None, 0.15, 0.5)
-    saving = [True]
-    c.start_block = lambda: "saving the map" if saving[0] else ""
-    ok, msg = c.start()
-    assert not ok and msg == "saving the map" and c.state == ctl.IDLE and "saving the map" in c.notice
-    saving[0] = False
-    assert c.start()[0]
 
 
 def test_refine_agree():
@@ -714,6 +742,63 @@ def test_the_relocalise_mode_turns_relocalises_and_stops(tmp_path):
     with open(out / "steps.csv") as f:
         modes = {r["mode"] for r in csv.DictReader(f) if r["ctrl"] != "IDLE"}
     assert modes == {"relocalise"}
+
+
+def test_a_goto_navigator_has_its_goal_from_its_first_step(tmp_path):
+    """Robot 1, 2026-11-28: the goal was given only once the base drove; the navigator's steps while it got ready
+    (2.4 s) explored, found the run's exploration over and began its last look, then finished. Every step of a
+    goto START's navigator now has the goal, while STARTING too."""
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    from fastapi.testclient import TestClient
+
+    from navette.runtime import page
+
+    class GoalNavigator(FakeNavigator):
+        goal_state = "going"
+
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            self.goal, self.goal_at_step = None, []
+
+        def set_goal(self, x, y, theta):
+            self.goal = (x, y, theta)
+
+        def step(self, *a):
+            self.goal_at_step.append(self.goal is not None)
+            return super().step(*a)
+
+    cfg = fake_config().replace("slam", enabled=True, maps_dir=str(tmp_path / "maps"))
+    world = FakeWorld(wall_x=3.0)
+    robot, navs, logs, ctrls = FakeRobot(world), [], [], []
+    robot.base.start_s = 1.0  # the base takes a while to get ready: STARTING for 1 s
+    sh = SlamShadow(cfg, "flat", "run", log=logs.append, threaded=True)  # no saved map: placed (T = 0)
+    stop, app = threading.Event(), page.new_app()
+    out = tmp_path / "run"
+    out.mkdir()
+
+    def make_navigator(odometry, behaviour="explore"):
+        navs.append(GoalNavigator(odometry, v=0.3, stop_m=1.0))
+        return navs[-1]
+
+    th = threading.Thread(target=loop.run, daemon=True, args=(robot, cfg, str(out), stop, make_navigator, FakeUpFilter),
+                          kwargs={"on_controller": ctrls.append, "log": logs.append, "slam": sh, "web_app": app})
+    th.start()
+    t_end = time.monotonic() + 5
+    while not (ctrls and navs and navs[0].steps):
+        assert time.monotonic() < t_end, logs
+        time.sleep(0.01)
+    c = TestClient(app)
+    assert c.post("/api/goal", json={"x": 2.0, "y": 0.0, "theta": 0.0}).json()["ok"]
+    assert c.post("/api/start", json={"mode": "goto"}).json()["ok"]
+    t_end = time.monotonic() + 20
+    while not (ctrls[0].state == ctl.DRIVING and len(navs) > 1 and len(navs[-1].steps) > 5):
+        assert time.monotonic() < t_end and th.is_alive(), logs
+        time.sleep(0.02)
+    stop.set()
+    th.join(8)
+    goto_nav = navs[-1]
+    assert goto_nav.goal_at_step and all(goto_nav.goal_at_step), goto_nav.goal_at_step[:10]
 
 
 def test_place_keyframes_every_half_metre_and_every_view_while_turning():

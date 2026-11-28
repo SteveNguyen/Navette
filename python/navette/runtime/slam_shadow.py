@@ -197,6 +197,23 @@ def prior_layers(submaps, poses, res=CELL_M, wall_frac=PRIOR_WALL_FRAC):
     return (walls + 0.5) * res, (cells + 0.5) * res
 
 
+def _lm_moved(lm, T, back=False):
+    """An image's landmarks (n, 3) (nan rows: none), or None, moved by the pose T (x, y, heading; z unchanged):
+    from T's frame to the map's; back: from the map's to T's."""
+    if lm is None:
+        return None
+    x, y, th = T
+    c, s = math.cos(th), math.sin(th)
+    p = np.array(lm, np.float32)  # a copy
+    if back:
+        dx, dy = p[:, 0] - x, p[:, 1] - y
+        p[:, 0], p[:, 1] = c * dx + s * dy, -s * dx + c * dy
+    else:
+        px, py = p[:, 0].copy(), p[:, 1].copy()
+        p[:, 0], p[:, 1] = x + c * px - s * py, y + s * px + c * py
+    return p
+
+
 def merge(a, b):
     """Two SavedMaps in the same frame -> one (submaps re-indexed, keyframe images appended). The submaps are
     copied: b's may be a live chunk's own (a save at a STOP), whose front end indexes its graph by them."""
@@ -270,6 +287,7 @@ class SlamShadow:
         self.view_frame = None          # how its pixels map to the map frame (SlamView.frame: the page's goal)
         self.goal = None                # the page's goal (x, y, heading; map frame), drawn on the picture
         self._walls = None              # the saved map's (obstacle points, observed cells) (prior_points)
+        self._lms = {}                  # chunk index -> {its image index: landmarks in the chunk's frame, or None}
         self._view, self._view_t, self._view_failed = None, -math.inf, False
         self._q = queue.Queue() if threaded else None
         self._worker = None
@@ -714,8 +732,9 @@ class SlamShadow:
     def request_checkpoint(self):
         """The robot stopped (IDLE): save the home map now if it would change, in the worker (after the frames
         queued before it). Robot 1, 2026-11-28: the robot lost power as the run's exit began, and the whole run's
-        map, saved only at exit, was lost. saving is True until it is written: START waits (Controller.start_block),
-        since frames driven meanwhile would wait behind ~1 min of landmark building on the CM4."""
+        map, saved only at exit, was lost. saving is True until it is written. A START does not wait (robot 1,
+        2026-11-28: 30-45 s each time was too long): the frames driven meanwhile queue behind the save (MAX_QUEUE)
+        and the worker catches up; a run's later saves only build the images since the last one."""
         if self._merged_key() == self._written_key or self.saving:
             return
         self.saving = True
@@ -741,6 +760,7 @@ class SlamShadow:
         final: also each chunk in its own frame (run folder) and the unconfirmed ones apart (maps folder)."""
         os.makedirs(self.maps_dir, exist_ok=True)
         written, home = [], self.saved
+        spans = []  # (chunk index, its first image's index in home.places, its image count) merged
         meta = {"runs": [self.run]}
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         key = self._merged_key()
@@ -763,22 +783,39 @@ class SlamShadow:
                 mapstore.save(p, m)
                 written.append(p)
                 continue
-            home = m if home is None else merge(home, m)
+            n0 = len(home.places) if home is not None and home.places is not None else 0
+            home = m if home is None else merge(home, m)  # (merge appends m's images after home's)
+            spans.append((k, n0, len(m.places) if m.places is not None else 0))
         if home is not None and home is not self.saved and key != self._written_key:
             home.meta.setdefault("home", self.home)
             if self.xfeat is not None and self.camera is not None and home.places is not None:
                 # the 3D points of this run's map images for the PnP relocalisation (partners among all the
-                # images); the saved map's images keep theirs. Robot 1, 2026-11-28: all of them again at every
-                # save, 445 images, 57 s alone on the CM4 and 171 s during a run (the loop's thread and the GIL)
+                # images); the saved map's images keep theirs, and a chunk's images built at an earlier save of
+                # this run keep theirs too (kept in the image's own frame, moved to its current pose: the chunk's
+                # T refined and its loop corrections since).
+                # Robot 1, 2026-11-28: all of them again at every save, 445 images, 57 s alone on the CM4 and
+                # 171 s during a run (the loop's thread and the GIL); then each STOP of a run rebuilt the run's
+                # images from its start (71, 83, 95, ... images, 28-44 s each)
                 import time
 
                 from navette.slam.georeloc import build_landmarks
 
                 t0 = time.monotonic()
-                old = len(self.saved.places) if self.saved is not None and self.saved.places is not None else 0
-                new = range(old, len(home.places))
-                n = build_landmarks(home.places, self.camera, only=new)
-                self.log(f"slam: {n} landmarks in the {len(new)} new images of {len(home.places)}, "
+                db, todo = home.places, []
+                for k, n0, n in spans:
+                    built = self._lms.setdefault(k, {})
+                    for j in range(n):
+                        if j in built:
+                            db.lms[n0 + j] = _lm_moved(built[j], db.poses[n0 + j])
+                        else:
+                            todo.append(n0 + j)
+                n_lm = build_landmarks(db, self.camera, only=todo)
+                for k, n0, n in spans:  # the ones just built, kept for the next save
+                    built = self._lms[k]
+                    for j in range(n):
+                        if j not in built:
+                            built[j] = _lm_moved(db.lms[n0 + j], db.poses[n0 + j], back=True)
+                self.log(f"slam: {n_lm} landmarks in the {len(todo)} new images of {len(home.places)}, "
                          f"{time.monotonic() - t0:.0f} s")
             mapstore.save(self.path, home)
             written.append(self.path)

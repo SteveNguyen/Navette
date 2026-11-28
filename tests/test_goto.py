@@ -164,3 +164,34 @@ def test_the_goal_path_for_the_page_is_in_the_map_frame():
     assert goto.path_map(SimpleNamespace(path=None)) is None
     slam.chunk.T = None
     assert goto.path_map(SimpleNamespace(path=odom)) is None
+
+
+def test_an_unreachable_goal_says_why_and_saves_the_grid(tmp_path):
+    """Robot 1, 2026-11-28: every goal unreachable, from wherever the robot stood, and not reproduced offline: at
+    'unreachable' the obstacles near the robot and the goal are logged and the grid saved in the run folder."""
+    from navette import config
+    from navette.runtime import loop
+
+    from test_closed_loop import ROBOT_TOML
+
+    cfg = config.load(ROBOT_TOML)
+    nav = loop.new_navigator(cfg, "explore", cfg.behaviour.forward_v, True)
+    n = nav.grid.n
+    lo = np.full((n, n), -2.0, np.float32)  # all seen free...
+    c = n // 2
+    lo[c - 8:c + 9, c - 8:c + 9] = 2.0      # ...but a closed box round the robot (cells of 0.05 m)
+    lo[c - 6:c + 7, c - 6:c + 7] = -2.0
+    nav.grid.set_map(-c * nav.grid.res, -c * nav.grid.res, lo)
+    slam = SimpleNamespace(chunk=SimpleNamespace(T=(0.0, 0.0, 0.0)), prior_points=lambda: (np.zeros((0, 2)),) * 2)
+    logs = []
+    goto = loop.Goto((2.0, 0.0, 0.0), slam, logs.append, str(tmp_path))
+    pose = (0.0, 0.0, 0.0)
+    scan = Scan(**sim2d.scan_arrays(np.array([], int), np.array([]), 0.2, 2.5, 0.05))
+    for t in range(3):
+        assert goto.update(nav, False, pose) is None
+        nav.step(float(t), 0.1, pose, scan, 0.26, 0.0, 0.0, 0.0, 0.0)
+    assert goto.state == "unreachable", logs
+    why = [m for m in logs if m.startswith("goto: unreachable from")]
+    assert len(why) == 1 and "nearest obstacle 0.3" in why[0], logs
+    d = np.load(tmp_path / "goto_unreachable_0.npz")
+    assert d["obst"].shape == (n, n) and np.allclose(d["goal"][:2], (2.0, 0.0)) and np.allclose(d["pose"], pose)
