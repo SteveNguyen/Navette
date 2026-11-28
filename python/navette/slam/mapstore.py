@@ -6,8 +6,9 @@ A saved map holds what relocalisation and later sessions need, in the map frame:
 - the place database (navette.slam.places.PlaceDB): keyframe image poses, ORB keypoints and descriptors (the
   histograms are rebuilt from the vocabulary at load, so a map does not depend on a vocabulary file's copy);
 - meta: format version, vocabulary size, free text (home name, runs merged).
-Format: one compressed npz, written to a temporary file then renamed (a crash never leaves half a map).
-Size: ~16 KB per keyframe image (500 descriptors) + the submaps' points: a few MB per home.
+Format: one npz (uncompressed since 2026-11-28; compressed ones still load), written to a temporary file then
+renamed (a crash never leaves half a map).
+Size: ~60 KB per keyframe image (ORB and XFeat features, landmarks) + the submaps' points: 40 MB for 649 images.
 """
 import json
 import os
@@ -53,7 +54,9 @@ def save(path, m):
         arrays.update(m.places.arrays())
         arrays["vocab_k"] = np.array(m.places.vocab.k)
     tmp = path + ".tmp.npz"
-    np.savez_compressed(tmp, **arrays)
+    # not compressed: robot 1, 2026-11-28, 649 images: zlib took 11.6 s on the CM4 (most of a save) for 40 -> 29 MB;
+    # uncompressed 0.23 s. A compressed map (written before) loads the same.
+    np.savez(tmp, **arrays)
     os.replace(tmp, path)
 
 

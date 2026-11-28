@@ -189,6 +189,12 @@ def test_map_file_round_trip(tmp_path, db, vocab):
         mapstore.load(path, Vocabulary(vocab.words[:10]))
     pts, obs = map_layers(m.submaps, m.poses)
     assert len(pts) == sum(len(s.points) for s in subs)
+    # a map written compressed (before 2026-11-28) loads the same
+    old = str(tmp_path / "old.npz")
+    with np.load(path) as z:
+        np.savez_compressed(old, **{k: z[k] for k in z.files})
+    m2 = mapstore.load(old, vocab)
+    assert np.allclose(m2.poses, poses) and len(m2.places) == len(db)
 
 
 def project(points, cam_pose, h, pitch, K):
