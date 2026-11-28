@@ -27,7 +27,7 @@ import numpy as np
 from navette.interfaces import Odometry
 from navette.runtime.localization import OdometryLocalization
 from navette.runtime.loop import (ATT_COLS, STEP_COLS, BaseMotion, attitude_row, camera_pose, finite_odometry,
-                                  free_space, pitch_down_deg, step_row, usable_camera_pose)
+                                  free_space, nav_behaviour, pitch_down_deg, step_row, usable_camera_pose)
 from navette.runtime.up import LiveUp
 
 
@@ -42,7 +42,8 @@ def robot_steps(run_dir):
     if not rows or "run" not in rows[0]:
         return None
     return {int(r["frame"]): (int(r["run"]), float(r["v_prev"]), r.get("state", ""),
-                              (float(r.get("v_req") or 0.0), float(r.get("w_req") or 0.0))) for r in rows}
+                              (float(r.get("v_req") or 0.0), float(r.get("w_req") or 0.0)), r.get("mode") or None)
+            for r in rows}
 
 
 def run_args(run_dir):
@@ -69,12 +70,14 @@ def replay(robot, cfg, run_dir, out_dir, make_navigator, make_up_filter, log=pri
     forward_v = args.get("forward_v", cfg.behaviour.forward_v)
     odometry = base is not None and not args.get("dry_run", False)  # as loop.run
 
-    def new_nav():
-        return make_navigator(behaviour, forward_v, odometry)
+    def new_nav(mode):
+        """The navigator of a START's mode (steps.csv "mode"; runs from before it: the run's behaviour)."""
+        return make_navigator(nav_behaviour(mode), forward_v, odometry)
 
     up = LiveUp(make_up_filter, cfg.perception.up_g_s, cfg.perception.imu_max_age_s, g=getattr(imu, "g", None))
     loc = OdometryLocalization(cfg.perception.pose_at_capture)
-    nav, run, motion = new_nav(), 0, BaseMotion()
+    mode = behaviour
+    nav, run, motion = new_nav(mode), 0, BaseMotion()
     video, rows, t_first, t_prev, v_prev = _Video(out_dir, video), [], None, None, 0.0
     while True:
         try:
@@ -91,7 +94,8 @@ def replay(robot, cfg, run_dir, out_dir, make_navigator, make_up_filter, log=pri
             if idx not in follow:
                 continue
             if follow[idx][0] != run:
-                nav, run, t_prev = new_nav(), follow[idx][0], None
+                mode = follow[idx][4] or behaviour
+                nav, run, t_prev = new_nav(mode), follow[idx][0], None
             v_prev = follow[idx][1]
         up_c = up.up_at(t)
         if up_c is None or loc.pose() is None:  # as the robot: no step
@@ -111,7 +115,7 @@ def replay(robot, cfg, run_dir, out_dir, make_navigator, make_up_filter, log=pri
             continue
         dt = 0.1 if t_prev is None else t - t_prev
         a, v, w = motion.update(odom, dt) if base is not None and base.balancing else (0.0, 0.0, 0.0)
-        if behaviour == "teleop" and follow is not None:  # the operator's request as the robot's navigator took it
+        if mode == "teleop" and follow is not None:  # the operator's request as the robot's navigator took it
             nav.set_request(*follow[idx][3], t)
         out = nav.step(t, dt, pose, scan, cam_h, a, v, w, v_prev)
         c3 = time.perf_counter()

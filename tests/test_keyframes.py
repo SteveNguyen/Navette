@@ -79,7 +79,7 @@ def test_loop_saves_the_keyframes_through_the_camera(tmp_path):
     robot, navs, ctrls, logs = SavingRobot(world), [], [], []
     stop_event = threading.Event()
 
-    def make_navigator(odometry):
+    def make_navigator(odometry, behaviour="explore"):
         navs.append(FakeNavigator(odometry, v=0.3, stop_m=1.0))
         return navs[-1]
 

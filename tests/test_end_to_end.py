@@ -60,7 +60,7 @@ class Live:
         self.navs, self.logs, self.ctrl, self.stop_event = [], [], None, threading.Event()
         make = loop.default_navigator(cfg, behaviour, cfg.behaviour.forward_v)
 
-        def make_navigator(odometry):
+        def make_navigator(odometry, behaviour="explore"):
             self.navs.append(make(odometry))
             return self.navs[-1]
 
@@ -204,7 +204,7 @@ def test_teleop_driven_by_the_page_joystick(tmp_path):
     world, app = FakeWorld(walls=BOX_AHEAD), page.new_app()
     r = Live(tmp_path, world, fake_config(), behaviour="teleop", web_app=app, session="home-1")
     c = TestClient(app)
-    assert "const TELEOP = true" in c.get("/").text
+    assert 'id="pad"' in c.get("/").text and c.get("/api/status").json()["behaviour"] == "teleop"  # joystick shown
     assert c.post("/api/start", json={}).json()["ok"]
     r.wait(lambda: r.ctrl.state == ctl.DRIVING, "DRIVING")
 

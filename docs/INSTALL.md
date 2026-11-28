@@ -202,4 +202,4 @@ uv run --project navette --extra reachy-poussah python -m navette.runtime \
 | run halted `phone page silent for 2 s (WiFi?)` when changing rooms | a mesh WiFi moving the robot to another access point (docs/PLAN.md, WiFi roaming): use the phone's hotspot for test sessions |
 | page unreachable from a phone | `.local` name on Android: use the IP; the robot's WiFi can also drop (the run then halts by itself) |
 | robot halted, page and ssh unreachable, head still holding | the robot's WiFi dropped (seen twice on the reference unit, during runs with the Bluetooth base link); the program keeps running and logging; it does not come back by itself: restart the Mini (head on the body), then copy the run |
-| no joystick on the page in a teleop run | the browser shows an earlier run's page: reload it |
+| no mode buttons or no joystick on the page | the browser shows an earlier version's page: reload it (the joystick shows once a START in the Teleop mode is running or chosen last) |

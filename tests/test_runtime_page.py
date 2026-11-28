@@ -169,14 +169,31 @@ def teleop_client(**kw):
     return TestClient(app), ctrl, status, joystick
 
 
-def test_teleop_page_has_the_joystick_only_in_a_teleop_run():
-    c, *_ = client()
-    assert "const TELEOP = false" in c.get("/").text
+def test_the_page_shows_the_joystick_in_the_teleop_mode():
     c, *_ = teleop_client()
     html = c.get("/").text
-    assert "const TELEOP = true" in html and 'id="pad"' in html and "__" not in html
+    assert 'id="pad"' in html and "__" not in html and "s.behaviour === 'teleop'" in html
     assert "setInterval(send, 100)" in html  # ~10 Hz while the thumb is down
     assert "user-scalable=no" in html and "touch-action: none" in html  # a phone: no zoom, no scroll on the pad
+
+
+def test_start_takes_the_mode_of_the_page_among_those_offered():
+    ctrl = lr.Controller(None, 0.15, 0.5, dry_run=True, log=lambda m: None)
+    status = Status("explore", ["explore", "relocalise", "teleop"])
+    app = page.new_app()
+    page.add_routes(app, ctrl, status, joystick=Joystick())
+    c = TestClient(app)
+    assert c.get("/api/status").json()["modes"] == ["explore", "relocalise", "teleop"]
+    assert c.post("/api/teleop", json={"v": 0.1, "w": 0.0}).status_code == 409  # not in the teleop mode
+    r = c.post("/api/start", json={"mode": "wander"})
+    assert r.status_code == 400 and ctrl.state == "IDLE" and status.behaviour == "explore"
+    assert c.post("/api/start", json={"mode": "teleop"}).json()["ok"] and status.behaviour == "teleop"
+    assert c.post("/api/teleop", json={"v": 0.1, "w": 0.0}).json()["ok"]
+    c.post("/api/start", json={"mode": "relocalise"})  # not idle: refused, the running mode unchanged
+    assert status.behaviour == "teleop"
+    ctrl.stop()
+    ctrl.tick()
+    assert c.post("/api/start", json={}).json()["ok"] and status.behaviour == "teleop"  # no mode: the current one
 
 
 def test_teleop_endpoint_sets_the_joystick_and_shows_the_allowed_speed():
@@ -201,7 +218,7 @@ def test_teleop_endpoint_refuses_bad_values(body):
     assert r.status_code == 400 and joystick.get() is None
 
 
-def test_teleop_endpoint_needs_json_and_a_teleop_run():
+def test_teleop_endpoint_needs_json_and_the_teleop_mode():
     c, _, _, joystick = teleop_client()
     r = c.post("/api/teleop", content='{"v": 0.1, "w": 0}', headers={"Content-Type": "text/plain"})
     assert r.status_code == 415 and joystick.get() is None

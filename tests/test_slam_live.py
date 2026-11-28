@@ -175,7 +175,7 @@ def test_the_loop_with_slam_live_moves_the_pose_with_a_correction(tmp_path):
     out = tmp_path / "run"
     out.mkdir()
 
-    def make_navigator(odometry):
+    def make_navigator(odometry, behaviour="explore"):
         navs.append(FakeNavigator(odometry, v=0.3, stop_m=1.0))
         return navs[-1]
 

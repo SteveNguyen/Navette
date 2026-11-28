@@ -622,7 +622,7 @@ def test_the_loop_with_slam_on_saves_a_map(tmp_path):
     out = tmp_path / "run"
     out.mkdir()
 
-    def make_navigator(odometry):
+    def make_navigator(odometry, behaviour="explore"):
         navs.append(FakeNavigator(odometry, v=0.3, stop_m=1.0))
         return navs[-1]
 
@@ -644,6 +644,52 @@ def test_the_loop_with_slam_on_saves_a_map(tmp_path):
     assert os.path.exists(tmp_path / "maps" / "flat.npz"), logs
     assert sum(c.frames for c in sh.chunks) > 10 and any("slam: saved" in m for m in logs)
     assert json.load(open(out / "meta.json"))["args"]["behaviour"]
+
+
+def test_the_relocalise_mode_turns_relocalises_and_stops(tmp_path):
+    """The page's START with mode relocalise: the turn in place (RelocLook), the relocalisation (here: no
+    reference, so not placed), then the robot stops by itself; the steps say the mode."""
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    import csv
+
+    from fastapi.testclient import TestClient
+
+    from navette.runtime import page
+
+    cfg = fake_config().replace("slam", enabled=True, maps_dir=str(tmp_path / "maps"), look_deg=60.0)
+    world = FakeWorld(wall_x=3.0)
+    robot, navs, logs, ctrls = FakeRobot(world), [], [], []
+    sh = SlamShadow(cfg, "flat", "run", log=logs.append, threaded=True)
+    stop, app = threading.Event(), page.new_app()
+    out = tmp_path / "run"
+    out.mkdir()
+
+    def make_navigator(odometry, behaviour="explore"):
+        navs.append((behaviour, FakeNavigator(odometry, v=0.3, stop_m=1.0)))
+        return navs[-1][1]
+
+    th = threading.Thread(target=loop.run, daemon=True, args=(robot, cfg, str(out), stop, make_navigator, FakeUpFilter),
+                          kwargs={"on_controller": ctrls.append, "log": logs.append, "slam": sh, "web_app": app})
+    th.start()
+    t_end = time.monotonic() + 5
+    while not (ctrls and navs and navs[0][1].steps):
+        assert time.monotonic() < t_end, logs
+        time.sleep(0.01)
+    c = TestClient(app)
+    assert c.get("/api/status").json()["modes"] == ["explore", "relocalise", "teleop"]
+    assert c.post("/api/start", json={"mode": "relocalise"}).json()["ok"]
+    t_end = time.monotonic() + 20
+    while not (ctrls[0].state == ctl.IDLE and ctrls[0].reason):
+        assert time.monotonic() < t_end and th.is_alive(), logs
+        time.sleep(0.02)
+    assert ctrls[0].reason == "exploration finished" and world.x < 0.05  # turned in place only, then stopped
+    assert navs[-1][0] == "explore" and any("relocalisation: no reference" in m or "slam:" in m for m in logs)
+    stop.set()
+    th.join(8)
+    with open(out / "steps.csv") as f:
+        modes = {r["mode"] for r in csv.DictReader(f) if r["ctrl"] != "IDLE"}
+    assert modes == {"relocalise"}
 
 
 def test_place_keyframes_every_half_metre_and_every_view_while_turning():

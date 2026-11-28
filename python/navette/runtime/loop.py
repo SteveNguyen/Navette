@@ -48,6 +48,12 @@ LIVE_COLS = ["ctrl", "run", "v_prev", "imu", "lat_ms", "wait_ms", "head_ms", "im
 # 'up' the scan used, in the camera frame. Last, in the robot run and in the replay, so that the columns before
 # keep their places (runs recorded before have none: read steps.csv by column name)
 ATT_COLS = ["roll_deg", "up_x", "up_y", "up_z"]
+# robot runs: the mode of the step's START (chosen on the page: MODES), after everything else for the same reason
+MODE_COLS = ["mode"]
+# The modes a START can run (the page's choice): explore (relocalise first when the pose is unsure, then explore),
+# relocalise (turn in place, relocalise, stop: needs [slam]), teleop (the operator drives through the collision
+# monitor). "forward" (a straight request, for tests) only when the run was launched with it.
+MODES = ("explore", "relocalise", "teleop")
 STOP_WAIT_S = 4.0  # at exit: time given to the command thread to finish the stop (park)
 # A camera that saves every frame (camera.pause_saving exists) stops saving after this long IDLE, and saves again
 # from the next START. Robot 1, 2026-11-27: the Wi-Fi was lost, Navette stayed IDLE for an hour and its frames
@@ -155,15 +161,17 @@ class Status:
     v_req, w_req: what the behaviour asked for at the last step (teleop: the joystick as the navigator took it);
     v_ok, w_ok: what the collision monitor and the resume gate allowed of it (before the controller's caps)."""
 
-    def __init__(self, behaviour=""):
+    def __init__(self, behaviour="", modes=()):
         self.hz, self.frames, self.imu, self.cam_h, self.pitch = 0.0, 0, "", None, None
         self.nav_state, self.preview, self.message = "", None, "starting"
         self.behaviour, self.v_req, self.w_req, self.v_ok, self.w_ok = behaviour, 0.0, 0.0, 0.0, 0.0
+        self.modes = list(modes) or ([behaviour] if behaviour else [])  # what the page may choose for a START
         self.slam_map = None  # the SLAM shadow's picture (JPEG bytes; slam_view), or None
 
     def snapshot(self):
         return {"hz": round(self.hz, 1), "frames": self.frames, "imu": self.imu, "nav_state": self.nav_state,
                 "cam_h": self.cam_h, "pitch": self.pitch, "message": self.message, "behaviour": self.behaviour,
+                "modes": self.modes,
                 "v_req": round(self.v_req, 3), "w_req": round(self.w_req, 3), "v_ok": round(self.v_ok, 3),
                 "w_ok": round(self.w_ok, 3), "slam_map": self.slam_map is not None}
 
@@ -243,9 +251,21 @@ def new_navigator(cfg, behaviour, forward_v, odometry):
 
 
 def default_navigator(cfg, behaviour, forward_v):
-    """run()'s make_navigator: odometry -> new_navigator."""
+    """run()'s make_navigator: (odometry, behaviour) -> new_navigator."""
     new_navigator(cfg, behaviour, forward_v, True)  # a bad parameter fails here, before the robot is opened
-    return lambda odometry: new_navigator(cfg, behaviour, forward_v, odometry)
+    return lambda odometry, b=behaviour: new_navigator(cfg, b, forward_v, odometry)
+
+
+def run_modes(behaviour, slam):
+    """The modes the page offers in a run launched with behaviour: MODES (relocalise only with a SLAM shadow),
+    the launch behaviour first (the default choice)."""
+    modes = [m for m in MODES if m != "relocalise" or slam is not None]
+    return [behaviour] + [m for m in modes if m != behaviour]
+
+
+def nav_behaviour(mode):
+    """The navette.Navigator behaviour of a mode (relocalise: an explorer's, wrapped by RelocLook)."""
+    return "explore" if mode == "relocalise" else mode
 
 
 def default_up_filter(g):
@@ -271,8 +291,9 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
     """The robot loop until stop_event.
 
     robot: navette.interfaces.Robot (already open). out_dir: the run folder (exists).
-    make_navigator(odometry: bool) -> a navette.Navigator (step, observe, grid); a new one at every START.
-    behaviour, forward_v: recorded in meta.json (the replay reads them); make_navigator carries them. behaviour
+    make_navigator(odometry: bool, behaviour: str) -> a navette.Navigator (step, observe, grid); a new one at
+    every START, for that START's mode (the page's choice among run_modes; behaviour: the default one).
+    behaviour, forward_v: recorded in meta.json; each step's mode in steps.csv (the replay reads them). Mode
     "teleop": a Joystick takes the operator's request (the page's POST /api/teleop), given to the navigator
     before each step (Navigator.set_request).
     web_app: a FastAPI app to add the page routes to (served by the caller), or None.
@@ -295,9 +316,9 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
                      "dry_run": dry_run, "base": base is not None},
             "session": session, "robot": robot.meta(), "record": "all" if keyframes is None else "keyframes"}
     write_meta(out_dir, meta)
-    status = Status(behaviour)
-    joystick = Joystick() if behaviour == "teleop" else None
-    if joystick is not None and on_joystick is not None:
+    status = Status(behaviour, run_modes(behaviour, slam))
+    joystick = Joystick()  # used by the teleop mode's STARTs only
+    if on_joystick is not None:
         on_joystick(joystick)
     threads_stop = threading.Event()
     files, ctrl, n_steps = [], None, 0
@@ -329,13 +350,14 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
         steps_f = open(os.path.join(out_dir, "steps.csv"), "w", newline="", buffering=1)
         files.append(steps_f)
         steps_w = csv.writer(steps_f)
-        steps_w.writerow(STEP_COLS + LIVE_COLS + ATT_COLS)
+        steps_w.writerow(STEP_COLS + LIVE_COLS + ATT_COLS + MODE_COLS)
         up = LiveUp(make_up_filter, cfg.perception.up_g_s, cfg.perception.imu_max_age_s)
         loc = OdometryLocalization(cfg.perception.pose_at_capture)
         # odometry moves the pose only with a base that drives: not without a base, nor in a dry run (the robot
         # is carried while the base's wheels stay still: the map would smear)
         odometry = base is not None and not dry_run
-        nav, nav_run, motion = make_navigator(odometry), ctrl.run, BaseMotion()
+        mode = status.behaviour
+        nav, nav_run, motion = make_navigator(odometry, nav_behaviour(mode)), ctrl.run, BaseMotion()
         live = None
         if slam is not None and cfg.slam.live and odometry:  # the navigator follows the loop closures
             from navette.runtime.slam_live import SlamLive
@@ -406,13 +428,18 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
             # [slam] live: the SLAM-corrected pose (the odometry moved by the current loop-closure correction)
             x, y, th = loc.pose() if live is None else live.pose(t, loc.pose())
             pose = (x, y, th + cam_heading)  # heading: the base's + the camera's in the base frame
-            if ctrl.run != nav_run:  # START: a new exploration from here, with an empty map
-                nav, nav_run, t_prev = make_navigator(odometry), ctrl.run, None
+            if ctrl.run != nav_run:  # START: a new navigator from here (the mode chosen with it), empty map
+                mode = status.behaviour
+                nav, nav_run, t_prev = make_navigator(odometry, nav_behaviour(mode)), ctrl.run, None
                 glance_pending = glance is not None  # the map is empty: look at the blind zone before moving
-                if slam is not None and slam.needs_reloc():  # first, turn in place and relocalise
+                # turn in place and relocalise first: always in the relocalise mode (then stop), when the pose is
+                # unsure when exploring; never in teleop (the operator drives; a placeless chunk retries while
+                # driving)
+                if slam is not None and (mode == "relocalise" or (mode != "teleop" and slam.needs_reloc())):
                     from navette.runtime.slam_shadow import RelocLook
 
-                    nav = RelocLook(nav, slam, cfg, lambda: ctrl.state == ctl.DRIVING, log)
+                    nav = RelocLook(nav, slam, cfg, lambda: ctrl.state == ctl.DRIVING, log,
+                                    then_stop=mode == "relocalise")
             if glance_pending:
                 # hold until the base is ready (STARTING -> DRIVING: a stand-up moves the camera a lot), then glance
                 if ctrl.state == ctl.DRIVING and glance.begin(t, pose, force=True):
@@ -439,7 +466,7 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
                     steps_w.writerow(step_row(t - t0, frame.index, pose, cam_h, pitch_down_deg(up_c), hold,
                                               ((c1 - c0) * 1e3, (c2 - c1) * 1e3, (time.perf_counter() - c2) * 1e3))
                                      + [ctrl.state, nav_run, "0.0000", imu.name, ""] + ms_tail + [""]
-                                     + attitude_row(up_c))
+                                     + attitude_row(up_c) + [mode])
                 ctrl.set_nav(hold, t, nav_run)
                 status.nav_state = "GLANCE"
                 continue
@@ -452,7 +479,7 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
             # the measured motion matters to a balancing base only (it pitches when it accelerates)
             a, v, w = motion.update(odom, dt) if base is not None and base.balancing else (0.0, 0.0, 0.0)
             v_prev = ctrl.sent[0]
-            req = joystick.get() if joystick is not None else None
+            req = joystick.get() if mode == "teleop" else None
             if req is not None:  # teleop: the operator's last request, aged by the navigator
                 nav.set_request(*req)
             out = nav.step(t, dt, pose, scan, cam_h, a, v, w, v_prev)
@@ -470,7 +497,7 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
             steps_w.writerow(step_row(t - t0, frame.index, pose, cam_h, pitch, out,
                                       ((c1 - c0) * 1e3, (c2 - c1) * 1e3, (c3 - c2) * 1e3))
                              + [ctrl.state, nav_run, f"{v_prev:.4f}", imu.name, f"{lat_ms:.1f}"] + ms_tail
-                             + [f"{preview_ms:.1f}"] + attitude_row(up_c))
+                             + [f"{preview_ms:.1f}"] + attitude_row(up_c) + [mode])
             if slam is not None:  # with the camera's attitude: up, and its offset from the base (forward, left)
                 slam.step(t, loc.pose(), scan, cam_h, cam_heading, _gray(frame.image),
                           ctrl.state == ctl.DRIVING and out.state != "RELOC", up_c=up_c,

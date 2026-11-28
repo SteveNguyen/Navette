@@ -750,11 +750,12 @@ class RelocLook:
     in place look_deg at look_w (the collision monitor always allows a turn in place), feeding the navigator's
     map (observe) and the shadow's views; then shadow.request_end_look() (relocalised in the shadow's worker,
     ~2-4 s on the CM4: never in the perception loop, whose outputs the stale-perception watchdog needs) while the
-    robot holds still (shadow.relocalising); then the navigator takes over."""
+    robot holds still (shadow.relocalising); then the navigator takes over, or with then_stop (the page's
+    relocalise mode) the output says finished: the controller stops the robot."""
 
-    def __init__(self, nav, shadow, cfg, is_driving, log=print):
+    def __init__(self, nav, shadow, cfg, is_driving, log=print, then_stop=False):
         self.nav, self.shadow, self.cfg, self.is_driving, self.log = nav, shadow, cfg.slam, is_driving, log
-        self.turned, self.last_h, self.done = 0.0, None, False
+        self.turned, self.last_h, self.done, self.then_stop = 0.0, None, False, then_stop
 
     def __getattr__(self, name):  # grid, observe, set_request, ... of the navigator
         return getattr(self.nav, name)
@@ -765,6 +766,9 @@ class RelocLook:
         if self.done and self.shadow.relocalising:  # relocalising: hold still
             self.nav.observe(t, pose, scan, cam_h)
             return NavOut(0.0, 0.0, 0.0, 0.0, "RELOC", False)
+        if self.done and self.then_stop:  # relocalised (or not): the relocalise mode is over
+            self.nav.observe(t, pose, scan, cam_h)
+            return NavOut(0.0, 0.0, 0.0, 0.0, "RELOC", True)
         if self.done:
             return self.nav.step(t, dt, pose, scan, cam_h, a, v, w, v_prev)
         if not self.is_driving():

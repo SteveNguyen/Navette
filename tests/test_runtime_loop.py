@@ -323,7 +323,7 @@ class Run:
         self.out, self.stop_event = tmp_path, threading.Event()
         tmp_path.mkdir(exist_ok=True)
 
-        def make_navigator(odometry):
+        def make_navigator(odometry, behaviour="explore"):
             self.navs.append(FakeNavigator(odometry, **nav_kw))
             return self.navs[-1]
 
@@ -374,7 +374,8 @@ def test_loop_drives_to_the_wall_and_stops(tmp_path):
     steps, cmds, meta = r.end()
     assert r.navs[0].odometry is True and all(n.observed == [] for n in r.navs)
     # logs: the steps.csv columns, one row per step, both navigators
-    assert list(steps[0]) == loop.STEP_COLS + loop.LIVE_COLS + loop.ATT_COLS  # new columns last
+    assert list(steps[0]) == loop.STEP_COLS + loop.LIVE_COLS + loop.ATT_COLS + loop.MODE_COLS  # new columns last
+    assert all(s["mode"] == "explore" for s in steps)  # the run's default mode (no mode chosen with START)
     # the camera's attitude: 20 deg down, no roll; 'up' in the camera frame (x right, y down, z optical axis)
     up = np.radians(20.0)
     for s in steps:

@@ -1,5 +1,5 @@
 """Status page of the robot loop (navette.runtime.loop): START, STOP, a status line and a camera + map
-preview; in a teleop run, a touch joystick. Served by the robot over WiFi, by the CLI (uvicorn on page.port) or
+preview; the mode of the next START (explore, relocalise, teleop); in the teleop mode, a touch joystick. Served by the robot over WiFi, by the CLI (uvicorn on page.port) or
 by the robot's own app server.
 
   GET  /              the page (polls /api/status every poll_period(page.timeout_s), reloads
@@ -8,10 +8,12 @@ by the robot's own app server.
                       state) + loop (Hz, IMU source, behaviour and its state, camera height / pitch, the last
                       step's request v_req / w_req and what the collision monitor allowed of it, v_ok / w_ok).
                       Every call is a heartbeat of the controller's page dead-man.
-  POST /api/start     START: {"ok", "status"}   all three need Content-Type: application/json:
+  POST /api/start     START: {"ok", "status"}; body {"mode": one of /api/status "modes"} (the page's mode
+                      buttons: explore, relocalise, teleop) or {} (the current mode); 400 for a mode not offered.
+                      All three POSTs need Content-Type: application/json:
   POST /api/stop      STOP:  {"ok", "status"}   415 otherwise. The page's STOP button sends it again until
                       /api/status shows STOPPING or IDLE (confirmStop: STOP_RETRY_MS, up to STOP_TRY_MS)
-  POST /api/teleop    {"v": m/s, "w": rad/s}: the operator's request (teleop runs only: 409 otherwise; 400 if v
+  POST /api/teleop    {"v": m/s, "w": rad/s}: the operator's request (teleop mode only: 409 otherwise; 400 if v
                       or w is not a finite number). Also a heartbeat. The navigator holds it for teleop.timeout_s
                       (operator dead-man) and sends it through the collision monitor like any request.
 The page has no authentication. Requiring JSON means another web page open on a phone on the same WiFi cannot
@@ -23,7 +25,7 @@ server does not answer (no CORS middleware: keep it that way). Our own page is s
                       in a window where it zooms (pinch, wheel, + / - buttons) and pans (drag); "fit" shows it
                       whole (also each time it is redrawn, until the operator zooms or pans)
 
-Joystick (teleop runs): one thumb, up = forward, sideways = turn (right = clockwise), scaled to the
+Joystick (shown in the teleop mode): one thumb, up = forward, sideways = turn (right = clockwise), scaled to the
 controller's caps (v_max, w_max of /api/status); sent every JOY_MS while the thumb is down, (0, 0) once on
 release. Shown: what the joystick sends and what the robot is allowed (v_ok, w_ok), "HELD" when the collision
 monitor holds a forward request.
@@ -58,7 +60,12 @@ PAGE = """<!doctype html>
  #slammap { position: absolute; left: 0; top: 0; width: auto; max-width: none; transform-origin: 0 0; }
  #mapbtns { position: absolute; right: 6px; top: 6px; }
  #mapbtns button { width: 2.2em; font-size: 1.2em; padding: 4px 0; margin-left: 4px; background: #444; }
+ /* the mode of the next START */
+ #modes { display: flex; gap: 6px; margin-bottom: 8px; }
+ #modes button { flex: 1; width: auto; font-size: 1.05em; padding: 10px 0; background: #333; color: #bbb; }
+ #modes button.on { background: #2a5a9a; color: #fff; font-weight: bold; }
 </style></head><body>
+<div id="modes"></div>
 <div><button id="start" onclick="startButton()">START</button>
 <button id="stop" onclick="stopButton()">STOP</button></div>
 <div id="stopnote" class="held"></div>
@@ -71,7 +78,6 @@ PAGE = """<!doctype html>
 <!-- the joystick last, at the bottom: the thumb on it then does not hide the camera image above -->
 <div id="teleop"><div id="speeds">...</div><div id="pad"><div id="knob"></div></div></div>
 <script>
-const TELEOP = __TELEOP__;
 async function post(what, body) {
   const r = await fetch('/api/' + what, {method: 'POST', headers: {'Content-Type': 'application/json'},
                                           body: JSON.stringify(body || {})});
@@ -105,10 +111,29 @@ async function stopButton() {
                                __STOP_TRY_MS__, __STOP_RETRY_MS__, () => stopId !== id);
   if (stopId === id) note.textContent = ok ? '' : 'STOP NOT CONFIRMED: press STOP again';
 }
+// the mode of the next START: one button per mode the run offers (/api/status modes); the robot's current one
+// is selected until the operator picks another
+const MODE_NAMES = {explore: 'Explore', relocalise: 'Relocalise', teleop: 'Teleop', forward: 'Forward'};
+let mode = null, modesShown = '';
+function showModes(s) {
+  if (mode === null) mode = s.behaviour;
+  const key = s.modes.join(',') + '|' + mode;
+  if (key === modesShown) return;
+  modesShown = key;
+  const box = document.getElementById('modes');
+  box.innerHTML = '';
+  for (const m of s.modes) {
+    const b = document.createElement('button');
+    b.textContent = MODE_NAMES[m] || m;
+    b.className = m === mode ? 'on' : '';
+    b.onclick = () => { mode = m; showModes(s); };
+    box.appendChild(b);
+  }
+}
 function startButton() {
   stopId++;  // a STOP still retrying is cancelled: START is the operator's newer decision
   document.getElementById('stopnote').textContent = '';
-  post('start');
+  post('start', mode === null ? {} : {mode: mode});
 }
 function fmt(s) {
   const b = s.base;
@@ -116,7 +141,8 @@ function fmt(s) {
     (b.low_battery ? ' LOW BATTERY' : '');
   const notes = [s.notice, b && b.notice].filter(Boolean);
   document.getElementById('notice').textContent = notes.join('\\n');
-  return `${s.dry_run ? 'DRY RUN  ' : ''}${s.state}  ${s.hz} Hz  ${s.nav_state}\\n` +
+  return `${s.dry_run ? 'DRY RUN  ' : ''}${s.state}  ${MODE_NAMES[s.behaviour] || s.behaviour}  ${s.hz} Hz  ` +
+    `${s.nav_state}\\n` +
     `sent v ${s.v.toFixed(2)} w ${s.w.toFixed(2)}  cap ${s.v_max} m/s\\n` +
     `base ${base}\\nIMU ${s.imu}  h ${s.cam_h}  pitch ${s.pitch}\\n` +
     `${s.reason ? 'last: ' + s.reason : ''} ${s.message}`;
@@ -155,8 +181,7 @@ function release(e) {
   clearInterval(timer); timer = null;
   show(); send(true);
 }
-if (TELEOP) {
-  document.getElementById('teleop').style.display = 'block';
+{  // the joystick, shown in the teleop mode (poll)
   pad.addEventListener('pointerdown', (e) => {
     e.preventDefault();
     active = e.pointerId; pad.setPointerCapture(e.pointerId); move(e); send(true);
@@ -234,7 +259,10 @@ async function poll() {
     const s = await (await fetch('/api/status')).json();
     document.getElementById('status').textContent = fmt(s);
     vMax = s.v_max; wMax = s.w_max; last = s;
-    if (TELEOP) show();
+    showModes(s);
+    const teleop = s.behaviour === 'teleop';
+    document.getElementById('teleop').style.display = teleop ? 'block' : 'none';
+    if (teleop) show(); else if (active !== null) release();
   } catch (e) { document.getElementById('status').textContent = 'no connection'; }
   if (n++ % __PREVIEW_EVERY__ === 0) {
     document.getElementById('preview').src = '/api/preview.jpg?' + Date.now();
@@ -260,20 +288,19 @@ def poll_period(timeout_s):
     return min(POLL_S, timeout_s / 4) if timeout_s > 0 else POLL_S
 
 
-def page_html(timeout_s=2.0, preview_s=2.0, teleop=False):
-    """The page for a config's page.timeout_s and page.preview_s; teleop: with the joystick."""
+def page_html(timeout_s=2.0, preview_s=2.0):
+    """The page for a config's page.timeout_s and page.preview_s (the joystick: shown in the teleop mode)."""
     poll_s = poll_period(timeout_s)
     return PAGE.replace("__POLL_MS__", str(round(poll_s * 1000))).replace(
-        "__PREVIEW_EVERY__", str(max(1, round(preview_s / poll_s)))).replace(
-        "__TELEOP__", "true" if teleop else "false").replace("__JOY_MS__", str(JOY_MS)).replace(
+        "__PREVIEW_EVERY__", str(max(1, round(preview_s / poll_s)))).replace("__JOY_MS__", str(JOY_MS)).replace(
         "__STOP_RETRY_MS__", str(STOP_RETRY_MS)).replace("__STOP_TRY_MS__", str(STOP_TRY_MS))
 
 
 def add_routes(app, ctrl, status, timeout_s=2.0, preview_s=2.0, joystick=None):
-    """Page routes on a FastAPI app; ctrl: runtime.controller.Controller, status: runtime.loop.Status;
-    timeout_s, preview_s: the config's page.timeout_s and page.preview_s (the page's poll and preview
-    periods follow them); joystick: the teleop run's runtime.loop.Joystick, None in other runs (no joystick
-    on the page, /api/teleop refused)."""
+    """Page routes on a FastAPI app; ctrl: runtime.controller.Controller, status: runtime.loop.Status (its
+    behaviour: the current START's mode, its modes: what a START may choose); timeout_s, preview_s: the config's
+    page.timeout_s and page.preview_s (the page's poll and preview periods follow them); joystick: the run's
+    runtime.loop.Joystick (/api/teleop sets it in the teleop mode only), None: no teleop at all."""
     from fastapi import Request
     from fastapi.responses import HTMLResponse, JSONResponse, Response
 
@@ -288,8 +315,7 @@ def add_routes(app, ctrl, status, timeout_s=2.0, preview_s=2.0, joystick=None):
     def index():
         # no-store: the page differs between runs (joystick or not, poll period); a phone kept showing an earlier
         # run's page without the joystick until reloaded
-        return HTMLResponse(page_html(timeout_s, preview_s, joystick is not None),
-                            headers={"Cache-Control": "no-store"})
+        return HTMLResponse(page_html(timeout_s, preview_s), headers={"Cache-Control": "no-store"})
 
     @app.get("/api/status")
     def get_status():
@@ -297,9 +323,20 @@ def add_routes(app, ctrl, status, timeout_s=2.0, preview_s=2.0, joystick=None):
         return {**ctrl.snapshot(), **status.snapshot()}
 
     @app.post("/api/start")
-    def start(request: Request):
+    async def start(request: Request):
         if (bad := not_json(request)) is not None:
             return bad
+        try:  # {"mode": one of status.modes}, or {} / no body: the current mode
+            body = await request.json()
+        except ValueError:
+            body = {}
+        mode = body.get("mode") if isinstance(body, dict) else None
+        if mode is not None:
+            if mode not in status.modes:
+                return JSONResponse({"ok": False, "status": f"mode {mode!r} not offered: {status.modes}"},
+                                    status_code=400)
+            if ctrl.state == "IDLE":  # the mode of a START: never changed under a running one
+                status.behaviour = mode
         ok, msg = ctrl.start()
         return {"ok": ok, "status": msg}
 
@@ -314,8 +351,8 @@ def add_routes(app, ctrl, status, timeout_s=2.0, preview_s=2.0, joystick=None):
     async def teleop(request: Request):
         if (bad := not_json(request)) is not None:
             return bad
-        if joystick is None:
-            return JSONResponse({"ok": False, "status": "not a teleop run"}, status_code=409)
+        if joystick is None or status.behaviour != "teleop":
+            return JSONResponse({"ok": False, "status": "not in the teleop mode"}, status_code=409)
         try:
             body = await request.json()
             v, w = body["v"], body["w"]
