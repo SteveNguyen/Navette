@@ -33,7 +33,7 @@ use std::collections::BinaryHeap;
 use std::f64::consts::SQRT_2;
 
 use crate::geometry::{wrap_angle, Point2, Pose2};
-use crate::occupancy_grid::OccupancyGrid;
+use crate::occupancy_grid::{OccupancyGrid, PRIOR_NONE, PRIOR_WALL};
 use crate::params::{self, ParamError};
 
 /// Predecessor of a cell [`dijkstra`] did not reach, and of the start.
@@ -457,6 +457,12 @@ pub const GOAL_AT_M: f64 = 0.15;
 /// Goal mode: a goal cell that is not traversable (too near a wall) moves to the nearest traversable cell within
 /// this distance (m), else it is unreachable.
 const GOAL_SNAP_M: f64 = 0.3;
+/// Goal mode: extra cost per metre of path within `clear` of a prior wall cell (a saved map's wall not seen free
+/// by the scans): crossing a saved wall (~0.4 m of path with the clearance) costs ~8 m of detour.
+const PRIOR_K: f64 = 20.0;
+/// Goal mode, with a prior: extra cost per metre of path where neither the saved map nor the scans have been
+/// (3x a known cell's): the plan keeps to the mapped flat.
+const PRIOR_UNKNOWN_K: f64 = 2.0;
 
 impl FrontierPlanner {
     /// An error if a parameter is invalid ([`FrontierParams::validate`]).
@@ -481,8 +487,8 @@ impl FrontierPlanner {
 
     /// Goal mode: go to `goal` ((x, y) fixed frame, heading rad) instead of exploring; None: explore. The
     /// next plan plans to it: on the whole grid, unknown cells traversable (the live map is empty at a START),
-    /// the grid's prior obstacles (a saved map's walls, [`OccupancyGrid::set_prior`]) as obstacles where the
-    /// scans have not seen the cell. Moving the goal by less than GOAL_AT_M (a refined placement) keeps the
+    /// the grid's prior (a saved map's walls, [`OccupancyGrid::set_prior`]) a cost where the scans have not
+    /// seen the cell free (PRIOR_K). Moving the goal by less than GOAL_AT_M (a refined placement) keeps the
     /// current path until the next plan.
     pub fn set_goal(&mut self, goal: Option<(Point2, f64)>) {
         let moved = match (self.goal, goal) {
@@ -492,7 +498,8 @@ impl FrontierPlanner {
         };
         self.goal = goal;
         if moved {
-            (self.path, self.target, self.done, self.arrived, self.unreachable) = (None, None, false, false, false);
+            (self.path, self.target, self.done, self.arrived, self.unreachable) =
+                (None, None, false, false, false);
         }
     }
 
@@ -618,7 +625,9 @@ impl FrontierPlanner {
                     continue;
                 }
                 // No reachable frontier (d holds the whole search then: no target cell settled it early).
-                if self.look_again_m > 0.0 && self.choose_viewpoint(t, &win, grid, &d, &pred, &cells, &centres) {
+                if self.look_again_m > 0.0
+                    && self.choose_viewpoint(t, &win, grid, &d, &pred, &cells, &centres)
+                {
                     return;
                 }
                 (self.done, self.path, self.target, self.look) = (true, None, None, None);
@@ -709,31 +718,35 @@ impl FrontierPlanner {
         (trav, cost, in_disk)
     }
 
-    /// Goal mode's plan ([`Self::set_goal`]): on the whole grid with its prior obstacles, unknown cells
-    /// traversable; arrived within GOAL_AT_M of the goal; a goal cell too near an obstacle moves to the nearest
-    /// traversable cell within GOAL_SNAP_M; no path (or the goal outside the grid): unreachable.
-    fn plan_goal(&mut self, pose: Pose2, grid: &OccupancyGrid, near: &[f64], near_half: f64, goal: (Point2, f64)) {
+    /// Goal mode's plan ([`Self::set_goal`]): on the whole grid, unknown cells traversable, its prior walls a
+    /// cost; arrived within GOAL_AT_M of the goal; a goal cell too near an obstacle moves to the nearest
+    /// traversable cell within GOAL_SNAP_M; no path (obstacles of this run, or the goal outside the grid):
+    /// unreachable.
+    fn plan_goal(
+        &mut self,
+        pose: Pose2,
+        grid: &OccupancyGrid,
+        near: &[f64],
+        near_half: f64,
+        goal: (Point2, f64),
+    ) {
         let (g, _) = goal;
         self.look = None;
         if distance(g, [pose.x, pose.y]) <= GOAL_AT_M {
-            (self.done, self.arrived, self.unreachable, self.path, self.target) = (true, true, false, None, Some(g));
+            (self.done, self.arrived, self.unreachable, self.path, self.target) =
+                (true, true, false, None, Some(g));
             return;
         }
         self.arrived = false;
         self.target = Some(g);
-        // with the prior; no path with it (a door closed in the saved map is open today, but not seen yet):
-        // without it, the camera will tell. Unreachable only if neither finds a path.
-        for with_prior in [true, false] {
-            let Some(win) = Window::whole(grid, pose, with_prior) else {
-                (self.path, self.target) = (None, None);
-                return;
-            };
-            if let Some(path) = self.path_to_goal(&win, grid, pose, near, near_half, g) {
-                (self.done, self.unreachable, self.path) = (false, false, Some(path));
-                return;
-            }
+        let Some(win) = Window::whole(grid, pose) else {
+            (self.path, self.target) = (None, None);
+            return;
+        };
+        match self.path_to_goal(&win, grid, pose, near, near_half, g) {
+            Some(path) => (self.done, self.unreachable, self.path) = (false, false, Some(path)),
+            None => (self.done, self.unreachable, self.path) = (true, true, None),
         }
-        (self.done, self.unreachable, self.path) = (true, true, None);
     }
 
     /// Goal mode: the path on `win` from the robot to the goal cell (or the nearest traversable cell within
@@ -748,7 +761,29 @@ impl FrontierPlanner {
         g: Point2,
     ) -> Option<Vec<Point2>> {
         let (h, w, res) = (win.h, win.w, grid.params().res);
-        let (trav, cost, _) = self.traversable(win, res, pose, near, near_half, true);
+        let (trav, mut cost, _) = self.traversable(win, res, pose, near, near_half, true);
+        // The prior (a saved map's walls) where the scans have not seen the cell free: a cost, not an obstacle.
+        // Robot 1, 2026-11-28: the saved map, merged from runs that drifted, had walls 0.3-0.5 m thick and
+        // doorways smeared shut; as obstacles they left no path, and the plan without them went straight
+        // through the walls. Costed, the plan crosses as little saved wall as it can (the corridor, then the
+        // thinnest part of a smeared doorway); a door closed in the saved map but open today stays possible.
+        // Where neither the saved map nor the scans have been costs more (PRIOR_UNKNOWN_K): costed walls alone,
+        // the replay of that run went round the whole flat through the unmapped space outside it.
+        let (l, thr, prior) = (grid.log_odds(), grid.params().thr as f32, grid.prior());
+        let wall: Vec<bool> = (0..h * w)
+            .map(|c| prior[c] == PRIOR_WALL && l[c] >= -thr)
+            .collect();
+        if prior.iter().any(|&v| v != PRIOR_NONE) {
+            let d_wall = distance_transform(&wall, h, w);
+            for (c, (cost, d)) in cost.iter_mut().zip(d_wall).enumerate() {
+                if d * res < self.params.clear {
+                    *cost += PRIOR_K; // the robot's body would overlap a saved wall here
+                }
+                if prior[c] == PRIOR_NONE && !win.free[c] && !win.obst[c] {
+                    *cost += PRIOR_UNKNOWN_K;
+                }
+            }
+        }
         let gij = grid.cell(g);
         let target = (gij.iter().all(|&c| c >= 0 && c < grid.n() as i64)).then(|| {
             let gc = gij[0] as usize * w + gij[1] as usize;
@@ -919,10 +954,10 @@ impl Window {
         })
     }
 
-    /// Goal mode: the whole grid (a goal may lie beyond what this START has seen), with `prior` its prior
-    /// obstacles ([`OccupancyGrid::set_prior`]) counting where the scans have not seen the cell free. None
-    /// before the first update or with the robot outside the grid.
-    fn whole(grid: &OccupancyGrid, pose: Pose2, prior: bool) -> Option<Self> {
+    /// Goal mode: the whole grid (a goal may lie beyond what this START has seen); its prior (a saved map's
+    /// walls) is a cost of the plan, not an obstacle ([`FrontierPlanner::path_to_goal`]). None before the
+    /// first update or with the robot outside the grid.
+    fn whole(grid: &OccupancyGrid, pose: Pose2) -> Option<Self> {
         grid.origin()?;
         let n = grid.n();
         let rij = grid.cell([pose.x, pose.y]);
@@ -930,9 +965,6 @@ impl Window {
             return None;
         }
         let (obst, free) = grid.masks(); // blocked cells included
-        let (l, thr, walls) = (grid.log_odds(), grid.params().thr as f32, grid.prior());
-        let obst: Vec<bool> = (0..n * n).map(|c| obst[c] || (prior && walls[c] && l[c] >= -thr)).collect();
-        let free: Vec<bool> = (0..n * n).map(|c| free[c] && !obst[c]).collect();
         Some(Self {
             lo: [0, 0],
             h: n,
@@ -971,7 +1003,9 @@ mod tests {
 
     /// Fixed-frame points of a prior wall along x = x0 for y in [y0, y1].
     fn prior_wall(x0: f64, y0: f64, y1: f64) -> Vec<Point2> {
-        (0..=((y1 - y0) / 0.025) as usize).map(|k| [x0, y0 + k as f64 * 0.025]).collect()
+        (0..=((y1 - y0) / 0.025) as usize)
+            .map(|k| [x0, y0 + k as f64 * 0.025])
+            .collect()
     }
 
     #[test]
@@ -982,16 +1016,24 @@ mod tests {
         assert!(!p.done() && !p.arrived() && !p.unreachable());
         assert!(distance(*path.last().unwrap(), [2.2, 0.0]) < 0.05);
         // through the door: where the path crosses the wall (x = 1), it is in the doorway
-        assert!(path.iter().filter(|q| (q[0] - 1.05).abs() < 0.05).all(|q| q[1].abs() < 0.4));
+        assert!(path
+            .iter()
+            .filter(|q| (q[0] - 1.05).abs() < 0.05)
+            .all(|q| q[1].abs() < 0.4));
     }
 
     #[test]
     fn goal_mode_goes_around_prior_walls_unless_seen_free() {
         let mut g = room(0.8);
         // a saved map's wall at x = 2 from y = -3 to 1.2: the way to (2.5, 0) goes round its end
-        g.set_prior(&prior_wall(2.0, -3.0, 1.2));
+        g.set_prior(&prior_wall(2.0, -3.0, 1.2), &[]);
         let p = goal_plan(&g, [2.5, 0.0]);
-        let crossing: Vec<&Point2> = p.path().unwrap().iter().filter(|q| (q[0] - 2.0).abs() < 0.05).collect();
+        let crossing: Vec<&Point2> = p
+            .path()
+            .unwrap()
+            .iter()
+            .filter(|q| (q[0] - 2.0).abs() < 0.05)
+            .collect();
         assert!(!crossing.is_empty() && crossing.iter().all(|q| q[1] > 1.2));
         // the same wall seen free now (a door open today): straight through
         let n = g.n();
@@ -1004,9 +1046,37 @@ mod tests {
         }
         let prior: Vec<Point2> = prior_wall(2.0, -3.0, 1.2);
         g.set_map([-3.0, -3.0], &l);
-        g.set_prior(&prior);
+        g.set_prior(&prior, &[]);
         let p = goal_plan(&g, [2.5, 0.0]);
         assert!(p.path().unwrap().iter().all(|q| q[1].abs() < 0.6));
+    }
+
+    #[test]
+    fn goal_mode_crosses_a_smeared_saved_map_where_it_is_thinnest() {
+        // Robot 1, 2026-11-28: a saved map merged from drifted runs, its wall a 0.3 m band across the whole
+        // grid (x = 2.0 to 2.3) and its doorway (|y| < 0.4) smeared shut by a thin line of points (x = 2.15):
+        // no gap of 2 x clear anywhere. The plan crosses at the doorway, not straight through the band.
+        let mut g = room(0.8);
+        let mut pts = Vec::new();
+        for k in 0..=12 {
+            let x = 2.0 + k as f64 * 0.025;
+            pts.extend(prior_wall(x, -3.0, -0.4));
+            pts.extend(prior_wall(x, 0.4, 3.0));
+        }
+        pts.extend(prior_wall(2.15, -0.4, 0.4));
+        g.set_prior(&pts, &[]);
+        let p = goal_plan(&g, [2.6, 1.5]);
+        assert!(!p.done() && !p.unreachable());
+        let crossing: Vec<&Point2> = p
+            .path()
+            .unwrap()
+            .iter()
+            .filter(|q| (q[0] - 2.15).abs() < 0.05)
+            .collect();
+        assert!(
+            !crossing.is_empty() && crossing.iter().all(|q| q[1].abs() < 0.45),
+            "{crossing:?}"
+        );
     }
 
     #[test]
@@ -1016,9 +1086,10 @@ mod tests {
         assert!(p.done() && p.arrived() && !p.unreachable() && p.path().is_none());
         let mut box_pts = prior_wall(2.0, -0.5, 0.5);
         box_pts.extend(prior_wall(2.8, -0.5, 0.5));
-        box_pts.extend((0..=32).flat_map(|k| [[2.0 + k as f64 * 0.025, -0.5], [2.0 + k as f64 * 0.025, 0.5]]));
+        box_pts
+            .extend((0..=32).flat_map(|k| [[2.0 + k as f64 * 0.025, -0.5], [2.0 + k as f64 * 0.025, 0.5]]));
         // boxed in by the saved map's walls only (a door closed then, maybe open now): a path all the same
-        g.set_prior(&box_pts);
+        g.set_prior(&box_pts, &[]);
         let p = goal_plan(&g, [2.4, 0.0]);
         assert!(!p.done() && !p.unreachable() && p.path().is_some());
         // boxed in by obstacles of this run (here blocked cells): no path
@@ -1237,7 +1308,10 @@ mod tests {
         assert!(!pl.done() && f[0] > 0.9 && f[1].abs() < 0.2);
         assert!((0.5 - 0.05..=1.2 + 0.05).contains(&distance(f, v)), "{f:?} {v:?}");
         let path = pl.path().unwrap();
-        assert_eq!((g.cell(path[0]), path[path.len() - 1]), (g.cell([far.x, far.y]), v));
+        assert_eq!(
+            (g.cell(path[0]), path[path.len() - 1]),
+            (g.cell([far.x, far.y]), v)
+        );
         // as close to the door's frontier as the camera sees (blind = 0.5 m), not the nearest to the robot
         assert!(distance(f, v) < 0.5 + 0.06, "{f:?} {v:?}");
         // looked from there: no other viewpoint for the same frontier, done

@@ -52,6 +52,10 @@ const FOOTPRINT_RADII: [f64; 3] = [0.0, 0.05, 0.1];
 /// Most cells per side accepted by [`OccupancyGridParams::validate`] (4096^2 cells: 64 MB of log-odds, and
 /// as much of scratch).
 pub const MAX_CELLS: usize = 4096;
+/// Prior cells ([`OccupancyGrid::set_prior`]): not in the saved map, observed by it, one of its walls.
+pub const PRIOR_NONE: u8 = 0;
+pub const PRIOR_SEEN: u8 = 1;
+pub const PRIOR_WALL: u8 = 2;
 
 /// Grid parameters. The defaults are the ones tuned on Reachy Mini.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -176,8 +180,9 @@ pub struct OccupancyGrid {
     obst: Vec<(u32, f32)>,
     /// Blocked cells ([`Self::forbid`]): obstacles whatever the scans say, until [`Self::reset`].
     forbidden: Vec<bool>,
-    /// Prior obstacle cells ([`Self::set_prior`]): a saved map's walls, for planning to a goal only.
-    prior: Vec<bool>,
+    /// Prior cells ([`Self::set_prior`]): a saved map's, PRIOR_NONE / PRIOR_SEEN / PRIOR_WALL, a cost of a goal's
+    /// plan only.
+    prior: Vec<u8>,
 }
 
 impl OccupancyGrid {
@@ -196,30 +201,34 @@ impl OccupancyGrid {
             touched: Vec::new(),
             obst: Vec::new(),
             forbidden: vec![false; n * n],
-            prior: vec![false; n * n],
+            prior: vec![PRIOR_NONE; n * n],
         })
     }
 
-    /// Replace the prior obstacles with the cells holding these fixed-frame points (a saved map's walls, moved
-    /// into this grid's frame). Only the planner's goal mode reads them ([`crate::exploration::frontier`]), and
-    /// only where the scans have not seen the cell yet: what the camera sees now wins (a door open today). The
-    /// collision monitor never sees them. Ignored before the first update; points outside the grid are
-    /// dropped. Returns the number of prior cells.
-    pub fn set_prior(&mut self, points: &[Point2]) -> usize {
-        self.prior.fill(false);
+    /// Replace the prior with a saved map's cells, moved into this grid's frame: `walls` its obstacle points,
+    /// `seen` the centres of the cells it observed (floor or wall). Only the planner's goal mode reads it
+    /// ([`crate::exploration::frontier`]), as costs (not obstacles: a smeared saved map): crossing a wall not
+    /// seen free by the scans, and going where neither the saved map nor the scans have been. The collision
+    /// monitor never sees it. Ignored before the first update; points outside the grid are dropped. Returns
+    /// the number of prior wall cells.
+    pub fn set_prior(&mut self, walls: &[Point2], seen: &[Point2]) -> usize {
+        self.prior.fill(PRIOR_NONE);
         let Some(origin) = self.origin else {
             return 0;
         };
-        for &p in points {
-            if let Some(idx) = index(origin, self.params.res, self.n, p) {
-                self.prior[idx] = true;
+        for (pts, v) in [(seen, PRIOR_SEEN), (walls, PRIOR_WALL)] {
+            for &p in pts {
+                if let Some(idx) = index(origin, self.params.res, self.n, p) {
+                    self.prior[idx] = v;
+                }
             }
         }
-        self.prior.iter().filter(|&&b| b).count()
+        self.prior.iter().filter(|&&b| b == PRIOR_WALL).count()
     }
 
-    /// Prior obstacle cells ([`Self::set_prior`]), row-major like [`Self::log_odds`].
-    pub fn prior(&self) -> &[bool] {
+    /// Prior cells ([`Self::set_prior`]): PRIOR_NONE / PRIOR_SEEN / PRIOR_WALL, row-major like
+    /// [`Self::log_odds`].
+    pub fn prior(&self) -> &[u8] {
         &self.prior
     }
 
@@ -299,7 +308,7 @@ impl OccupancyGrid {
     pub fn reset(&mut self) {
         self.l.fill(0.0);
         self.forbidden.fill(false);
-        self.prior.fill(false);
+        self.prior.fill(PRIOR_NONE);
         self.origin = None;
         self.keyframes.clear();
     }
@@ -951,7 +960,10 @@ mod tests {
         assert!(g.log_odds()[idx] < -(g.params().thr as f32)); // the scans say free ...
         let (obst, free) = g.masks();
         assert!(obst[idx] && !free[idx]); // ... it is an obstacle
-        assert!(g.obstacle_points(HERE, 1.5).iter().any(|p| (p[0] - 0.425).abs() < 1e-9 && p[1].abs() < 0.03));
+        assert!(g
+            .obstacle_points(HERE, 1.5)
+            .iter()
+            .any(|p| (p[0] - 0.425).abs() < 1e-9 && p[1].abs() < 0.03));
         for t in 1..5 {
             update(&mut g, t as f64 * 10.0, HERE, &wall()); // seen free again and again
         }

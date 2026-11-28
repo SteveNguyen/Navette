@@ -316,8 +316,8 @@ impl PyNavigator {
     }
 
     /// Go to (x, y) (fixed frame) and turn to heading theta (rad) instead of exploring ("explore" behaviour):
-    /// planned on the whole grid, unknown cells traversable, the grid's prior obstacles (set_prior) where
-    /// unseen; at the goal the robot turns to theta, then the output is finished (as when there is no path).
+    /// planned on the whole grid, unknown cells traversable, the grid's prior walls (set_prior) a cost where
+    /// not seen free; at the goal the robot turns to theta, then the output is finished (as when there is no path).
     /// Moving it less than 0.15 m (a refined placement) keeps the current path until the next plan.
     fn set_goal(&mut self, x: f64, y: f64, theta: f64) -> PyResult<()> {
         if !(x.is_finite() && y.is_finite() && theta.is_finite()) {

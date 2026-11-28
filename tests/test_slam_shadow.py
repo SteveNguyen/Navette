@@ -124,6 +124,30 @@ def test_the_map_is_saved_at_each_stop_once_and_mapping_goes_on(tmp_path, seq):
     assert n_full <= len(m2.submaps) <= n_full + 2
 
 
+def test_a_stop_save_onto_a_saved_map_leaves_the_live_chunk_intact(tmp_path, seq, monkeypatch):
+    """Robot 1, 2026-11-28: the save at a STOP merged the chunk into the saved map, and the merge renumbered the
+    chunk's own submaps (index 104+ of 21): every later step and picture failed (IndexError)."""
+    cfg = slam_cfg(tmp_path)
+    a = SlamShadow(cfg, "flat", "run1", log=lambda m: None)
+    feed(a, seq)
+    a.save()
+    logs = []
+    b = SlamShadow(cfg, "flat", "run2", log=logs.append)
+    anchor = np.array([1.1, 2.0, 0.0])   # the same frame as the map's (T = 0)
+    b.begin_look(anchor)
+    feed(b, seq, 0, 40)
+    monkeypatch.setattr(places, "relocalise_views",
+                        lambda *a, **k: places.PlaceResult(True, "ok", tuple(anchor), votes=6, cluster=6))
+    assert b.end_look().accepted
+    feed(b, seq, 40, 150)
+    b.chunk.confirmed = True              # merged at the checkpoint (only confirmed chunks are)
+    b.request_checkpoint()
+    assert b.status.startswith("map saved")
+    feed(b, seq, 150)                     # driving on after the save
+    assert not [m for m in logs if "failed" in m], logs
+    assert len(b.chunk.as_map().submaps) > 0
+
+
 def full_look(sh, seq, t0, n_views, full=True):
     """A full look of the explorer: turning in place at the scenario's first pose, one frame per 31 deg (a
     keyframe each: view_deg 30), then one frame of driving on (the look is over)."""

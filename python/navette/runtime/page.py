@@ -62,6 +62,8 @@ PAGE = """<!doctype html>
  #mapbox { display: none; position: relative; overflow: hidden; height: 60vh; margin-top: 8px; background: #222;
            border-radius: 8px; touch-action: none; user-select: none; -webkit-user-select: none; }
  #slammap { position: absolute; left: 0; top: 0; width: auto; max-width: none; transform-origin: 0 0; }
+ /* the goal and the planned path, drawn by the page over the picture (in its pixels, the same transform) */
+ #mapover { position: absolute; left: 0; top: 0; transform-origin: 0 0; pointer-events: none; overflow: visible; }
  #mapbtns { position: absolute; right: 6px; top: 6px; }
  #mapbtns button { width: 2.2em; font-size: 1.2em; padding: 4px 0; margin-left: 4px; background: #444; }
  /* the mode of the next START */
@@ -77,6 +79,9 @@ PAGE = """<!doctype html>
 <div id="status">...</div>
 <img id="preview" alt="no preview yet">
 <div id="mapbox"><img id="slammap" alt="" draggable="false">
+ <svg id="mapover" xmlns="http://www.w3.org/2000/svg"><polyline id="ovpath" fill="none" stroke="#e040e0"
+  stroke-width="2"/><circle id="ovgoal" r="6" fill="none" stroke="#20c020" stroke-width="3" visibility="hidden"/><line
+  id="ovhead" stroke="#20c020" stroke-width="3" visibility="hidden"/></svg>
  <div id="mapbtns"><button id="goalbtn" onclick="armGoal()" style="display: none; width: 3.2em">goal</button><button
   onclick="mapZoom(1.5)">+</button><button onclick="mapZoom(1 / 1.5)">&minus;</button><button
   onclick="mapFit()">fit</button></div></div>
@@ -218,13 +223,37 @@ function goalOf(f, c0, r0, c1, r1) {
   return {x: f.x_max - (r0 - f.top) / f.k, y: f.y_max - c0 / f.k,
           theta: Math.hypot(dc, dr) < 3 ? 0 : Math.atan2(-dc, -dr)};
 }
+// goalOf's inverse: the picture pixel [col, row] of the map point (x, y)
+function picOf(f, x, y) {
+  return [(f.y_max - y) * f.k, f.top + (f.x_max - x) * f.k];
+}
 // END goalOf
 // SLAM map: one finger (or the mouse) pans, two fingers pinch, the wheel zooms; "fit" shows the whole map. The
 // view stays as it is when the picture is redrawn, unless the operator never moved it (then it is fitted again).
 const box = document.getElementById('mapbox'), sm = document.getElementById('slammap');
 let mv = {s: 1, tx: 0, ty: 0}, mapMoved = false;
 const ptrs = new Map();  // pointerId -> {x, y}
-function mapApply() { sm.style.transform = `translate(${mv.tx}px, ${mv.ty}px) scale(${mv.s})`; }
+const ov = document.getElementById('mapover');
+function mapApply() {
+  const t = `translate(${mv.tx}px, ${mv.ty}px) scale(${mv.s})`;
+  sm.style.transform = t; ov.style.transform = t;
+}
+// the goal (circle + heading) and the planned path from the status (map frame), drawn at once: not waiting for
+// the picture, which the SLAM worker redraws (robot 1, 2026-11-28: the goal appeared only after a 3 min map save)
+function drawOverlay(s) {
+  const f = s.slam_frame, g = document.getElementById('ovgoal'), h = document.getElementById('ovhead');
+  ov.setAttribute('width', sm.naturalWidth || 1); ov.setAttribute('height', sm.naturalHeight || 1);
+  const show = f && s.goal;
+  g.setAttribute('visibility', show ? 'visible' : 'hidden'); h.setAttribute('visibility', show ? 'visible' : 'hidden');
+  if (show) {
+    const [c, r] = picOf(f, s.goal[0], s.goal[1]), L = 18;
+    g.setAttribute('cx', c); g.setAttribute('cy', r);
+    h.setAttribute('x1', c); h.setAttribute('y1', r);
+    h.setAttribute('x2', c - L * Math.sin(s.goal[2])); h.setAttribute('y2', r - L * Math.cos(s.goal[2]));
+  }
+  document.getElementById('ovpath').setAttribute('points', f && s.goal_path ?
+    s.goal_path.map((p) => picOf(f, p[0], p[1]).join(',')).join(' ') : '');
+}
 function mapFitScale() {
   const w = sm.naturalWidth, h = sm.naturalHeight;
   return w && h ? Math.min(box.clientWidth / w, box.clientHeight / h) : 1;
@@ -298,6 +327,7 @@ async function poll() {
     vMax = s.v_max; wMax = s.w_max; last = s;
     showModes(s);
     document.getElementById('goalbtn').style.display = s.modes.includes('goto') && s.slam_frame ? '' : 'none';
+    drawOverlay(s);
     const teleop = s.behaviour === 'teleop';
     document.getElementById('teleop').style.display = teleop ? 'block' : 'none';
     if (teleop) show(); else if (active !== null) release();

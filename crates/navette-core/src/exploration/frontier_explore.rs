@@ -598,7 +598,11 @@ mod tests {
         assert!((turned - LOOK360_DEG.to_radians()).abs() < 0.2, "{turned}");
         assert!(fe.goals.planner.done() && fe.goals.planner.look_again().is_none());
         // the full look starts at once (the robot stands on the viewpoint), in one direction throughout
-        let looks: Vec<f64> = states.iter().filter(|s| s.0 == State::Look).map(|s| s.1).collect();
+        let looks: Vec<f64> = states
+            .iter()
+            .filter(|s| s.0 == State::Look)
+            .map(|s| s.1)
+            .collect();
         assert!(states[0].0 == State::Look && looks.iter().all(|w| w * looks[0] > 0.0));
     }
 

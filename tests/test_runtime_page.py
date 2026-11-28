@@ -87,8 +87,9 @@ def test_the_slam_map_zooms_about_the_fingers_and_has_a_fit_button():
 
 GOAL_SCENARIOS = """
 const f = {x_max: 5.0, y_max: 3.0, k: 40.0, top: 40};
-console.log(JSON.stringify({tap: goalOf(f, 80, 120, 81, 120), left: goalOf(f, 80, 120, 40, 120),
-                            down: goalOf(f, 80, 120, 80, 160)}));
+const g = goalOf(f, 80, 120, 81, 120);
+console.log(JSON.stringify({tap: g, left: goalOf(f, 80, 120, 40, 120), down: goalOf(f, 80, 120, 80, 160),
+                            back: picOf(f, g.x, g.y)}));
 """
 
 
@@ -109,6 +110,8 @@ def test_the_goal_from_a_press_and_drag_on_the_slam_map():
     assert (out["tap"]["x"], out["tap"]["y"], out["tap"]["theta"]) == (3.0, 1.0, 0)
     assert out["left"]["theta"] == pytest.approx(math.pi / 2)    # dragged left on the picture: +y
     assert abs(out["down"]["theta"]) == pytest.approx(math.pi)   # dragged down: -x
+    assert out["back"] == pytest.approx([80, 120])               # picOf (the overlay): goalOf's inverse
+    assert 'id="mapover"' in html and "drawOverlay(s)" in html
 
 
 def test_goal_and_the_goto_mode():

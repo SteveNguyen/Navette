@@ -167,11 +167,44 @@ class Chunk:
         return db
 
 
+PRIOR_WALL_FRAC = 0.5  # prior_layers: a wall cell is an obstacle in more than this fraction of the submaps seeing it
+
+
+def prior_layers(submaps, poses, res=CELL_M, wall_frac=PRIOR_WALL_FRAC):
+    """A saved map as a goal's plan prior: (wall cell centres (N, 2), observed cell centres (M, 2)), map frame,
+    on a grid of `res`. Per cell, the submaps that observed it and those with an obstacle point in it (each
+    submap counts once); a wall: an obstacle in more than wall_frac of them. Robot 1, 2026-11-28: the union of
+    the obstacle points of a map merged from runs that drifted made walls 0.3-0.5 m thick and closed every
+    doorway (the floor there seen by every pass through it); by evidence (> 0.5), clean walls, doorways open,
+    6409 -> 1681 cells."""
+    from navette.slam.reloc import map_layers
+
+    obs, hits = [], []
+    for sm, p in zip(submaps, poses):
+        h, o = map_layers([sm], [p])  # (obstacle points, observed cell centres)
+        obs.append(np.unique(np.floor(np.vstack([o, h]) / res).astype(np.int64), axis=0))  # known: seen or hit
+        hits.append(np.unique(np.floor(h / res).astype(np.int64), axis=0))
+    empty = np.zeros((0, 2))
+    if not obs or not sum(len(o) for o in obs):
+        return empty, empty
+    cells, n_obs = np.unique(np.vstack(obs), axis=0, return_counts=True)
+    hit_cells, n_hit = (np.unique(np.vstack(hits), axis=0, return_counts=True) if sum(len(h) for h in hits)
+                        else (np.zeros((0, 2), np.int64), np.zeros(0, np.int64)))
+    # the hit cells are among the observed ones (added above): their observed counts by lookup
+    idx = {tuple(c): k for k, c in enumerate(cells)}
+    frac = n_hit / np.array([n_obs[idx[tuple(c)]] for c in hit_cells]) if len(hit_cells) else np.zeros(0)
+    walls = hit_cells[frac > wall_frac]
+    return (walls + 0.5) * res, (cells + 0.5) * res
+
+
 def merge(a, b):
-    """Two SavedMaps in the same frame -> one (submaps re-indexed, keyframe images appended)."""
+    """Two SavedMaps in the same frame -> one (submaps re-indexed, keyframe images appended). The submaps are
+    copied: b's may be a live chunk's own (a save at a STOP), whose front end indexes its graph by them."""
+    import copy
+
     from navette.slam.places import PlaceDB
 
-    subs = list(a.submaps) + list(b.submaps)
+    subs = [copy.copy(s) for s in list(a.submaps) + list(b.submaps)]
     for k, s in enumerate(subs):
         s.index = k
     db = PlaceDB(a.places.vocab if a.places is not None else b.places.vocab)
@@ -236,7 +269,7 @@ class SlamShadow:
         self.view_jpg = None            # the page's picture (_update_view), redrawn every VIEW_S while mapping
         self.view_frame = None          # how its pixels map to the map frame (SlamView.frame: the page's goal)
         self.goal = None                # the page's goal (x, y, heading; map frame), drawn on the picture
-        self._walls = None              # the saved map's obstacle points (wall_points)
+        self._walls = None              # the saved map's (obstacle points, observed cells) (prior_points)
         self._view, self._view_t, self._view_failed = None, -math.inf, False
         self._q = queue.Queue() if threaded else None
         self._worker = None
@@ -295,14 +328,14 @@ class SlamShadow:
         self.goal = None if goal is None else tuple(float(v) for v in goal)
         self._submit(self._update_view)
 
-    def wall_points(self):
-        """The saved map's obstacle points (N, 2), map frame (empty without a saved map): the prior of a goal's
-        plan (Navigator.set_goal, OccupancyGrid.set_prior). Computed once."""
+    def prior_points(self):
+        """The saved map's (wall cell centres (N, 2), observed cell centres (M, 2)), map frame (empty without a
+        saved map; prior_layers): the prior of a goal's plan (Navigator.set_goal, OccupancyGrid.set_prior).
+        Computed once."""
         if self._walls is None:
-            from navette.slam.reloc import map_layers
-
-            self._walls = (map_layers(self.saved.submaps, np.asarray(self.saved.poses, float).reshape(-1, 3))[0]
-                           if self.saved is not None else np.zeros((0, 2)))
+            empty = np.zeros((0, 2))
+            self._walls = (prior_layers(self.saved.submaps, np.asarray(self.saved.poses, float).reshape(-1, 3))
+                           if self.saved is not None else (empty, empty))
         return self._walls
 
     def close(self, timeout_s=60.0):
