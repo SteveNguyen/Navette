@@ -767,15 +767,19 @@ class SlamShadow:
         if home is not None and home is not self.saved and key != self._written_key:
             home.meta.setdefault("home", self.home)
             if self.xfeat is not None and self.camera is not None and home.places is not None:
-                # the map images' 3D points for the PnP relocalisation (all of them again: merged images add
-                # partners to the old ones). CM4: ~1 min for 1000 images
+                # the 3D points of this run's map images for the PnP relocalisation (partners among all the
+                # images); the saved map's images keep theirs. Robot 1, 2026-11-28: all of them again at every
+                # save, 445 images, 57 s alone on the CM4 and 171 s during a run (the loop's thread and the GIL)
                 import time
 
                 from navette.slam.georeloc import build_landmarks
 
                 t0 = time.monotonic()
-                n = build_landmarks(home.places, self.camera)
-                self.log(f"slam: {n} landmarks in {len(home.places)} images, {time.monotonic() - t0:.0f} s")
+                old = len(self.saved.places) if self.saved is not None and self.saved.places is not None else 0
+                new = range(old, len(home.places))
+                n = build_landmarks(home.places, self.camera, only=new)
+                self.log(f"slam: {n} landmarks in the {len(new)} new images of {len(home.places)}, "
+                         f"{time.monotonic() - t0:.0f} s")
             mapstore.save(self.path, home)
             written.append(self.path)
             self._written_key = key

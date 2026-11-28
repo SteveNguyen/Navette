@@ -61,7 +61,10 @@ class GeoParams:
     lm_max_d: float = 8.0       # depth in both cameras, m
     lm_max_z: float = 2.5       # height above the floor, m
     lm_px: float = 2.0          # reprojection in both images, px
-    lm_min_obs: int = 2         # a landmark: this many triangulations ...
+    # a landmark: this many triangulations ... 1 since each pair is matched once (2026-11-28): 2 counted a pair
+    # matched from both images twice; with 2 and each pair once, 8047 landmarks instead of 70822 on the
+    # benchmark map and 14 right of 52 looks instead of 28; with 1, 79105 and 28 / 0 wrong / 0 false, 0.29 m
+    lm_min_obs: int = 1
     lm_agree: float = 0.05      # ... agreeing within this share of its depth
     # --- PnP (relocalise_pnp). Offline 2026-11-26 (52 afternoon looks, morning map, 640 px XFeat top_k 500): 27
     # right / 0 wrong / 0 false, median 0.31 m 4.8 deg (a common +3.4 deg: the truth's own); snap: 26 / 2 / 0, 0.54 m
@@ -378,46 +381,54 @@ def _project(centre, h, X):
     return np.c_[-lf / f, -d[:, 2] / f], f
 
 
-def build_landmarks(db, camera, p=None, image_width=640):
-    """db.lms of every image with XFeat features and an attitude: each keypoint's 3D point, triangulated with the
-    lm_partners nearest such images (baseline lm_min_b-lm_max_b, turned < lm_max_dh): midpoint of the two rays,
-    kept with parallax >= lm_min_par, depths in (0.2, lm_max_d), height in [-0.05, lm_max_z], reprojection <=
-    lm_px in both; a landmark: >= lm_min_obs such points agreeing within lm_agree of the depth (their median).
-    Offline (999 map images, 640 px, top_k 1000): ~110 per image. Returns the number of landmarks."""
+def build_landmarks(db, camera, p=None, image_width=640, only=None):
+    """db.lms of the images with XFeat features and an attitude (only: of these db indices, the others' kept as
+    they are; None: all): each keypoint's 3D point, triangulated with the lm_partners nearest such images
+    (baseline lm_min_b-lm_max_b, turned < lm_max_dh; among all of them): midpoint of the two rays, kept with
+    parallax >= lm_min_par, depths in (0.2, lm_max_d), height in [-0.05, lm_max_z], reprojection <= lm_px in
+    both; a landmark: >= lm_min_obs such points agreeing within lm_agree of the depth (their median). Each image
+    pair is matched once (two images each among the other's partners counted twice before 2026-11-28).
+    Offline (999 map images, 640 px, top_k 1000): ~110 per image. Returns the number of landmarks built."""
     p = p or GeoParams()
     use = [i for i in range(len(db)) if db.xfs[i] is not None and db.atts[i] is not None]
+    todo = set(use) if only is None else set(use) & set(only)
     f_px = camera.K[0, 0] * image_width / camera.calib_width
     poses = np.array([db.poses[i] for i in use], float).reshape(-1, 3)
     lev = {i: level_points_att(db.xfs[i][0], camera, image_width, db.atts[i]) for i in use}
     ctr = {i: camera_centre(db.poses[i], db.atts[i]) for i in use}
-    tri = {i: [[] for _ in range(len(db.xfs[i][0]))] for i in use}
+    tri = {i: [[] for _ in range(len(db.xfs[i][0]))] for i in todo}
+    pairs = set()  # (i, j), i < j: an image to build and one of its partners
     for a, i in enumerate(use):
+        if i not in todo:
+            continue
         b = np.hypot(*(poses[:, :2] - poses[a, :2]).T)
         dh = np.degrees(np.abs(wrap(poses[:, 2] - poses[a, 2])))
         near = np.flatnonzero((b >= p.lm_min_b) & (b <= p.lm_max_b) & (dh < p.lm_max_dh))
-        for bj in near[np.argsort(b[near])][:p.lm_partners]:
-            j = use[bj]
-            i1, i2 = mutual_matches(db.xfs[i][1], db.xfs[j][1], p.min_cos)
-            if len(i1) < 8:
-                continue
-            d1, d2 = _rays(db.poses[i][2], lev[i][i1]), _rays(db.poses[j][2], lev[j][i2])
-            w = ctr[i] - ctr[j]
-            bb = np.sum(d1 * d2, 1)
-            d, e = np.sum(d1 * w, 1), np.sum(d2 * w, 1)
-            den = np.maximum(1 - bb * bb, 1e-12)  # closest points of the two rays (unit directions)
-            s, t = (bb * e - d) / den, (e - bb * d) / den
-            X = 0.5 * ((ctr[i] + s[:, None] * d1) + (ctr[j] + t[:, None] * d2))
-            p1, f1 = _project(ctr[i], db.poses[i][2], X)
-            p2, f2 = _project(ctr[j], db.poses[j][2], X)
-            err = np.maximum(np.hypot(*(p1 - lev[i][i1]).T), np.hypot(*(p2 - lev[j][i2]).T)) * f_px
-            ok = ((np.degrees(np.arccos(np.clip(bb, -1, 1))) >= p.lm_min_par) & (f1 > 0.2) & (f2 > 0.2)
-                  & (f1 < p.lm_max_d) & (f2 < p.lm_max_d) & (X[:, 2] >= -0.05) & (X[:, 2] <= p.lm_max_z)
-                  & (err <= p.lm_px))
-            for k1, k2, x in zip(i1[ok], i2[ok], X[ok]):
+        pairs.update((min(i, use[bj]), max(i, use[bj])) for bj in near[np.argsort(b[near])][:p.lm_partners])
+    for i, j in sorted(pairs):
+        i1, i2 = mutual_matches(db.xfs[i][1], db.xfs[j][1], p.min_cos)
+        if len(i1) < 8:
+            continue
+        d1, d2 = _rays(db.poses[i][2], lev[i][i1]), _rays(db.poses[j][2], lev[j][i2])
+        w = ctr[i] - ctr[j]
+        bb = np.sum(d1 * d2, 1)
+        d, e = np.sum(d1 * w, 1), np.sum(d2 * w, 1)
+        den = np.maximum(1 - bb * bb, 1e-12)  # closest points of the two rays (unit directions)
+        s, t = (bb * e - d) / den, (e - bb * d) / den
+        X = 0.5 * ((ctr[i] + s[:, None] * d1) + (ctr[j] + t[:, None] * d2))
+        p1, f1 = _project(ctr[i], db.poses[i][2], X)
+        p2, f2 = _project(ctr[j], db.poses[j][2], X)
+        err = np.maximum(np.hypot(*(p1 - lev[i][i1]).T), np.hypot(*(p2 - lev[j][i2]).T)) * f_px
+        ok = ((np.degrees(np.arccos(np.clip(bb, -1, 1))) >= p.lm_min_par) & (f1 > 0.2) & (f2 > 0.2)
+              & (f1 < p.lm_max_d) & (f2 < p.lm_max_d) & (X[:, 2] >= -0.05) & (X[:, 2] <= p.lm_max_z)
+              & (err <= p.lm_px))
+        for k1, k2, x in zip(i1[ok], i2[ok], X[ok]):
+            if i in tri:
                 tri[i][k1].append(x)
+            if j in tri:
                 tri[j][k2].append(x)
     total = 0
-    for i in use:
+    for i in tri:
         lm = np.full((len(db.xfs[i][0]), 3), np.nan, np.float32)
         for k, xs in enumerate(tri[i]):
             if len(xs) < p.lm_min_obs:

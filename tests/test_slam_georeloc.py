@@ -352,6 +352,38 @@ def test_landmarks_are_the_world_points():
     assert len(err) > 20 * len(ref.lms) and np.median(err) < 0.03 and np.percentile(err, 95) < 0.15
 
 
+def test_landmarks_match_each_pair_once_and_only_build_the_new_images(monkeypatch):
+    """Each image pair is matched once; with only=, the other images keep their landmarks (a save builds the
+    run's new images, not the saved map's again: 171 s on robot 1 during a run) and the new ones get theirs,
+    partners among all the images."""
+    pts, desc = room()
+    ref = lm_map(pts, desc, np.random.default_rng(10))
+    calls = []
+    orig = georeloc.mutual_matches
+
+    def counted(d1, d2, min_cos):
+        calls.append((id(d1), id(d2)))
+        return orig(d1, d2, min_cos)
+
+    monkeypatch.setattr(georeloc, "mutual_matches", counted)
+    p = georeloc.GeoParams(lm_max_b=2.2)
+    georeloc.build_landmarks(ref, CAM, p)
+    assert len(calls) == len({tuple(sorted(c)) for c in calls})   # no pair twice
+    full = [lm.copy() for lm in ref.lms]
+    n = len(ref.lms)
+    new = range(n - 3, n)
+    for i in new:
+        ref.lms[i] = None
+    calls.clear()
+    old_lms = [ref.lms[i] for i in range(n - 3)]
+    georeloc.build_landmarks(ref, CAM, p, only=new)
+    assert all(ref.lms[i] is old_lms[i] for i in range(n - 3))     # untouched
+    assert len(calls) < 3 * p.lm_partners + 1                      # only the new images' pairs
+    for i in new:  # the same landmarks as the full build (all of their partners are there)
+        ok = np.isfinite(full[i][:, 0])
+        assert ok.sum() >= 10 and np.allclose(ref.lms[i][ok], full[i][ok], atol=1e-6)
+
+
 @pytest.mark.parametrize("coarse_deg", [0.0, 4.0])
 def test_planar_pnp_recovers_the_camera_with_half_outliers(coarse_deg):
     """Every heading on the 1 deg grid, or the coarse-to-fine search (4 deg, then 1 deg around the best)."""
