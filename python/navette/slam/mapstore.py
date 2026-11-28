@@ -28,6 +28,11 @@ class SavedMap:
     poses: np.ndarray                      # (n, 3) map pose of each submap's anchor
     places: PlaceDB | None = None
     meta: dict = field(default_factory=dict)
+    sub_runs: list | None = None             # per submap: the run that made it ("" unknown: maps before 2026-11-29)
+
+    def runs_of_submaps(self):
+        """sub_runs, or "" for each submap when unknown."""
+        return list(self.sub_runs) if self.sub_runs is not None else [""] * len(self.submaps)
 
 
 def from_frontend(fe, places=None, meta=None):
@@ -44,6 +49,7 @@ def save(path, m):
         format=np.array(FORMAT),
         meta=np.array(json.dumps(m.meta)),
         sub_kind=np.array([s.kind for s in m.submaps]),
+        sub_run=np.array(m.runs_of_submaps(), dtype=str),
         sub_pose=np.asarray(m.poses, float).reshape(-1, 3),
         sub_counts=counts,
         sub_points=np.vstack([s.points for s in m.submaps]) if m.submaps else np.zeros((0, 2)),
@@ -78,4 +84,5 @@ def load(path, vocab=None):
         if int(a["vocab_k"]) != vocab.k:
             raise ValueError(f"{path}: map made with a {int(a['vocab_k'])}-word vocabulary, given {vocab.k}")
         places = PlaceDB.from_arrays(vocab, a)
-    return SavedMap(subs, np.array(a["sub_pose"], float), places, json.loads(str(a["meta"])))
+    runs = [str(r) for r in a["sub_run"]] if "sub_run" in a else None
+    return SavedMap(subs, np.array(a["sub_pose"], float), places, json.loads(str(a["meta"])), runs)

@@ -61,6 +61,17 @@ Base map: 124 submaps (runs of 2026-11-22 with the older relocalisation, and 202
   8122 -> 3890, obstacle cells per voted wall cell 4.57 -> 2.78 (thinner walls), voted walls 1779 -> 1398, seen
   cells -17% (mostly floor smeared outside the walls). The trimmer is the big gain; registration second.
 
+Leave-one-out scan fits (run 22:00's windows against base + run 21:28, stacked vs trimmed): accepted 6 -> 8 of
+26, sigma_xy median 0.175 -> 0.160 m, corrections 0.18 -> 0.14 m, smoother along the run. Trimming does not hurt.
+
+## Implemented (2026-11-29): the trimmer at save
+
+`runtime.slam_shadow.trim`, called by each save (`SlamShadow._trimmed`): a saved submap goes when at least
+TRIM_FRAC (0.7) of its wall points lie within TRIM_WALL_M (0.4 m) of this run's confirmed walls; the previous run's
+submaps are kept (K = 2 runs). Images are all kept. Each submap carries its run (`SavedMap.sub_runs`, saved as
+`sub_run`; "" for maps from before, never protected). The first trimming of a home copies its file to
+`<home>.before-trim.npz`. Next: registration of a run's windows with a pose graph, image trimming (file size).
+
 ## References
 
 - Hess, Kohler, Rapp, Andor, "Real-Time Loop Closure in 2D LIDAR SLAM", ICRA 2016 (Cartographer).

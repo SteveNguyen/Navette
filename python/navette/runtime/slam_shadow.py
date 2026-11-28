@@ -231,7 +231,49 @@ def merge(a, b):
     poses = np.vstack([np.asarray(a.poses, float).reshape(-1, 3), np.asarray(b.poses, float).reshape(-1, 3)])
     meta = dict(a.meta)
     meta["runs"] = list(a.meta.get("runs", [])) + list(b.meta.get("runs", []))
-    return mapstore.SavedMap(subs, poses, db, meta)
+    return mapstore.SavedMap(subs, poses, db, meta, a.runs_of_submaps() + b.runs_of_submaps())
+
+
+TRIM_WALL_M = 0.4     # trim(): a wall point of an old submap is confirmed within this of the new walls
+TRIM_FRAC = 0.7       # ... and the old submap goes when this fraction of its wall points are
+TRIM_DRES = 0.025     # distance grid resolution (m)
+
+
+def trim(old, new_subs, new_poses, protect=()):
+    """The indices of old's submaps to keep when new submaps (map frame poses) are merged in: an old submap goes
+    when at least TRIM_FRAC of its wall (obstacle) points lie within TRIM_WALL_M of the new submaps' walls (its
+    area seen again, its walls confirmed there: Cartographer's overlapping-submaps trimmer, coverage by the newer).
+    Submaps of the runs in `protect` (the previous run) are kept whatever: the last two runs stay, so a single run
+    never replaces the whole map alone. Robot 1, 2026-11-28 (docs/MAP_FUSION.md): two recent runs agreed to 5 cm
+    while the map's older submaps made 0.3-0.5 m thick walls; trimmed, the obstacle cells per wall cell went 4.57
+    -> 2.78 and the scan fits against the map got tighter."""
+    import cv2
+
+    from navette.slam.reloc import map_layers
+
+    walls, _ = map_layers(new_subs, new_poses)
+    runs = old.runs_of_submaps()
+    if not len(walls):
+        return list(range(len(old.submaps)))
+    lo = walls.min(0) - (TRIM_WALL_M + TRIM_DRES)
+    n = np.ceil((walls.max(0) + TRIM_WALL_M + TRIM_DRES - lo) / TRIM_DRES).astype(int) + 1
+    occ = np.full((int(n[0]), int(n[1])), 255, np.uint8)
+    ij = ((walls - lo) / TRIM_DRES).astype(int)
+    occ[ij[:, 0], ij[:, 1]] = 0
+    dist = cv2.distanceTransform(occ, cv2.DIST_L2, 5) * TRIM_DRES  # m to the nearest new wall cell
+    keep = []
+    for k, (sm, p) in enumerate(zip(old.submaps, np.asarray(old.poses, float).reshape(-1, 3))):
+        h, _ = map_layers([sm], [p])
+        if runs[k] in protect or not len(h):
+            keep.append(k)
+            continue
+        q = ((h - lo) / TRIM_DRES).astype(int)
+        inside = (q >= 0).all(1) & (q < np.array(dist.shape)).all(1)  # outside the grid: far from the new walls
+        near = np.zeros(len(h), bool)
+        near[inside] = dist[q[inside, 0], q[inside, 1]] <= TRIM_WALL_M
+        if near.mean() < TRIM_FRAC:
+            keep.append(k)
+    return keep
 
 
 class SlamShadow:
@@ -764,6 +806,7 @@ class SlamShadow:
         meta = {"runs": [self.run]}
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         key = self._merged_key()
+        merged = []  # (chunk index, its map) to merge, confirmed
         for k, c in enumerate(self.chunks):
             if c.frames == 0:
                 continue
@@ -771,7 +814,7 @@ class SlamShadow:
             if not final and not confirmed:
                 continue
             m = c.as_map(c.T if c.T is not None else (0.0, 0.0, 0.0))
-            m.meta = dict(meta)
+            m.meta, m.sub_runs = dict(meta), [self.run] * len(m.submaps)
             if final and self.out_dir:  # inspection: the chunk in its own frame, its T in the meta
                 own = c.as_map((0.0, 0.0, 0.0))
                 own.meta = dict(meta, chunk=k, T=list(c.T) if c.T is not None else None)
@@ -783,6 +826,10 @@ class SlamShadow:
                 mapstore.save(p, m)
                 written.append(p)
                 continue
+            merged.append((k, m))
+        if home is not None and merged:  # the saved map's submaps this run's cover go (trim); its images stay
+            home = self._trimmed(home, merged)
+        for k, m in merged:
             n0 = len(home.places) if home is not None and home.places is not None else 0
             home = m if home is None else merge(home, m)  # (merge appends m's images after home's)
             spans.append((k, n0, len(m.places) if m.places is not None else 0))
@@ -827,6 +874,28 @@ class SlamShadow:
         return written
 
     # --- helpers
+    def _trimmed(self, saved, merged):
+        """The saved map without the submaps this run's (merged: (chunk index, map) at their T) cover (trim); the
+        previous run's kept. The first time a home loses submaps, its file as it was is copied to
+        <home>.before-trim.npz (once: to compare, or go back)."""
+        import shutil
+
+        subs = [s for _, m in merged for s in m.submaps]
+        poses = [p for _, m in merged for p in np.asarray(m.poses, float).reshape(-1, 3)]
+        before = [r for r in saved.meta.get("runs", []) if r != self.run]
+        keep = trim(saved, subs, poses, protect={before[-1]} if before else set())
+        if len(keep) == len(saved.submaps):
+            return saved
+        backup = os.path.join(self.maps_dir, f"{self.home}.before-trim.npz")
+        if os.path.exists(self.path) and not os.path.exists(backup):
+            shutil.copy2(self.path, backup)
+        runs = saved.runs_of_submaps()
+        self.log(f"slam: map trimmed: {len(saved.submaps) - len(keep)} of its {len(saved.submaps)} submaps covered "
+                 f"by this run's {len(subs)}")
+        return mapstore.SavedMap([saved.submaps[k] for k in keep],
+                                 np.asarray(saved.poses, float).reshape(-1, 3)[keep], saved.places,
+                                 dict(saved.meta), [runs[k] for k in keep])
+
     def _after_handling(self):
         """A handling seen (and not cleared): the current chunk ends; the next one's place is unknown."""
         if not self.handling.handled or self.handling.active:

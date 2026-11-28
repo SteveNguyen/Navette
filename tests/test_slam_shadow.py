@@ -124,6 +124,53 @@ def test_the_map_is_saved_at_each_stop_once_and_mapping_goes_on(tmp_path, seq):
     assert n_full <= len(m2.submaps) <= n_full + 2
 
 
+def test_trim_drops_the_old_submaps_whose_walls_the_new_ones_confirm():
+    """docs/MAP_FUSION.md: an old submap goes when most of its walls lie within TRIM_WALL_M of the new submaps'
+    walls (here a copy 0.25 m off: a drifted run); one with walls elsewhere stays, and so does the protected run's."""
+    from navette.slam.frontend import Submap
+
+    def wall(x0, y0, y1, run):
+        pts = np.column_stack([np.full(41, x0), np.linspace(y0, y1, 41)])
+        return Submap(index=0, kind="travel", first=-1, last=-1, anchor_odom=(0.0, 0.0, 0.0), points=pts,
+                      observed=pts - [0.3, 0.0]), run
+
+    old = [wall(1.25, 0, 2, "a"), wall(5.0, 0, 2, "a"), wall(1.2, 0, 2, "b"), wall(1.0, 0.0, 6.0, "a")]
+    saved = mapstore.SavedMap([s for s, _ in old], np.zeros((4, 3)), None, {}, [r for _, r in old])
+    new, _ = wall(1.0, 0, 2, "c")
+    assert slam_shadow.trim(saved, [new], [np.zeros(3)]) == [1, 3]  # the 6 m wall: only a third confirmed
+    assert slam_shadow.trim(saved, [new], [np.zeros(3)], protect={"b"}) == [1, 2, 3]
+    unknown = mapstore.SavedMap(saved.submaps, saved.poses, None, {})  # a map from before: runs unknown
+    assert slam_shadow.trim(unknown, [new], [np.zeros(3)], protect={"b"}) == [1, 3]
+
+
+def test_each_run_trims_the_map_the_previous_one_kept(tmp_path, seq):
+    """Three runs over the same place (T = 0): the second keeps the first's submaps (the previous run is
+    protected), the third drops them (its walls confirm them) and keeps the second's. The file as it was before
+    the first trimming is copied once to <home>.before-trim.npz."""
+    cfg = slam_cfg(tmp_path)
+    path, backup = str(tmp_path / "maps" / "flat.npz"), str(tmp_path / "maps" / "flat.before-trim.npz")
+    counts, logs = [], []
+    for run in ("run1", "run2", "run3"):
+        s = SlamShadow(cfg, "flat", run, log=logs.append)
+        if s.saved is not None:
+            s.chunk.T, s.chunk.confirmed = (0.0, 0.0, 0.0), True  # placed (the scenario's frame)
+        feed(s, seq)
+        s.request_checkpoint()
+        m = mapstore.load(path)
+        counts.append({r: m.sub_runs.count(r) for r in set(m.sub_runs)})
+        if run == "run2":  # run1 protected: nothing trimmed, no backup
+            assert set(counts[1]) == {"run1", "run2"} and counts[1]["run1"] == counts[0]["run1"]
+            assert not os.path.exists(backup)
+        if run == "run3":
+            mtime = os.path.getmtime(backup)
+            s.chunk.T = (0.0, 0.0, 1e-4)  # a refined place: written again, trimmed again, the backup kept
+            s.request_checkpoint()
+            assert os.path.getmtime(backup) == mtime
+    assert set(counts[2]) == {"run2", "run3"} and counts[2]["run2"] == counts[1]["run2"], counts
+    assert os.path.exists(backup) and set(mapstore.load(backup).sub_runs) == {"run1", "run2"}
+    assert any(m.startswith("slam: map trimmed:") for m in logs)
+
+
 def test_a_later_save_builds_only_the_images_since_the_last_one(tmp_path, seq, monkeypatch):
     """Robot 1, 2026-11-28: each STOP rebuilt the landmarks of the run's images from its start (71, 83, 95, ...
     images, 28-44 s each). Now only those since the last save; the others keep theirs, moved with their image when
