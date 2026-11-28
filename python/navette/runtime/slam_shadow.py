@@ -276,6 +276,8 @@ class SlamShadow:
         if threaded:
             self._worker = threading.Thread(target=self._work, daemon=True)
             self._worker.start()
+            if self.saved is not None:  # a goto's prior, ready before its START (1.4 s on the CM4, 124 submaps)
+                self._submit(self.prior_points)
         log(f"slam: {self.status}")
 
     @property
