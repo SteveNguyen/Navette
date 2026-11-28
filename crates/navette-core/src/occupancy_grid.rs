@@ -176,6 +176,8 @@ pub struct OccupancyGrid {
     obst: Vec<(u32, f32)>,
     /// Blocked cells ([`Self::forbid`]): obstacles whatever the scans say, until [`Self::reset`].
     forbidden: Vec<bool>,
+    /// Prior obstacle cells ([`Self::set_prior`]): a saved map's walls, for planning to a goal only.
+    prior: Vec<bool>,
 }
 
 impl OccupancyGrid {
@@ -194,7 +196,31 @@ impl OccupancyGrid {
             touched: Vec::new(),
             obst: Vec::new(),
             forbidden: vec![false; n * n],
+            prior: vec![false; n * n],
         })
+    }
+
+    /// Replace the prior obstacles with the cells holding these fixed-frame points (a saved map's walls, moved
+    /// into this grid's frame). Only the planner's goal mode reads them ([`crate::exploration::frontier`]), and
+    /// only where the scans have not seen the cell yet: what the camera sees now wins (a door open today). The
+    /// collision monitor never sees them. Ignored before the first update; points outside the grid are
+    /// dropped. Returns the number of prior cells.
+    pub fn set_prior(&mut self, points: &[Point2]) -> usize {
+        self.prior.fill(false);
+        let Some(origin) = self.origin else {
+            return 0;
+        };
+        for &p in points {
+            if let Some(idx) = index(origin, self.params.res, self.n, p) {
+                self.prior[idx] = true;
+            }
+        }
+        self.prior.iter().filter(|&&b| b).count()
+    }
+
+    /// Prior obstacle cells ([`Self::set_prior`]), row-major like [`Self::log_odds`].
+    pub fn prior(&self) -> &[bool] {
+        &self.prior
     }
 
     /// Block the cells holding these fixed-frame points: they count as obstacles in [`Self::masks`] and
@@ -273,6 +299,7 @@ impl OccupancyGrid {
     pub fn reset(&mut self) {
         self.l.fill(0.0);
         self.forbidden.fill(false);
+        self.prior.fill(false);
         self.origin = None;
         self.keyframes.clear();
     }

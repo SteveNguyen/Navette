@@ -315,6 +315,29 @@ impl PyNavigator {
         self.inner.full_looks()
     }
 
+    /// Go to (x, y) (fixed frame) and turn to heading theta (rad) instead of exploring ("explore" behaviour):
+    /// planned on the whole grid, unknown cells traversable, the grid's prior obstacles (set_prior) where
+    /// unseen; at the goal the robot turns to theta, then the output is finished (as when there is no path).
+    /// Moving it less than 0.15 m (a refined placement) keeps the current path until the next plan.
+    fn set_goal(&mut self, x: f64, y: f64, theta: f64) -> PyResult<()> {
+        if !(x.is_finite() && y.is_finite() && theta.is_finite()) {
+            return Err(PyValueError::new_err("the goal must be finite"));
+        }
+        self.inner.set_goal(Some(([x, y], theta)));
+        Ok(())
+    }
+
+    /// Explore again (no goal).
+    fn clear_goal(&mut self) {
+        self.inner.set_goal(None);
+    }
+
+    /// "none" (exploring), "going", "arrived" (turning to the heading, or done) or "unreachable".
+    #[getter]
+    fn goal_state(&self) -> &'static str {
+        self.inner.goal_state()
+    }
+
     /// One step -> NavOut. t time (s), dt since the last step; pose (x, y, theta) in the fixed frame; scan:
     /// this frame's Scan; cam_h camera height (m); a, v, w measured base motion (forward acceleration m/s^2,
     /// speed m/s, yaw rate rad/s); v_prev the speed command sent last step.

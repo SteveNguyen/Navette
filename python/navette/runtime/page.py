@@ -9,7 +9,11 @@ by the robot's own app server.
                       step's request v_req / w_req and what the collision monitor allowed of it, v_ok / w_ok).
                       Every call is a heartbeat of the controller's page dead-man.
   POST /api/start     START: {"ok", "status"}; body {"mode": one of /api/status "modes"} (the page's mode
-                      buttons: explore, relocalise, teleop) or {} (the current mode); 400 for a mode not offered.
+                      buttons: explore, relocalise, goto, teleop) or {} (the current mode); 400 for a mode not
+                      offered, or goto without a goal.
+  POST /api/goal      {"x", "y", "theta"}: the goto mode's goal in the saved map's frame (the page: "goal" on the
+                      SLAM map, press where to go and drag toward the heading; goalOf); 409 in a run without
+                      goto, or while a goto runs.
                       All three POSTs need Content-Type: application/json:
   POST /api/stop      STOP:  {"ok", "status"}   415 otherwise. The page's STOP button sends it again until
                       /api/status shows STOPPING or IDLE (confirmStop: STOP_RETRY_MS, up to STOP_TRY_MS)
@@ -73,7 +77,8 @@ PAGE = """<!doctype html>
 <div id="status">...</div>
 <img id="preview" alt="no preview yet">
 <div id="mapbox"><img id="slammap" alt="" draggable="false">
- <div id="mapbtns"><button onclick="mapZoom(1.5)">+</button><button onclick="mapZoom(1 / 1.5)">&minus;</button><button
+ <div id="mapbtns"><button id="goalbtn" onclick="armGoal()" style="display: none; width: 3.2em">goal</button><button
+  onclick="mapZoom(1.5)">+</button><button onclick="mapZoom(1 / 1.5)">&minus;</button><button
   onclick="mapFit()">fit</button></div></div>
 <!-- the joystick last, at the bottom: the thumb on it then does not hide the camera image above -->
 <div id="teleop"><div id="speeds">...</div><div id="pad"><div id="knob"></div></div></div>
@@ -113,7 +118,7 @@ async function stopButton() {
 }
 // the mode of the next START: one button per mode the run offers (/api/status modes); the robot's current one
 // is selected until the operator picks another
-const MODE_NAMES = {explore: 'Explore', relocalise: 'Relocalise', teleop: 'Teleop', forward: 'Forward'};
+const MODE_NAMES = {explore: 'Explore', relocalise: 'Relocalise', goto: 'Goto', teleop: 'Teleop', forward: 'Forward'};
 let mode = null, modesShown = '';
 function showModes(s) {
   if (mode === null) mode = s.behaviour;
@@ -141,8 +146,10 @@ function fmt(s) {
     (b.low_battery ? ' LOW BATTERY' : '');
   const notes = [s.notice, b && b.notice].filter(Boolean);
   document.getElementById('notice').textContent = notes.join('\\n');
+  const goal = s.goal ? `\\ngoal x ${s.goal[0].toFixed(2)} y ${s.goal[1].toFixed(2)}` +
+    (s.behaviour === 'goto' && s.goal_state ? `  ${s.goal_state}` : '') : '';
   return `${s.dry_run ? 'DRY RUN  ' : ''}${s.state}  ${MODE_NAMES[s.behaviour] || s.behaviour}  ${s.hz} Hz  ` +
-    `${s.nav_state}\\n` +
+    `${s.nav_state}${goal}\\n` +
     `sent v ${s.v.toFixed(2)} w ${s.w.toFixed(2)}  cap ${s.v_max} m/s\\n` +
     `base ${base}\\nIMU ${s.imu}  h ${s.cam_h}  pitch ${s.pitch}\\n` +
     `${s.reason ? 'last: ' + s.reason : ''} ${s.message}`;
@@ -202,6 +209,16 @@ function zoomAt(v, k, px, py, sMin, sMax) {
   return {s: s, tx: px - kk * (px - v.tx), ty: py - kk * (py - v.ty)};
 }
 // END zoomAt
+// BEGIN goalOf (tests/test_runtime_page.py runs it with Node)
+// The goal from a press at picture pixel (c0, r0) dragged to (c1, r1) on the SLAM map: x = x_max - (row - top)
+// / k, y = y_max - col / k (slam_view.SlamView.frame); the heading along the drag, (col, row) = (-sin h, -cos h);
+// a drag under 3 px (a tap): heading 0 (x, up the picture).
+function goalOf(f, c0, r0, c1, r1) {
+  const dc = c1 - c0, dr = r1 - r0;
+  return {x: f.x_max - (r0 - f.top) / f.k, y: f.y_max - c0 / f.k,
+          theta: Math.hypot(dc, dr) < 3 ? 0 : Math.atan2(-dc, -dr)};
+}
+// END goalOf
 // SLAM map: one finger (or the mouse) pans, two fingers pinch, the wheel zooms; "fit" shows the whole map. The
 // view stays as it is when the picture is redrawn, unless the operator never moved it (then it is fitted again).
 const box = document.getElementById('mapbox'), sm = document.getElementById('slammap');
@@ -229,9 +246,29 @@ box.addEventListener('wheel', (e) => {
   const r = box.getBoundingClientRect();
   mapZoom(e.deltaY < 0 ? 1.2 : 1 / 1.2, e.clientX - r.left, e.clientY - r.top);
 }, {passive: false});
+// the goal (Goto mode): "goal" arms one press on the map (the position) dragged toward the heading
+let goalArmed = false, goalFrom = null;
+function picPoint(e) {  // the picture pixel under a pointer event
+  const r = box.getBoundingClientRect();
+  return [(e.clientX - r.left - mv.tx) / mv.s, (e.clientY - r.top - mv.ty) / mv.s];
+}
+function armGoal() {
+  goalArmed = !goalArmed;
+  document.getElementById('goalbtn').style.background = goalArmed ? '#2a7a2a' : '#444';
+  if (goalArmed) document.getElementById('status').textContent = 'press on the map where to go, drag toward the heading';
+}
 box.addEventListener('pointerdown', (e) => {
   if (e.target.tagName === 'BUTTON') return;
-  box.setPointerCapture(e.pointerId); ptrs.set(e.pointerId, {x: e.clientX, y: e.clientY});
+  box.setPointerCapture(e.pointerId);
+  if (goalArmed) { goalFrom = picPoint(e); return; }
+  ptrs.set(e.pointerId, {x: e.clientX, y: e.clientY});
+});
+box.addEventListener('pointerup', async (e) => {
+  if (!goalArmed || goalFrom === null || !last || !last.slam_frame) return;
+  const [c1, r1] = picPoint(e), g = goalOf(last.slam_frame, goalFrom[0], goalFrom[1], c1, r1);
+  goalFrom = null; armGoal();
+  mode = 'goto'; modesShown = '';
+  try { await post('goal', g); } catch (err) {}
 });
 box.addEventListener('pointermove', (e) => {
   const p = ptrs.get(e.pointerId);
@@ -260,6 +297,7 @@ async function poll() {
     document.getElementById('status').textContent = fmt(s);
     vMax = s.v_max; wMax = s.w_max; last = s;
     showModes(s);
+    document.getElementById('goalbtn').style.display = s.modes.includes('goto') && s.slam_frame ? '' : 'none';
     const teleop = s.behaviour === 'teleop';
     document.getElementById('teleop').style.display = teleop ? 'block' : 'none';
     if (teleop) show(); else if (active !== null) release();
@@ -335,10 +373,30 @@ def add_routes(app, ctrl, status, timeout_s=2.0, preview_s=2.0, joystick=None):
             if mode not in status.modes:
                 return JSONResponse({"ok": False, "status": f"mode {mode!r} not offered: {status.modes}"},
                                     status_code=400)
+            if mode == "goto" and status.goal is None:
+                return JSONResponse({"ok": False, "status": "set a goal on the map first"}, status_code=400)
             if ctrl.state == "IDLE":  # the mode of a START: never changed under a running one
                 status.behaviour = mode
         ok, msg = ctrl.start()
         return {"ok": ok, "status": msg}
+
+    @app.post("/api/goal")
+    async def goal(request: Request):
+        if (bad := not_json(request)) is not None:
+            return bad
+        try:
+            body = await request.json()
+            g = (body["x"], body["y"], body["theta"])
+        except (ValueError, TypeError, KeyError):
+            return JSONResponse({"ok": False, "status": 'expected {"x", "y", "theta"}'}, status_code=400)
+        if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in g):
+            return JSONResponse({"ok": False, "status": "x, y and theta must be finite numbers"}, status_code=400)
+        if "goto" not in status.modes:
+            return JSONResponse({"ok": False, "status": "no goto in this run (needs [slam])"}, status_code=409)
+        if ctrl.state != "IDLE" and status.behaviour == "goto":  # never moved under a running goto
+            return JSONResponse({"ok": False, "status": "STOP first to change the goal"}, status_code=409)
+        status.goal = tuple(float(v) for v in g)
+        return {"ok": True, "status": f"goal x {g[0]:.2f} y {g[1]:.2f}: START in the Goto mode"}
 
     @app.post("/api/stop")
     def stop(request: Request):

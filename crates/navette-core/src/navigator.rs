@@ -351,6 +351,28 @@ impl Navigator {
         self.explore.full_looks
     }
 
+    /// Go to a pose instead of exploring (the exploration behaviour only): `goal` = ((x, y) fixed frame,
+    /// heading rad), None: explore. The planner plans to it ([`FrontierPlanner::set_goal`]: unknown cells
+    /// traversable, the grid's prior obstacles where unseen); at the goal the robot turns to its heading, then
+    /// the behaviour is Done (finished after DONE_HOLD_S), as it is when there is no path.
+    ///
+    /// [`FrontierPlanner::set_goal`]: crate::exploration::frontier::FrontierPlanner::set_goal
+    pub fn set_goal(&mut self, goal: Option<(Point2, f64)>) {
+        self.explore.goals.planner.set_goal(goal);
+    }
+
+    /// "none" (exploring), "going", "arrived" (position reached: turning to the heading, or done) or
+    /// "unreachable" (no path at the last plan).
+    pub fn goal_state(&self) -> &'static str {
+        let p = &self.explore.goals.planner;
+        match (p.goal(), p.arrived(), p.unreachable()) {
+            (None, _, _) => "none",
+            (_, true, _) => "arrived",
+            (_, _, true) => "unreachable",
+            _ => "going",
+        }
+    }
+
     /// Forget the map and the behaviour's state: the robot was moved by hand, the old poses mean nothing.
     pub fn reset(&mut self) {
         let p = &self.params;

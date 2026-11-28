@@ -52,9 +52,12 @@ ATT_COLS = ["roll_deg", "up_x", "up_y", "up_z"]
 # robot runs: the mode of the step's START (chosen on the page: MODES), after everything else for the same reason
 MODE_COLS = ["mode"]
 # The modes a START can run (the page's choice): explore (relocalise first when the pose is unsure, then explore),
-# relocalise (turn in place, relocalise, stop: needs [slam]), teleop (the operator drives through the collision
+# relocalise (turn in place, relocalise, stop: needs [slam]), goto (relocalise first when the pose is unsure, then
+# go to the page's goal on the saved map: needs [slam]), teleop (the operator drives through the collision
 # monitor). "forward" (a straight request, for tests) only when the run was launched with it.
-MODES = ("explore", "relocalise", "teleop")
+MODES = ("explore", "relocalise", "goto", "teleop")
+SLAM_MODES = ("relocalise", "goto")
+GOTO_PRIOR_M, GOTO_PRIOR_DEG = 0.05, 1.0  # goto: the prior walls are moved again when the placement moves this much
 STOP_WAIT_S = 4.0  # at exit: time given to the command thread to finish the stop (park)
 # A camera that saves every frame (camera.pause_saving exists) stops saving after this long IDLE, and saves again
 # from the next START. Robot 1, 2026-11-27: the Wi-Fi was lost, Navette stayed IDLE for an hour and its frames
@@ -168,11 +171,15 @@ class Status:
         self.behaviour, self.v_req, self.w_req, self.v_ok, self.w_ok = behaviour, 0.0, 0.0, 0.0, 0.0
         self.modes = list(modes) or ([behaviour] if behaviour else [])  # what the page may choose for a START
         self.slam_map = None  # the SLAM shadow's picture (JPEG bytes; slam_view), or None
+        self.slam_frame = None  # its pixels -> map frame (SlamView.frame), for the page's goal
+        self.goal = None        # the page's goal (x, y, heading; the saved map's frame), for the goto mode
+        self.goal_state = ""    # goto: the navigator's goal_state
 
     def snapshot(self):
         return {"hz": round(self.hz, 1), "frames": self.frames, "imu": self.imu, "nav_state": self.nav_state,
                 "cam_h": self.cam_h, "pitch": self.pitch, "message": self.message, "behaviour": self.behaviour,
-                "modes": self.modes,
+                "modes": self.modes, "slam_frame": self.slam_frame,
+                "goal": list(self.goal) if self.goal is not None else None, "goal_state": self.goal_state,
                 "v_req": round(self.v_req, 3), "w_req": round(self.w_req, 3), "v_ok": round(self.v_ok, 3),
                 "w_ok": round(self.w_ok, 3), "slam_map": self.slam_map is not None}
 
@@ -258,15 +265,52 @@ def default_navigator(cfg, behaviour, forward_v):
 
 
 def run_modes(behaviour, slam):
-    """The modes the page offers in a run launched with behaviour: MODES (relocalise only with a SLAM shadow),
-    the launch behaviour first (the default choice)."""
-    modes = [m for m in MODES if m != "relocalise" or slam is not None]
+    """The modes the page offers in a run launched with behaviour: MODES (relocalise and goto only with a SLAM
+    shadow), the launch behaviour first (the default choice)."""
+    modes = [m for m in MODES if m not in SLAM_MODES or slam is not None]
     return [behaviour] + [m for m in modes if m != behaviour]
 
 
 def nav_behaviour(mode):
-    """The navette.Navigator behaviour of a mode (relocalise: an explorer's, wrapped by RelocLook)."""
-    return "explore" if mode == "relocalise" else mode
+    """The navette.Navigator behaviour of a mode (relocalise: an explorer's, wrapped by RelocLook; goto: an
+    explorer's with a goal, Navigator.set_goal)."""
+    return "explore" if mode in SLAM_MODES else mode
+
+
+class Goto:
+    """The goto mode of one START: the page's goal (map frame) given to the navigator in its odometry frame
+    through the current chunk's placement T (map <- odom; refined as the run goes, SlamShadow), and the saved
+    map's walls as the grid's prior (moved again when T moves GOTO_PRIOR_M / GOTO_PRIOR_DEG). Without a placement
+    once the START's relocalisation is over: why (the runtime stops)."""
+
+    def __init__(self, goal, slam, log):
+        self.goal, self.slam, self.log = np.asarray(goal, float), slam, log
+        self.prior_T, self.state = None, ""
+
+    def update(self, nav, relocalising):
+        """Before a navigator step. Returns None, or the reason to stop."""
+        from navette.slam.metrics import compose, inverse
+
+        T = self.slam.chunk.T
+        if T is None:
+            return None if relocalising else "goto: the robot's place in the saved map is unknown"
+        T = np.asarray(T, float)
+        Tinv = inverse(T[None])
+        g = compose(Tinv, self.goal[None])[0]
+        nav.set_goal(float(g[0]), float(g[1]), float(g[2]))
+        moved = self.prior_T is None or math.hypot(*(T[:2] - self.prior_T[:2])) > GOTO_PRIOR_M or \
+            abs(math.degrees(math.remainder(T[2] - self.prior_T[2], 2 * math.pi))) > GOTO_PRIOR_DEG
+        walls = self.slam.wall_points()
+        if moved and nav.grid is not None and nav.grid.x0 is not None:
+            pts = compose(np.broadcast_to(Tinv, (len(walls), 3)), np.column_stack([walls, np.zeros(len(walls))]))
+            n = nav.grid.set_prior(np.ascontiguousarray(pts[:, :2]) if len(walls) else np.zeros((0, 2)))
+            self.prior_T = T
+            self.log(f"goto: goal x {g[0]:.2f} y {g[1]:.2f} (odometry), {n} prior wall cells")
+        state = nav.goal_state
+        if state != self.state:
+            self.state = state
+            self.log(f"goto: {state}")
+        return None
 
 
 def default_up_filter(g):
@@ -359,6 +403,7 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
         odometry = base is not None and not dry_run
         mode = status.behaviour
         nav, nav_run, motion = make_navigator(odometry, nav_behaviour(mode)), ctrl.run, BaseMotion()
+        reloc_look, goto = None, None  # the current START's relocalisation turn (RelocLook) and goto (Goto)
         live = None
         if slam is not None and cfg.slam.live and odometry:  # the navigator follows the loop closures
             from navette.runtime.slam_live import SlamLive
@@ -437,11 +482,13 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
                 # turn in place and relocalise first: always in the relocalise mode (then stop), when the pose is
                 # unsure when exploring; never in teleop (the operator drives; a placeless chunk retries while
                 # driving)
+                reloc_look = None
                 if slam is not None and (mode == "relocalise" or (mode != "teleop" and slam.needs_reloc())):
                     from navette.runtime.slam_shadow import RelocLook
 
-                    nav = RelocLook(nav, slam, cfg, lambda: ctrl.state == ctl.DRIVING, log,
-                                    then_stop=mode == "relocalise")
+                    nav = reloc_look = RelocLook(nav, slam, cfg, lambda: ctrl.state == ctl.DRIVING, log,
+                                                 then_stop=mode == "relocalise")
+                goto = Goto(status.goal, slam, log) if mode == "goto" else None
             if glance_pending:
                 # hold until the base is ready (STARTING -> DRIVING: a stand-up moves the camera a lot), then glance
                 if ctrl.state == ctl.DRIVING and glance.begin(t, pose, force=True):
@@ -484,6 +531,13 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
             req = joystick.get() if mode == "teleop" else None
             if req is not None:  # teleop: the operator's last request, aged by the navigator
                 nav.set_request(*req)
+            if goto is not None and ctrl.state == ctl.DRIVING:  # the goal in this navigator's frame
+                relocalising = reloc_look is not None and (not reloc_look.done or slam.relocalising)
+                why = goto.update(nav, relocalising)
+                status.goal_state = goto.state
+                if why:
+                    log(why)
+                    ctrl.stop(why)
             # a step the base cannot climb (runtime.pitch_check): block the strip ahead before this step
             if pitch_check.update(t, pitch_down_deg(up_c), ctrl.state == ctl.DRIVING):
                 grid = nav.grid  # (a test double may have none)
@@ -526,6 +580,9 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
                 + (f" | {live.status}" if live is not None else "")
             if slam is not None:
                 status.slam_map = slam.view_jpg  # drawn by the shadow's worker (a reference: no copy)
+                status.slam_frame = slam.view_frame
+                if slam.goal != status.goal:  # the page's goal: drawn on the picture
+                    slam.set_goal(status.goal)
             preview_ms = 0.0
             if preview is not None and frame.image is not None and t - t_preview > cfg.page.preview_s:
                 t_preview = t

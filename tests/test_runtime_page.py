@@ -1,5 +1,6 @@
 """Status page endpoints (navette.runtime.page); skipped where fastapi / httpx are not installed."""
 import json
+import math
 import time
 
 import pytest
@@ -82,6 +83,53 @@ def test_the_slam_map_zooms_about_the_fingers_and_has_a_fit_button():
     r = subprocess.run(["node", "-e", js + ZOOM_SCENARIOS], capture_output=True, text=True, timeout=30)
     out = json.loads(r.stdout)
     assert out["after"] == pytest.approx(out["before"]) and out["s"] == pytest.approx(3.0) and out["capped"] == 12
+
+
+GOAL_SCENARIOS = """
+const f = {x_max: 5.0, y_max: 3.0, k: 40.0, top: 40};
+console.log(JSON.stringify({tap: goalOf(f, 80, 120, 81, 120), left: goalOf(f, 80, 120, 40, 120),
+                            down: goalOf(f, 80, 120, 80, 160)}));
+"""
+
+
+def test_the_goal_from_a_press_and_drag_on_the_slam_map():
+    """goalOf (Node): the picture pixel -> the map frame as slam_view draws it (x up, y left), the heading along
+    the drag."""
+    import shutil
+    import subprocess
+
+    html = page.page_html(2.0, 2.0)
+    assert 'id="goalbtn"' in html
+    if shutil.which("node") is None:
+        pytest.skip("no node")
+    js = html[html.index("// BEGIN goalOf"):html.index("// END goalOf")]
+    out = json.loads(subprocess.run(["node", "-e", js + GOAL_SCENARIOS], capture_output=True, text=True,
+                                    timeout=30).stdout)
+    # pixel (col 80, row 120): x = 5 - 80 / 40 = 3, y = 3 - 80 / 40 = 1
+    assert (out["tap"]["x"], out["tap"]["y"], out["tap"]["theta"]) == (3.0, 1.0, 0)
+    assert out["left"]["theta"] == pytest.approx(math.pi / 2)    # dragged left on the picture: +y
+    assert abs(out["down"]["theta"]) == pytest.approx(math.pi)   # dragged down: -x
+
+
+def test_goal_and_the_goto_mode():
+    ctrl = lr.Controller(None, 0.15, 0.5, dry_run=True, log=lambda m: None)
+    status = Status("explore", ["explore", "relocalise", "goto", "teleop"])
+    app = page.new_app()
+    page.add_routes(app, ctrl, status, joystick=Joystick())
+    c = TestClient(app)
+    r = c.post("/api/start", json={"mode": "goto"})
+    assert r.status_code == 400 and "goal" in r.json()["status"] and ctrl.state == "IDLE"
+    for bad in ({"x": 1.0, "y": 2.0}, {"x": "1", "y": 2.0, "theta": 0.0}, {"x": float("nan"), "y": 0, "theta": 0}):
+        r = c.post("/api/goal", content=json.dumps(bad), headers={"Content-Type": "application/json"})
+        assert r.status_code == 400 and status.goal is None
+    assert c.post("/api/goal", json={"x": 1.5, "y": -0.5, "theta": 1.0}).json()["ok"]
+    assert status.goal == (1.5, -0.5, 1.0) and c.get("/api/status").json()["goal"] == [1.5, -0.5, 1.0]
+    assert c.post("/api/start", json={"mode": "goto"}).json()["ok"] and status.behaviour == "goto"
+    assert c.post("/api/goal", json={"x": 0, "y": 0, "theta": 0}).status_code == 409  # not under a running goto
+    app2 = page.new_app()
+    page.add_routes(app2, lr.Controller(None, 0.15, 0.5, dry_run=True, log=lambda m: None), Status("explore"))
+    c2 = TestClient(app2)
+    assert c2.post("/api/goal", json={"x": 0, "y": 0, "theta": 0}).status_code == 409  # no goto without [slam]
 
 
 def test_start_stop():

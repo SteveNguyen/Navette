@@ -677,7 +677,7 @@ def test_the_relocalise_mode_turns_relocalises_and_stops(tmp_path):
         assert time.monotonic() < t_end, logs
         time.sleep(0.01)
     c = TestClient(app)
-    assert c.get("/api/status").json()["modes"] == ["explore", "relocalise", "teleop"]
+    assert c.get("/api/status").json()["modes"] == ["explore", "relocalise", "goto", "teleop"]
     assert c.post("/api/start", json={"mode": "relocalise"}).json()["ok"]
     t_end = time.monotonic() + 20
     while not (ctrls[0].state == ctl.IDLE and ctrls[0].reason):

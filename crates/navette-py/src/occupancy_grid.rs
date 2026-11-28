@@ -291,6 +291,14 @@ impl PyOccupancyGrid {
         Ok(self.inner.forbid(&pts))
     }
 
+    /// Replace the prior obstacles by the cells holding the fixed-frame points xy (N, 2): a saved map's walls
+    /// moved into this grid's frame, for a goal's plan only (Navigator.set_goal), where the scans have not seen
+    /// the cell. Ignored before the first update. Returns the number of prior cells.
+    fn set_prior(&mut self, xy: PyReadonlyArray2<'_, f64>) -> PyResult<usize> {
+        let pts: Vec<Point2> = rows(&xy, "xy")?;
+        Ok(self.inner.set_prior(&pts))
+    }
+
     /// Blocked cells (forbid), boolean (n, n).
     #[getter]
     fn forbidden<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<bool>>> {

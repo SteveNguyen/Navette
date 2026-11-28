@@ -57,6 +57,8 @@ struct FullLook {
 
 /// Look again: the robot is at its viewpoint within this distance (m) of it.
 const LOOK_AGAIN_AT_M: f64 = 0.2;
+/// Goal mode: at the goal, the robot turns in place until its heading is within this (deg) of the goal's.
+const GOAL_HEADING_DEG: f64 = 10.0;
 
 /// The sum of `a` in numpy's order (pairwise, 8 partial sums per block of at most 128 values): sums that
 /// are compared must round the same way.
@@ -331,7 +333,8 @@ impl FrontierExplore {
                 && self.driven >= p.look360_m
                 && self.controller.state == State::Drive
                 && self.goals.recover.is_none()
-                && !self.goals.planner.done();
+                && !self.goals.planner.done()
+                && self.goals.planner.goal().is_none(); // going to a goal: no stops on the way
             if !start {
                 return None;
             }
@@ -430,6 +433,16 @@ impl FrontierExplore {
             return cmd;
         }
         let c = &mut self.controller;
+        if let (Some((_, heading)), true) = (self.goals.planner.goal(), self.goals.planner.done()) {
+            // goal mode: arrived -> turn in place to the goal's heading, then Done; unreachable -> Done
+            let err = wrap_angle(heading - pose.theta);
+            if self.goals.planner.arrived() && err.abs() > GOAL_HEADING_DEG.to_radians() {
+                c.state = State::Spin;
+                return (0.0, spin_rate(&c.params, err.abs()).copysign(err));
+            }
+            c.state = State::Done;
+            return (0.0, 0.0);
+        }
         if self.goals.planner.done() && self.goals.recover.is_none() {
             // Turn once on the spot before giving up. Not during a recovery turn: the two turned opposite
             // ways as the planner flipped between done and a path; the recovery turn finishes first, then
@@ -511,6 +524,29 @@ mod tests {
         b[0] = 1e16;
         assert_eq!(numpy_sum(&b), 1e16 + 14.0);
         assert_eq!(numpy_sum(&[1e16, 1.0, 1.0, 1.0, 1.0]), 1e16); // fewer than 8: a running sum
+    }
+
+    #[test]
+    fn at_the_goal_it_turns_to_the_goal_heading_then_is_done() {
+        let g = room(0.8);
+        let mut fe = explore();
+        fe.goals.planner.set_goal(Some(([0.05, 0.0], FRAC_PI_2))); // here, facing +y
+        let mut pose = HERE;
+        let mut states = Vec::new();
+        for k in 0..60 {
+            let (v, w) = fe.step(k as f64 * 0.1, pose, None, &g, 0.0, 0.0, None);
+            assert_eq!(v, 0.0); // in place
+            pose.theta += w * 0.1;
+            states.push(fe.state());
+        }
+        assert_eq!(states[0], State::Spin);
+        assert_eq!(fe.state(), State::Done);
+        assert!((pose.theta - FRAC_PI_2).abs() < GOAL_HEADING_DEG.to_radians());
+        // no path to the goal: done at once, no look-around
+        let mut fe = explore();
+        fe.goals.planner.set_goal(Some(([9.0, 0.0], 0.0)));
+        assert_eq!(fe.step(0.0, HERE, None, &g, 0.0, 0.0, None), (0.0, 0.0));
+        assert_eq!(fe.state(), State::Done);
     }
 
     #[test]

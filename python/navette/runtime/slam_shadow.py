@@ -234,6 +234,9 @@ class SlamShadow:
         self._written_key = ()           # _merged_key() of the last home map written: () = only the saved one
         self.correction = None           # [slam] live: the current chunk's corrections (runtime.slam_live)
         self.view_jpg = None            # the page's picture (_update_view), redrawn every VIEW_S while mapping
+        self.view_frame = None          # how its pixels map to the map frame (SlamView.frame: the page's goal)
+        self.goal = None                # the page's goal (x, y, heading; map frame), drawn on the picture
+        self._walls = None              # the saved map's obstacle points (wall_points)
         self._view, self._view_t, self._view_failed = None, -math.inf, False
         self._q = queue.Queue() if threaded else None
         self._worker = None
@@ -286,6 +289,21 @@ class SlamShadow:
         """End the look and relocalise (in the worker if threaded); relocalising is True until it is done."""
         self.relocalising = True
         self._submit(self.end_look)
+
+    def set_goal(self, goal):
+        """The page's goal (x, y, heading; map frame) or None: drawn on the picture (redrawn now, even idle)."""
+        self.goal = None if goal is None else tuple(float(v) for v in goal)
+        self._submit(self._update_view)
+
+    def wall_points(self):
+        """The saved map's obstacle points (N, 2), map frame (empty without a saved map): the prior of a goal's
+        plan (Navigator.set_goal, OccupancyGrid.set_prior). Computed once."""
+        if self._walls is None:
+            from navette.slam.reloc import map_layers
+
+            self._walls = (map_layers(self.saved.submaps, np.asarray(self.saved.poses, float).reshape(-1, 3))[0]
+                           if self.saved is not None else np.zeros((0, 2)))
+        return self._walls
 
     def close(self, timeout_s=60.0):
         """Let the worker finish its queue, then stop it (and the relocalisation process)."""
@@ -405,7 +423,8 @@ class SlamShadow:
                 self._view = SlamView(mp)
             c = self.chunk
             if c.T is None or c.last_odom is None:
-                img = self._view.draw(line1=self.status, line2="grey: saved map (this stretch not placed yet)")
+                img = self._view.draw(line1=self.status, line2="grey: saved map (this stretch not placed yet)",
+                                      goal=self.goal)
             else:
                 T = np.asarray(c.T, float)
                 m = mapstore.from_frontend(c.fe)
@@ -413,7 +432,9 @@ class SlamShadow:
                     if len(m.submaps) else None
                 robot = compose(T[None], np.asarray(c.last_odom, float)[None])[0]
                 how = "scan-confirmed" if c.confirmed else "images only, ~0.3 m"
-                img = self._view.draw(pts, robot, self.status, f"grey: saved map  orange: here ({how})")
+                img = self._view.draw(pts, robot, self.status, f"grey: saved map  orange: here ({how})",
+                                      goal=self.goal)
+            self.view_frame = self._view.frame()
             self.view_jpg = jpeg(img) or self.view_jpg
         except Exception as e:  # the picture must never stop the mapping
             if not self._view_failed:

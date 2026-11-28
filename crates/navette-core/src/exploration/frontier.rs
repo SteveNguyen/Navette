@@ -443,7 +443,20 @@ pub struct FrontierPlanner {
     /// Viewpoints already used (looked from, or given up): frontier cells within look_again_m + blind of one
     /// get no new viewpoint (its full look saw them), so the looks end.
     looked: Vec<Point2>,
+    /// Goal mode ([`Self::set_goal`]): a fixed-frame position and heading (rad) to go to instead of the
+    /// frontiers.
+    goal: Option<(Point2, f64)>,
+    /// Goal mode: the last plan found the robot at the goal (within GOAL_AT_M),
+    arrived: bool,
+    /// or no path to it.
+    unreachable: bool,
 }
+
+/// Goal mode: the robot is at the goal within this distance (m).
+pub const GOAL_AT_M: f64 = 0.15;
+/// Goal mode: a goal cell that is not traversable (too near a wall) moves to the nearest traversable cell within
+/// this distance (m), else it is unreachable.
+const GOAL_SNAP_M: f64 = 0.3;
 
 impl FrontierPlanner {
     /// An error if a parameter is invalid ([`FrontierParams::validate`]).
@@ -460,7 +473,41 @@ impl FrontierPlanner {
             look_again_m: 0.0,
             look: None,
             looked: Vec::new(),
+            goal: None,
+            arrived: false,
+            unreachable: false,
         })
+    }
+
+    /// Goal mode: go to `goal` ((x, y) fixed frame, heading rad) instead of exploring; None: explore. The
+    /// next plan plans to it: on the whole grid, unknown cells traversable (the live map is empty at a START),
+    /// the grid's prior obstacles (a saved map's walls, [`OccupancyGrid::set_prior`]) as obstacles where the
+    /// scans have not seen the cell. Moving the goal by less than GOAL_AT_M (a refined placement) keeps the
+    /// current path until the next plan.
+    pub fn set_goal(&mut self, goal: Option<(Point2, f64)>) {
+        let moved = match (self.goal, goal) {
+            (Some((a, _)), Some((b, _))) => distance(a, b) >= GOAL_AT_M,
+            (None, None) => false,
+            _ => true,
+        };
+        self.goal = goal;
+        if moved {
+            (self.path, self.target, self.done, self.arrived, self.unreachable) = (None, None, false, false, false);
+        }
+    }
+
+    pub fn goal(&self) -> Option<(Point2, f64)> {
+        self.goal
+    }
+
+    /// Goal mode: the robot is at the goal (position; the heading is the behaviour's).
+    pub fn arrived(&self) -> bool {
+        self.arrived
+    }
+
+    /// Goal mode: no path to the goal.
+    pub fn unreachable(&self) -> bool {
+        self.unreachable
     }
 
     /// Look again: the frontier point the current target (a viewpoint) looks at, or None.
@@ -518,49 +565,17 @@ impl FrontierPlanner {
     /// stored guess would never clear.
     /// Nothing known yet, or the robot outside the grid: no path, no target.
     pub fn plan(&mut self, t: f64, pose: Pose2, grid: &OccupancyGrid, near: &[f64], near_half: f64) {
+        if let Some(goal) = self.goal {
+            self.plan_goal(pose, grid, near, near_half, goal);
+            return;
+        }
         let p = self.params;
         let Some(win) = Window::new(grid, pose) else {
             (self.path, self.target) = (None, None);
             return;
         };
         let (h, w, res) = (win.h, win.w, grid.params().res);
-        let (r0i, r0j) = (win.robot[0] as f64, win.robot[1] as f64);
-        // Only the cells within `reach` cells of the robot's (along i and along j) can be in the blind disk
-        // or within `clear` of the robot: the distance to the robot is not computed elsewhere.
-        let reach = (p.blind.max(p.clear) / res).ceil() + 1.0;
-        let d_robot = |c: usize| {
-            let (di, dj) = ((c / w) as f64 - r0i, (c % w) as f64 - r0j);
-            (di.abs() <= reach && dj.abs() <= reach).then(|| (di.hypot(dj) * res, di, dj))
-        };
-
-        let dist: Vec<f64> = distance_transform(&win.obst, h, w)
-            .into_iter()
-            .map(|d| d * res)
-            .collect();
-        let mut in_disk = vec![false; h * w]; // within `blind` of the robot
-        let mut trav = vec![false; h * w];
-        for c in 0..h * w {
-            let (mut blind, mut at_robot) = (false, false);
-            if let Some((d, di, dj)) = d_robot(c) {
-                in_disk[c] = d < p.blind;
-                at_robot = d < p.clear;
-                // The blind disk is assumed free because the camera never sees it, but where an obstacle
-                // fills the image bottom, it IS in the blind disk: the collision monitor places it at the
-                // clearance radius and holds the robot, so a path leaving that way stalls. Those sectors are
-                // dropped from the blind disk, widened on each side by the angle the clearance subtends at
-                // each distance.
-                blind = in_disk[c] && {
-                    let rel = dj.atan2(di) - pose.theta;
-                    let half = near_half + p.clear.atan2(d.max(res));
-                    !near.iter().any(|&b| wrap_angle(rel - b).abs() < half)
-                };
-            }
-            trav[c] = ((win.free[c] || blind) && dist[c] >= p.clear) || (at_robot && !win.obst[c]);
-        }
-        let cost: Vec<f64> = dist
-            .iter()
-            .map(|&d| 1.0 + p.soft_k * (1.0 - (d - p.clear) / p.soft_m).clamp(0.0, 1.0))
-            .collect();
+        let (trav, cost, in_disk) = self.traversable(&win, res, pose, near, near_half, false);
         let min_cells = ((p.min_frontier_m / res).round_ties_even() as usize).max(1);
         let min_unknown = (p.min_unknown_m2 / (res * res)).round_ties_even() as usize;
         let cells: Vec<usize> = frontier_cells(&win.obst, &win.free, h, w, min_cells, min_unknown)
@@ -635,6 +650,130 @@ impl FrontierPlanner {
         };
         self.target = Some(centres[k]);
         self.path = Some(back_track(&win, grid, &pred, cells[k]));
+    }
+
+    /// (traversable, cost per metre, within `blind` of the robot) of the window's cells. Traversable: known
+    /// free (or, with `unknown`, not known as an obstacle either: goal mode) and at least `clear` from any
+    /// obstacle cell, plus the blind disk around the robot minus the sectors where the current scan has an
+    /// obstacle filling the image bottom, plus the cells within `clear` of the robot that are not obstacles.
+    /// Cost per metre: 1 + soft_k near obstacles (fading over soft_m).
+    fn traversable(
+        &self,
+        win: &Window,
+        res: f64,
+        pose: Pose2,
+        near: &[f64],
+        near_half: f64,
+        unknown: bool,
+    ) -> (Vec<bool>, Vec<f64>, Vec<bool>) {
+        let p = self.params;
+        let (h, w) = (win.h, win.w);
+        let (r0i, r0j) = (win.robot[0] as f64, win.robot[1] as f64);
+        // Only the cells within `reach` cells of the robot's (along i and along j) can be in the blind disk
+        // or within `clear` of the robot: the distance to the robot is not computed elsewhere.
+        let reach = (p.blind.max(p.clear) / res).ceil() + 1.0;
+        let d_robot = |c: usize| {
+            let (di, dj) = ((c / w) as f64 - r0i, (c % w) as f64 - r0j);
+            (di.abs() <= reach && dj.abs() <= reach).then(|| (di.hypot(dj) * res, di, dj))
+        };
+
+        let dist: Vec<f64> = distance_transform(&win.obst, h, w)
+            .into_iter()
+            .map(|d| d * res)
+            .collect();
+        let mut in_disk = vec![false; h * w]; // within `blind` of the robot
+        let mut trav = vec![false; h * w];
+        for c in 0..h * w {
+            let (mut blind, mut at_robot) = (false, false);
+            if let Some((d, di, dj)) = d_robot(c) {
+                in_disk[c] = d < p.blind;
+                at_robot = d < p.clear;
+                // The blind disk is assumed free because the camera never sees it, but where an obstacle
+                // fills the image bottom, it IS in the blind disk: the collision monitor places it at the
+                // clearance radius and holds the robot, so a path leaving that way stalls. Those sectors are
+                // dropped from the blind disk, widened on each side by the angle the clearance subtends at
+                // each distance.
+                blind = in_disk[c] && {
+                    let rel = dj.atan2(di) - pose.theta;
+                    let half = near_half + p.clear.atan2(d.max(res));
+                    !near.iter().any(|&b| wrap_angle(rel - b).abs() < half)
+                };
+            }
+            let open = win.free[c] || (unknown && !win.obst[c]);
+            trav[c] = ((open || blind) && dist[c] >= p.clear) || (at_robot && !win.obst[c]);
+        }
+        let cost: Vec<f64> = dist
+            .iter()
+            .map(|&d| 1.0 + p.soft_k * (1.0 - (d - p.clear) / p.soft_m).clamp(0.0, 1.0))
+            .collect();
+        (trav, cost, in_disk)
+    }
+
+    /// Goal mode's plan ([`Self::set_goal`]): on the whole grid with its prior obstacles, unknown cells
+    /// traversable; arrived within GOAL_AT_M of the goal; a goal cell too near an obstacle moves to the nearest
+    /// traversable cell within GOAL_SNAP_M; no path (or the goal outside the grid): unreachable.
+    fn plan_goal(&mut self, pose: Pose2, grid: &OccupancyGrid, near: &[f64], near_half: f64, goal: (Point2, f64)) {
+        let (g, _) = goal;
+        self.look = None;
+        if distance(g, [pose.x, pose.y]) <= GOAL_AT_M {
+            (self.done, self.arrived, self.unreachable, self.path, self.target) = (true, true, false, None, Some(g));
+            return;
+        }
+        self.arrived = false;
+        self.target = Some(g);
+        // with the prior; no path with it (a door closed in the saved map is open today, but not seen yet):
+        // without it, the camera will tell. Unreachable only if neither finds a path.
+        for with_prior in [true, false] {
+            let Some(win) = Window::whole(grid, pose, with_prior) else {
+                (self.path, self.target) = (None, None);
+                return;
+            };
+            if let Some(path) = self.path_to_goal(&win, grid, pose, near, near_half, g) {
+                (self.done, self.unreachable, self.path) = (false, false, Some(path));
+                return;
+            }
+        }
+        (self.done, self.unreachable, self.path) = (true, true, None);
+    }
+
+    /// Goal mode: the path on `win` from the robot to the goal cell (or the nearest traversable cell within
+    /// GOAL_SNAP_M of it), or None.
+    fn path_to_goal(
+        &self,
+        win: &Window,
+        grid: &OccupancyGrid,
+        pose: Pose2,
+        near: &[f64],
+        near_half: f64,
+        g: Point2,
+    ) -> Option<Vec<Point2>> {
+        let (h, w, res) = (win.h, win.w, grid.params().res);
+        let (trav, cost, _) = self.traversable(win, res, pose, near, near_half, true);
+        let gij = grid.cell(g);
+        let target = (gij.iter().all(|&c| c >= 0 && c < grid.n() as i64)).then(|| {
+            let gc = gij[0] as usize * w + gij[1] as usize;
+            if trav[gc] {
+                return Some(gc);
+            }
+            // the nearest traversable cell within GOAL_SNAP_M
+            let r = (GOAL_SNAP_M / res).ceil() as i64;
+            let mut best: Option<(f64, usize)> = None;
+            for i in (gij[0] - r).max(0)..=(gij[0] + r).min(h as i64 - 1) {
+                for j in (gij[1] - r).max(0)..=(gij[1] + r).min(w as i64 - 1) {
+                    let d = ((i - gij[0]) as f64).hypot((j - gij[1]) as f64) * res;
+                    let c = i as usize * w + j as usize;
+                    if d <= GOAL_SNAP_M && trav[c] && best.is_none_or(|b| d < b.0) {
+                        best = Some((d, c));
+                    }
+                }
+            }
+            best.map(|b| b.1)
+        });
+        let start = win.robot[0] * w + win.robot[1];
+        target.flatten().and_then(|gc| {
+            let (d, pred) = dijkstra_to(&trav, &cost, h, w, res, start, &[gc]);
+            d[gc].is_finite().then(|| back_track(win, grid, &pred, gc))
+        })
     }
 
     /// Look again (no reachable frontier): choose a viewpoint, set it as the target with its path and return
@@ -780,6 +919,30 @@ impl Window {
         })
     }
 
+    /// Goal mode: the whole grid (a goal may lie beyond what this START has seen), with `prior` its prior
+    /// obstacles ([`OccupancyGrid::set_prior`]) counting where the scans have not seen the cell free. None
+    /// before the first update or with the robot outside the grid.
+    fn whole(grid: &OccupancyGrid, pose: Pose2, prior: bool) -> Option<Self> {
+        grid.origin()?;
+        let n = grid.n();
+        let rij = grid.cell([pose.x, pose.y]);
+        if rij.iter().any(|&c| c < 0 || c >= n as i64) {
+            return None;
+        }
+        let (obst, free) = grid.masks(); // blocked cells included
+        let (l, thr, walls) = (grid.log_odds(), grid.params().thr as f32, grid.prior());
+        let obst: Vec<bool> = (0..n * n).map(|c| obst[c] || (prior && walls[c] && l[c] >= -thr)).collect();
+        let free: Vec<bool> = (0..n * n).map(|c| free[c] && !obst[c]).collect();
+        Some(Self {
+            lo: [0, 0],
+            h: n,
+            w: n,
+            robot: [rij[0] as usize, rij[1] as usize],
+            obst,
+            free,
+        })
+    }
+
     /// Fixed-frame centre of the window cell of row-major index `c`.
     fn centre(&self, grid: &OccupancyGrid, c: usize) -> Point2 {
         grid.centre([(self.lo[0] + c / self.w) as i64, (self.lo[1] + c % self.w) as i64])
@@ -796,6 +959,74 @@ mod tests {
         rows.iter()
             .flat_map(|r| r.chars().map(move |c| c == what))
             .collect()
+    }
+
+    /// Goal mode in the test room (door 0.8 m at x = +1): a plan from its centre to `goal`.
+    fn goal_plan(grid: &OccupancyGrid, goal: Point2) -> FrontierPlanner {
+        let mut p = FrontierPlanner::new(FrontierParams::default()).unwrap();
+        p.set_goal(Some((goal, 0.0)));
+        p.plan(0.0, Pose2::new(0.0, 0.0, 0.0), grid, &[], 0.0);
+        p
+    }
+
+    /// Fixed-frame points of a prior wall along x = x0 for y in [y0, y1].
+    fn prior_wall(x0: f64, y0: f64, y1: f64) -> Vec<Point2> {
+        (0..=((y1 - y0) / 0.025) as usize).map(|k| [x0, y0 + k as f64 * 0.025]).collect()
+    }
+
+    #[test]
+    fn goal_mode_plans_through_unknown_space_to_the_goal() {
+        let g = room(0.8);
+        let p = goal_plan(&g, [2.2, 0.0]); // beyond the door, never seen
+        let path = p.path().expect("a path through the unknown");
+        assert!(!p.done() && !p.arrived() && !p.unreachable());
+        assert!(distance(*path.last().unwrap(), [2.2, 0.0]) < 0.05);
+        // through the door: where the path crosses the wall (x = 1), it is in the doorway
+        assert!(path.iter().filter(|q| (q[0] - 1.05).abs() < 0.05).all(|q| q[1].abs() < 0.4));
+    }
+
+    #[test]
+    fn goal_mode_goes_around_prior_walls_unless_seen_free() {
+        let mut g = room(0.8);
+        // a saved map's wall at x = 2 from y = -3 to 1.2: the way to (2.5, 0) goes round its end
+        g.set_prior(&prior_wall(2.0, -3.0, 1.2));
+        let p = goal_plan(&g, [2.5, 0.0]);
+        let crossing: Vec<&Point2> = p.path().unwrap().iter().filter(|q| (q[0] - 2.0).abs() < 0.05).collect();
+        assert!(!crossing.is_empty() && crossing.iter().all(|q| q[1] > 1.2));
+        // the same wall seen free now (a door open today): straight through
+        let n = g.n();
+        let mut l = g.log_odds().to_vec();
+        for (c, v) in l.iter_mut().enumerate() {
+            let (x, y) = ((c / n) as f64 * 0.05 - 2.975, (c % n) as f64 * 0.05 - 2.975);
+            if x > 1.1 && x < 2.6 && y.abs() < 0.5 {
+                *v = -2.0;
+            }
+        }
+        let prior: Vec<Point2> = prior_wall(2.0, -3.0, 1.2);
+        g.set_map([-3.0, -3.0], &l);
+        g.set_prior(&prior);
+        let p = goal_plan(&g, [2.5, 0.0]);
+        assert!(p.path().unwrap().iter().all(|q| q[1].abs() < 0.6));
+    }
+
+    #[test]
+    fn goal_mode_arrived_or_unreachable() {
+        let mut g = room(0.8);
+        let p = goal_plan(&g, [0.1, 0.05]);
+        assert!(p.done() && p.arrived() && !p.unreachable() && p.path().is_none());
+        let mut box_pts = prior_wall(2.0, -0.5, 0.5);
+        box_pts.extend(prior_wall(2.8, -0.5, 0.5));
+        box_pts.extend((0..=32).flat_map(|k| [[2.0 + k as f64 * 0.025, -0.5], [2.0 + k as f64 * 0.025, 0.5]]));
+        // boxed in by the saved map's walls only (a door closed then, maybe open now): a path all the same
+        g.set_prior(&box_pts);
+        let p = goal_plan(&g, [2.4, 0.0]);
+        assert!(!p.done() && !p.unreachable() && p.path().is_some());
+        // boxed in by obstacles of this run (here blocked cells): no path
+        g.forbid(&box_pts);
+        let p = goal_plan(&g, [2.4, 0.0]);
+        assert!(p.done() && p.unreachable() && !p.arrived() && p.path().is_none());
+        let p = goal_plan(&g, [9.0, 0.0]); // outside the grid
+        assert!(p.done() && p.unreachable());
     }
 
     fn count(mask: &[bool]) -> usize {
