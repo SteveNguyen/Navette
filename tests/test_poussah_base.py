@@ -318,7 +318,7 @@ def test_page_notices_a_base_event_outside_a_run_and_the_start_refusal():
     snap = r.ctrl.snapshot()
     assert "imu_fault" in snap["base"]["notice"] and snap["notice"] == ""
     ok, msg = r.ctrl.start()
-    assert not ok and "back rest" in msg and r.ctrl.snapshot()["notice"] == f"START refused: {msg}"
+    assert not ok and "not on a rest" in msg and r.ctrl.snapshot()["notice"] == f"START refused: {msg}"
     r.clock.t += pb.NOTICE_S + 1  # the base notice expires; the refusal stays until the next START
     r.step(st=0, tilt=-45.0)
     snap = r.ctrl.snapshot()
@@ -854,12 +854,15 @@ HELLO_BACK = HELLO + " back=15.92 front=-15.92"
 
 
 @pytest.mark.parametrize("tilt, wl, why", [
-    (-90.0, 0.0, "not on its back rest"),   # on its front (the ready bit was seen set there)
-    (5.0, 0.0, "not on its back rest"),
-    (17.5, 0.0, "not on its back rest"),    # past back + 1
+    (-90.0, 0.0, "not on a rest"),   # flat on its front (the ready bit was seen set there)
+    (5.0, 0.0, "not on a rest"),
+    (-5.0, 0.0, "not on a rest"),
+    (17.5, 0.0, "not on a rest"),    # past back + 1
+    (-17.5, 0.0, "not on a rest"),   # past front - 1
     (14.0, 2.0, "wheels are turning"),
+    (-13.0, 2.0, "wheels are turning"),
 ])
-def test_start_refused_unless_still_on_the_back_rest(tilt, wl, why):
+def test_start_refused_unless_still_on_a_rest(tilt, wl, why):
     r = Rig(st=0, hello=HELLO_BACK)
     r.step(st=0, tilt=tilt, wl=wl, wr=wl)
     ok, msg = r.ctrl.start()
@@ -875,6 +878,16 @@ def test_start_from_the_back_rest_stands_up():
     r = Rig(st=0, hello=HELLO_BACK)
     r.step(st=0, tilt=14.2)
     assert r.ctrl.start()[0] and r.sent() == ["nv0,0,1", "S0"]
+
+
+def test_start_from_the_front_rest_stands_up_with_a_warning():
+    """Robot 1, 2026-11-28: tipped onto its front rest on a doorstep (tilt -12.9 deg), START was refused. The base
+    stands up from there too: allowed, logged, and shown on the page."""
+    r = Rig(st=0, hello=HELLO_BACK)
+    r.step(st=0, tilt=-12.9)
+    assert r.ctrl.start()[0] and r.sent() == ["nv0,0,1", "S0"]
+    r.step(st=1, tilt=-12.9)  # the next tick: the base status (and its notice) as the page shows it
+    assert any("FRONT rest" in m for m in r.logs) and "FRONT rest" in r.ctrl.snapshot()["base"]["notice"]
 
 
 def test_start_from_a_disarmed_base_is_allowed():

@@ -5,8 +5,9 @@ What the contract's calls mean on this base (firmware docs/nav-link-api.md, sect
   start()    refused unless a [nav] was received, the base is not in its Stopping state, and (except in a dry
              run) [hello] says protocol 1 and setup=7 (calibrated). From Stopped, also refused unless the wheels
              are still (REST_WHEEL_RAD_S) and, if [hello] gives the back fall limit (`back`), the base is on
-             its back rest (tilt between REST_MIN_DEG and back + REST_ABOVE_DEG): the firmware's ready-to-stand
-             bit was seen set with the base on its front and its wheels spinning (2026-11-20). A base disarmed
+             its back rest (tilt between REST_MIN_DEG and back + REST_ABOVE_DEG) or, with a warning, on its
+             front rest (tilt between front - REST_ABOVE_DEG and -REST_MIN_DEG): the firmware's ready-to-stand
+             bit was seen set with the base flat on its front and its wheels spinning (2026-11-20). A base disarmed
              by E1 (f bit 4 clear) is not refused: S0 re-arms it. Then: open the link's latch, claim control
              with nv0,0 (any nv from a link, while the base has no controller, makes that link its controller;
              allowed while sitting; S0 from a non-controller link is refused), and S0 (stand up) if the base
@@ -224,15 +225,29 @@ class PoussahBase:
 
     # --- helpers
     def _check_on_rest(self, nav):
-        """Raise StartRefused unless the sitting base is still and on its back rest (see start in the module
-        doc)."""
+        """Raise StartRefused unless the sitting base is still and on one of its rests (see start in the module
+        doc). The front rest (tilt in [front - REST_ABOVE_DEG, -REST_MIN_DEG], [hello] front) is allowed with a
+        warning, logged and shown on the page: the base stands up from it too (robot 1, 2026-11-28: tipped onto
+        it on a doorstep, START was refused and the robot had to be set back by hand)."""
         if max(abs(nav.wl), abs(nav.wr)) >= REST_WHEEL_RAD_S:
             raise StartRefused(transient=True, message=f"the wheels are turning ({nav.wl:+.1f} / {nav.wr:+.1f} rad/s): the base must sit "
                                "still on its rest")
-        back = self.link.hello.kv.get("back") if self.link.hello is not None else None
-        if isinstance(back, (int, float)) and not REST_MIN_DEG <= nav.tilt <= back + REST_ABOVE_DEG:
-            raise StartRefused(f"the base is not on its back rest (tilt {nav.tilt:+.1f} deg, expected "
-                               f"{REST_MIN_DEG:.0f} to {back + REST_ABOVE_DEG:.0f}): sit it on its rest")
+        kv = self.link.hello.kv if self.link.hello is not None else {}
+        back, front = kv.get("back"), kv.get("front")
+        if not isinstance(back, (int, float)):
+            return
+        if REST_MIN_DEG <= nav.tilt <= back + REST_ABOVE_DEG:
+            return
+        if isinstance(front, (int, float)) and front - REST_ABOVE_DEG <= nav.tilt <= -REST_MIN_DEG:
+            text = f"START from the FRONT rest (tilt {nav.tilt:+.1f} deg): the base stands up from its front"
+            self.log(f"base: {text}")
+            self._notice = (text, self.clock())
+            return
+        rests = f"{REST_MIN_DEG:.0f} to {back + REST_ABOVE_DEG:.0f}" + (
+            f", or {front - REST_ABOVE_DEG:.0f} to {-REST_MIN_DEG:.0f} on the front rest"
+            if isinstance(front, (int, float)) else "")
+        raise StartRefused(f"the base is not on a rest (tilt {nav.tilt:+.1f} deg, expected {rests}): sit it on "
+                           "its rest")
 
     def _guard(self, nav, events):
         """The safety cut (module doc, status): E1 on a `tipped` event, or on a Stopped base whose motors are

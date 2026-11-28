@@ -198,7 +198,7 @@ uv run --project navette --extra reachy-poussah python -m navette.runtime \
 | START refused: `setup=...` | the base is not calibrated (firmware setup must be 7) |
 | `no [nav] from the base` | base off, out of Bluetooth range, or `ble_name` wrong |
 | `no BLE device named ...` | the base is off, or the robot still holds a link from a run that died (a connected base does not advertise): the adapter releases such a link and scans again; by hand: `bluetoothctl devices Connected`, then `bluetoothctl disconnect <MAC>` |
-| page shows `base event imu_fault`, START refused (`not on its back rest`, tilt far from 10-17 deg) | the base's IMU is in fault (2026-11-22: its accelerometer read ~0 g): power-cycle the base, let it sit still a few seconds |
+| page shows `base event imu_fault`, START refused (`not on a rest`, tilt far from 10-17 deg on the back rest and from -17 to -10 deg on the front one) | the base's IMU is in fault (2026-11-22: its accelerometer read ~0 g): power-cycle the base, let it sit still a few seconds |
 | run halted `phone page silent for 2 s (WiFi?)` when changing rooms | a mesh WiFi moving the robot to another access point (docs/PLAN.md, WiFi roaming): use the phone's hotspot for test sessions |
 | page unreachable from a phone | `.local` name on Android: use the IP; the robot's WiFi can also drop (the run then halts by itself) |
 | robot halted, page and ssh unreachable, head still holding | the robot's WiFi dropped (seen twice on the reference unit, during runs with the Bluetooth base link); the program keeps running and logging; it does not come back by itself: restart the Mini (head on the body), then copy the run |
