@@ -24,6 +24,11 @@ Refinement (refine_agree): an accepted image vote (~0.3 m, up to ~18 deg off) gi
 the robot has driven REFINE_M after the look, the floor scan of the look alone and of the look + that drive are
 fitted in the reference's submaps around the vote, and when the two fits agree the driven one replaces the vote.
 
+Placement updates (_update_placement): each full look of the explorer (state LOOK, every look360_m driven) of a
+placed chunk is relocalised too (its keyframes as the views); a placement that agrees with the chunk's joins its
+fixes and the chunk's T becomes their mean: one START relocalisation is ~0.3 m / 3 deg off, the mean of a few
+looks ~0.1 m / 1 deg (robot 1, 2026-11-28, offline).
+
 Retry while driving (_retry): a chunk without a place (its START's look failed) retries every RETRY_M driven with
 its last RETRY_VIEWS place keyframes, placed relative to the newest by odometry (robot test 2026-11-22: a look one
 view short of the threshold left the whole drive unplaced). Accepted: as a look (refined, confirmed).
@@ -77,6 +82,14 @@ CELL_M = 0.05         # a fit's points: one per cell of this size (the submaps' 
 # consistent chunks of 5 recorded runs): 11 of 29 queries right, 0 wrong; 0 false of 24 with the area unmapped
 RETRY_M = 2.0
 RETRY_VIEWS = 12
+# Placement updates (_update_placement): every full look of the explorer (state LOOK) of a placed chunk is
+# relocalised too; its placement, when within FIX_GATE_M / FIX_GATE_DEG of the chunk's, joins its fixes and T
+# becomes their mean. Robot 1, 2026-11-28 (offline, the run's 5 looks): one START fix was 0.34 m / 2.7 deg off the
+# chunk's whole-scan fit (the corridor visibly turned); with 3 looks 0.11 m / 0.8 deg; no look gated; the looks'
+# heading errors -1.2 .. +2.7 deg around 0 (no bias to average away)
+FIX_GATE_M = 0.5
+FIX_GATE_DEG = 10.0
+FIX_MIN_VIEWS = 6  # a full look with fewer views (stopped early) is not relocalised
 VIEW_S = 3.0  # the page's map picture: redrawn this often while mapping (and after a relocalisation / handling)
 
 
@@ -123,6 +136,7 @@ class Chunk:
         self.kf_frames = []    # fe frame index of each place keyframe (db entry)
         self.last_retry = 0.0  # cum at the last retry while driving
         self.refine = None     # an accepted look waiting for its scan refinement (SlamShadow._try_refine)
+        self.fixes = []        # placements (T) that agree: the relocalisation's, then the full looks' (T = their mean)
         self.loops = 0         # loop closures accepted so far (the version of its published correction)
 
     def as_map(self, T=None):
@@ -216,6 +230,7 @@ class SlamShadow:
         self.relocalising = False        # an end of look requested, not done yet
         self.dropped = 0
         self.saving = False              # a checkpoint save under way (request_checkpoint)
+        self.fix_look = None             # an explorer's full look being collected for a placement fix
         self._written_key = ()           # _merged_key() of the last home map written: () = only the saved one
         self.correction = None           # [slam] live: the current chunk's corrections (runtime.slam_live)
         self.view_jpg = None            # the page's picture (_update_view), redrawn every VIEW_S while mapping
@@ -252,12 +267,14 @@ class SlamShadow:
             return self.has_reference(include_current=True)
         return self.chunk.T is None and self.has_reference()
 
-    def step(self, t, odom, scan, cam_h, cam_heading, gray, driving, up_c=None, cam_offset=(0.0, 0.0)):
+    def step(self, t, odom, scan, cam_h, cam_heading, gray, driving, up_c=None, cam_offset=(0.0, 0.0),
+             full_look=False):
         """One navigation step's data (odom: base pose (x, y, theta) in odom; gray: the frame as a grayscale
         image or None; up_c: the 'up' the scan used, in the camera frame; cam_offset: the camera's horizontal
-        offset from the base pose (forward, left m)). The camera's attitude goes with the frame's images
-        (PlaceDB.atts: the PnP relocalisation levels each image with it)."""
-        self._submit(self._step, t, odom, scan, cam_h, cam_heading, gray, driving, up_c, cam_offset)
+        offset from the base pose (forward, left m); full_look: the explorer is in a full look (state LOOK): its
+        views refine the chunk's placement, _update_placement). The camera's attitude goes with the frame's
+        images (PlaceDB.atts: the PnP relocalisation levels each image with it)."""
+        self._submit(self._step, t, odom, scan, cam_h, cam_heading, gray, driving, up_c, cam_offset, full_look)
 
     def begin_look(self, cam_pose):
         """cam_pose: (x, y, camera heading) in odom at the look's start: its anchor (views are relative to its
@@ -304,8 +321,13 @@ class SlamShadow:
                 if fn == self.end_look:
                     self.relocalising = False
 
-    def _step(self, t, odom, scan, cam_h, cam_heading, gray, driving, up_c=None, cam_offset=(0.0, 0.0)):
+    def _step(self, t, odom, scan, cam_h, cam_heading, gray, driving, up_c=None, cam_offset=(0.0, 0.0),
+              full_look=False):
         self._after_handling()
+        if self.fix_look is not None and not (full_look and driving):  # the full look is over
+            look, self.fix_look = self.fix_look, None
+            if len(look["views"]) >= FIX_MIN_VIEWS and look["chunk"] is self.chunk:
+                self._update_placement(self.chunk, look)
         # only frames of a drive or of the relocalisation turn: idle frames add nothing, and the robot may be
         # handled while idle (robot test 2026-11-22: frames before the first START made a chunk without images,
         # which then was the reference of a relocalisation that could only fail); carried frames never
@@ -334,8 +356,19 @@ class SlamShadow:
         elif driving and gray is not None and place_keyframe(c.last_kf, t, odom[0], odom[1], cam, self.cfg.view_deg):
             from navette.slam.places import orb_features
 
-            c.db.add((odom[0], odom[1], cam), *orb_features(gray), tag=t, xf=self._xfeat(gray), att=att)
+            kp, desc = orb_features(gray)
+            xf = self._xfeat(gray)
+            c.db.add((odom[0], odom[1], cam), kp, desc, tag=t, xf=xf, att=att)
             c.last_kf = (t, odom[0], odom[1], cam)
+            if full_look and c.T is not None and c.refine is None:
+                # a full look of a placed chunk: its keyframes are also the views of a placement fix (relative
+                # to its first one by odometry), relocalised when the look ends
+                if self.fix_look is None:
+                    self.fix_look = {"anchor": (odom[0], odom[1], cam), "views": [], "grays": [], "chunk": c,
+                                     "start": c.frames - 1}
+                a = np.asarray(self.fix_look["anchor"], float)
+                rel = tuple(float(v) for v in compose(inverse(a[None]), np.array([[odom[0], odom[1], cam]]))[0])
+                self.fix_look["views"].append((kp, desc, rel, xf, att))
             c.kf_frames.append(c.frames - 1)
             if (c.T is None and len(c.kf_frames) >= RETRY_VIEWS and c.cum[-1] - c.last_retry >= RETRY_M
                     and self.has_reference()):
@@ -423,9 +456,9 @@ class SlamShadow:
         if not r.accepted:
             self.status = f"not relocalised (retrying every {RETRY_M:g} m driven: {r.reason})"
 
-    def _relocalise(self, look, what, quiet_fail=False):
-        """The look's views voted in the reference; on success the current chunk gets its T (not confirmed: the
-        scan refinement may confirm it). With reloc_process: in the low-priority worker process (reloc_worker)."""
+    def _locate(self, look):
+        """The look's views relocalised in the reference (a places.PlaceResult: the look's anchor pose in the map).
+        With reloc_process: in the low-priority worker process (reloc_worker)."""
         from navette.runtime.reloc_worker import entries_info, relocalise_reference
         from navette.slam.places import PlaceResult
 
@@ -442,11 +475,44 @@ class SlamShadow:
             info = entries_info(ref, r)
         if note:
             self.log(f"slam: {note}")
-        self.last = r
         self._inspect(look, info, r)
+        return r
+
+    def _update_placement(self, c, look):
+        """A full look of placed chunk c relocalised: its placement (anchor in the map o anchor in odom^-1) joins
+        c's fixes when within FIX_GATE_M / FIX_GATE_DEG of c's T (else it is a wrong match, or c's T is: either
+        way not averaged); T = the fixes' mean (heading: circular). confirmed stays as it was."""
+        if not self.has_reference():
+            return
+        r = self._locate(look)
+        if not r.accepted:
+            self.log(f"slam: full look not relocalised ({r.reason}): placement unchanged")
+            return
+        Tk = compose(np.array([r.pose]), inverse(np.array([look["anchor"]])))[0]
+        T = np.asarray(c.T, float)
+        d, dth = math.hypot(Tk[0] - T[0], Tk[1] - T[1]), math.degrees(wrap(Tk[2] - T[2]))
+        if d > FIX_GATE_M or abs(dth) > FIX_GATE_DEG:
+            self.log(f"slam: full look placed {d:.2f} m {dth:+.1f} deg from the placement: not used")
+            return
+        fixes = (c.fixes or [T]) + [Tk]
+        F = np.asarray(fixes, float)
+        new = (float(F[:, 0].mean()), float(F[:, 1].mean()),
+               math.atan2(float(np.sin(F[:, 2]).mean()), float(np.cos(F[:, 2]).mean())))
+        c.fixes, c.T = fixes, new
+        self.status = (f"placement refined by {len(fixes) - 1} full look(s): moved "
+                       f"{math.hypot(new[0] - T[0], new[1] - T[1]):.2f} m {math.degrees(wrap(new[2] - T[2])):+.1f} deg")
+        self.log(f"slam: {self.status}")
+        self._update_view()
+
+    def _relocalise(self, look, what, quiet_fail=False):
+        """The look's views voted in the reference; on success the current chunk gets its T (not confirmed: the
+        scan refinement may confirm it)."""
+        r = self._locate(look)
+        self.last = r
         c = self.chunk
         if r.accepted:
             c.T = tuple(float(v) for v in compose(np.array([r.pose]), inverse(np.array([look["anchor"]])))[0])
+            c.fixes = [c.T]
             c.confirmed = False
             c.refine = dict(vote=tuple(float(v) for v in r.pose), anchor=look["anchor"], start=look["start"],
                             end=c.frames, look_n=self.looks, retry=look.get("retry", False))
@@ -550,6 +616,7 @@ class SlamShadow:
         ok, why = refine_agree(vote, a, b)
         if ok:
             c.T = tuple(float(v) for v in compose(np.array([b]), inverse(anchor[None]))[0])
+            c.fixes = [c.T]  # the refined placement replaces the vote's as the first fix
             c.confirmed = True
             self.status = (f"relocalised, refined: x {b[0]:.2f} y {b[1]:.2f} heading {math.degrees(b[2]):.0f} deg "
                            f"({math.hypot(b[0] - vote[0], b[1] - vote[1]):.2f} m, "

@@ -124,6 +124,69 @@ def test_the_map_is_saved_at_each_stop_once_and_mapping_goes_on(tmp_path, seq):
     assert n_full <= len(m2.submaps) <= n_full + 2
 
 
+def full_look(sh, seq, t0, n_views, full=True):
+    """A full look of the explorer: turning in place at the scenario's first pose, one frame per 31 deg (a
+    keyframe each: view_deg 30), then one frame of driving on (the look is over)."""
+    gray = np.zeros((90, 160), np.uint8)
+    x, y, th = seq.odom[0]
+    for k in range(n_views):
+        sh.step(t0 + k, (x, y, th + math.radians(31 * k)), seq.scan(0), seq.cam_h[0], 0.0, gray, True, full_look=full)
+    sh.step(t0 + n_views, (x, y, th + math.radians(31 * n_views)), seq.scan(0), seq.cam_h[0], 0.0, gray, True)
+    return np.array([x, y, th])
+
+
+@pytest.mark.parametrize("fix_off, moves", [((0.0, 0.0, 0.0), True), ((2.0, 0.0, 0.0), False)])
+def test_a_full_look_refines_the_placement_when_it_agrees(tmp_path, seq, fix_off, moves):
+    """Placed 0.3 m / 3 deg off; a full look relocalised exactly (fix_off 0): T = the mean of the two fixes,
+    halfway to the truth. A fix 2 m away (a wrong match): not used."""
+    cfg = slam_cfg(tmp_path)
+    a = SlamShadow(cfg, "flat", "run1", log=lambda m: None)
+    feed(a, seq)
+    a.save()
+    logs = []
+    b = SlamShadow(cfg, "flat", "run2", log=logs.append)
+    T_true = np.array([1.0, -0.5, math.radians(20)])
+    T_off = compose(T_true[None], np.array([[0.3, 0.0, math.radians(3)]]))[0]
+    b.chunk.T, b.chunk.fixes, b.chunk.confirmed = tuple(T_off), [tuple(T_off)], True
+    seen = []
+
+    def locate(look):
+        seen.append(look)
+        anchor = np.asarray(look["anchor"], float)
+        pose = compose(np.asarray(fix_off, float)[None], compose(T_true[None], anchor[None]))[0]
+        return places.PlaceResult(True, "ok", tuple(pose), votes=6, cluster=6)
+
+    b._locate = locate
+    full_look(b, seq, 100.0, 12)
+    assert len(seen) == 1 and len(seen[0]["views"]) == 12  # one fix, its views the look's keyframes
+    rel = np.array([v[2] for v in seen[0]["views"]])
+    assert np.allclose(rel[:, :2], 0.0, atol=1e-9)  # turned in place: views relative to the first by odometry
+    assert math.degrees(wrap(rel[-1, 2])) == pytest.approx(math.degrees(wrap(math.radians(31 * 11))))
+    T = np.asarray(b.chunk.T, float)
+    if moves:
+        assert len(b.chunk.fixes) == 2 and b.chunk.confirmed
+        want = (T_off + T_true) / 2
+        assert T[:2] == pytest.approx(want[:2], abs=1e-6) and wrap(T[2] - want[2]) == pytest.approx(0.0, abs=1e-6)
+        assert "placement refined by 1 full look" in logs[-1]
+    else:
+        assert np.allclose(T, T_off) and len(b.chunk.fixes) == 1 and "not used" in logs[-1]
+
+
+def test_a_short_look_or_an_unplaced_chunk_gives_no_fix(tmp_path, seq):
+    cfg = slam_cfg(tmp_path)
+    a = SlamShadow(cfg, "flat", "run1", log=lambda m: None)
+    feed(a, seq)
+    a.save()
+    b = SlamShadow(cfg, "flat", "run2", log=lambda m: None)
+    calls = []
+    b._locate = lambda look: calls.append(look)
+    full_look(b, seq, 100.0, 12)               # not placed yet: nothing to refine
+    b.chunk.T = (0.0, 0.0, 0.0)
+    full_look(b, seq, 200.0, slam_shadow.FIX_MIN_VIEWS - 1)  # placed, but the look stopped early
+    full_look(b, seq, 300.0, 12, full=False)  # turning, not a full look (a SPIN toward a target)
+    assert calls == []
+
+
 def test_start_waits_while_the_map_is_saved():
     c = ctl.Controller(None, 0.15, 0.5)
     saving = [True]

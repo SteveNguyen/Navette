@@ -474,7 +474,8 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
             if slam is not None:  # with the camera's attitude: up, and its offset from the base (forward, left)
                 slam.step(t, loc.pose(), scan, cam_h, cam_heading, _gray(frame.image),
                           ctrl.state == ctl.DRIVING and out.state != "RELOC", up_c=up_c,
-                          cam_offset=(float(frame.T_base_cam[0, 3]), float(frame.T_base_cam[1, 3])))
+                          cam_offset=(float(frame.T_base_cam[0, 3]), float(frame.T_base_cam[1, 3])),
+                          full_look=out.state == "LOOK")  # the explorer's full look: a placement fix
             # keyframes only while the base drives: before START, after a STOP or a fault the robot may be
             # carried (odometry moves, the camera looks anywhere)
             if keyframes is not None and ctrl.state == ctl.DRIVING and keyframes.want(t, pose):
