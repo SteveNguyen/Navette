@@ -47,6 +47,20 @@ Plan:
 3. Trimmer: K submaps per area by fit quality and recency (bounded size and save time).
 4. Page: draw the evidence-voted grid instead of every submap's points.
 
+## Offline results (2026-11-28, robot 1 home map)
+
+Base map: 124 submaps (runs of 2026-11-22 with the older relocalisation, and 2026-11-28 15:38); recent runs
+2026-11-28 21:28 and 22:00 (PnP + scan fit + full-look averaging), 53 submaps.
+
+- The two recent runs agree with each other to 5.0 cm median (9.4 cm mean) as placed. The noise is the base map:
+  its walls are a 0.3-0.5 m cloud (worst in the living room).
+- Registering windows of 1-7 submaps to that map: the fit uncertainty never gets under 0.13-0.22 m (smeared
+  reference); accepted or not, the runs' agreement does not improve (5.0-5.5 cm). The corrections are smooth
+  along a run (one rose to 0.32 m mid-run): real in-run drift, for later, against a clean reference.
+- Trimming: the recent runs' walls cover every base submap's walls (within 0.4 m). Base dropped: obstacle cells
+  8122 -> 3890, obstacle cells per voted wall cell 4.57 -> 2.78 (thinner walls), voted walls 1779 -> 1398, seen
+  cells -17% (mostly floor smeared outside the walls). The trimmer is the big gain; registration second.
+
 ## References
 
 - Hess, Kohler, Rapp, Andor, "Real-Time Loop Closure in 2D LIDAR SLAM", ICRA 2016 (Cartographer).
