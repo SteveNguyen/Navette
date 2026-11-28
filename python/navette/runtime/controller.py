@@ -62,6 +62,7 @@ class Controller:
         self._out, self._out_t = None, None  # latest navigator output of this run and its frame's capture time
         self._t_state = clock()
         self._status = None     # the base's status at the last tick (the page reads this, never the base)
+        self.start_block = None  # callable -> "" or why START must wait (the runtime: the SLAM map being saved)
         self._lock = threading.RLock()
 
     # --- inputs
@@ -90,6 +91,10 @@ class Controller:
             self._t_page = self.clock()  # START came from the page (or the API): a heartbeat
             if self.state != IDLE:
                 return False, f"not idle ({self.state})"
+            why = self.start_block() if self.start_block is not None else ""
+            if why:
+                self.notice = f"START refused: {why}, press START again in a moment"
+                return False, why
             if self._start_retry_until is not None:
                 return True, "waiting for the base to settle"
             return self._try_start(self.clock() + START_RETRY_S)

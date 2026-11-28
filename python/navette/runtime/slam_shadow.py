@@ -11,7 +11,8 @@ no map yet (its odometry frame becomes the map frame).
 
 The reference to relocalise against: the saved map of the home and every chunk of this run whose place is known
 (moved by its T), built when a look ends (robot test 2026-11-22: with only the first chunk, places explored after
-a relocalisation could not be found again). On exit (save): CONFIRMED chunks are merged into the home map (their
+a relocalisation could not be found again). At every STOP (request_checkpoint) and on exit (save): CONFIRMED
+chunks are merged into the home map (their
 submaps and keyframe images moved by T); the others are saved apart (<home>.unmerged-<date>.npz, T in the meta)
 for later analysis, never forced in. Confirmed: the first chunk of a new home, or a chunk whose image vote the
 floor scan refined (refine_agree). Robot test 2026-11-22: two chunks placed by their image votes alone (0.3-0.6 m,
@@ -214,6 +215,8 @@ class SlamShadow:
         self.last = None                 # last places.PlaceResult
         self.relocalising = False        # an end of look requested, not done yet
         self.dropped = 0
+        self.saving = False              # a checkpoint save under way (request_checkpoint)
+        self._written_key = ()           # _merged_key() of the last home map written: () = only the saved one
         self.correction = None           # [slam] live: the current chunk's corrections (runtime.slam_live)
         self.view_jpg = None            # the page's picture (_update_view), redrawn every VIEW_S while mapping
         self._view, self._view_t, self._view_failed = None, -math.inf, False
@@ -579,33 +582,66 @@ class SlamShadow:
                 poses += [tuple(p) for p in compose(np.broadcast_to(np.asarray(c.T, float), m.poses.shape), m.poses)]
         return subs, poses
 
-    # --- end of the run
+    # --- saving: at every STOP (checkpoint) and at the end of the run (save)
+    def _merged_key(self):
+        """What the home map written would hold: the confirmed chunks (each one's frames and place). The same key
+        as at the last write: nothing new to save."""
+        return tuple((id(c), c.frames, tuple(c.T)) for c in self.chunks if c.T is not None and c.confirmed and c.frames)
+
+    def request_checkpoint(self):
+        """The robot stopped (IDLE): save the home map now if it would change, in the worker (after the frames
+        queued before it). Robot 1, 2026-11-28: the robot lost power as the run's exit began, and the whole run's
+        map, saved only at exit, was lost. saving is True until it is written: START waits (Controller.start_block),
+        since frames driven meanwhile would wait behind ~1 min of landmark building on the CM4."""
+        if self._merged_key() == self._written_key or self.saving:
+            return
+        self.saving = True
+        self.status = "saving the map"
+        self._submit(self._checkpoint)
+
+    def _checkpoint(self):
+        try:
+            self._write(final=False)
+        finally:
+            self.saving = False
+
     def save(self):
-        """Merge the chunks with a known place into the home map, save it; the others apart. Returns the paths
-        written. Stops the worker first (after its queue)."""
+        """End of the run: merge the chunks with a known place into the home map and save it (unless a checkpoint
+        already wrote the same); the others apart. Returns the paths written. Stops the worker first (after its
+        queue)."""
         self.close()
+        return self._write(final=True)
+
+    def _write(self, final):
+        """The home map = the saved one + every confirmed chunk (moved by its T), written when it differs from
+        the last write. self.saved is never replaced: each write merges from it again (no chunk twice).
+        final: also each chunk in its own frame (run folder) and the unconfirmed ones apart (maps folder)."""
         os.makedirs(self.maps_dir, exist_ok=True)
         written, home = [], self.saved
         meta = {"runs": [self.run]}
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        key = self._merged_key()
         for k, c in enumerate(self.chunks):
             if c.frames == 0:
                 continue
+            confirmed = c.T is not None and c.confirmed
+            if not final and not confirmed:
+                continue
             m = c.as_map(c.T if c.T is not None else (0.0, 0.0, 0.0))
             m.meta = dict(meta)
-            if self.out_dir:  # inspection: the chunk in its own frame, its T in the meta
+            if final and self.out_dir:  # inspection: the chunk in its own frame, its T in the meta
                 own = c.as_map((0.0, 0.0, 0.0))
                 own.meta = dict(meta, chunk=k, T=list(c.T) if c.T is not None else None)
                 os.makedirs(os.path.join(self.out_dir, "slam"), exist_ok=True)
                 mapstore.save(os.path.join(self.out_dir, "slam", f"chunk_{k}.npz"), own)
-            if c.T is None or not c.confirmed:
+            if not confirmed:
                 p = os.path.join(self.maps_dir, f"{self.home}.unmerged-{stamp}-{k}.npz")
                 m.meta["T"] = list(c.T) if c.T is not None else None  # placed by an image vote alone, or not
                 mapstore.save(p, m)
                 written.append(p)
                 continue
             home = m if home is None else merge(home, m)
-        if home is not None and home is not self.saved:
+        if home is not None and home is not self.saved and key != self._written_key:
             home.meta.setdefault("home", self.home)
             if self.xfeat is not None and self.camera is not None and home.places is not None:
                 # the map images' 3D points for the PnP relocalisation (all of them again: merged images add
@@ -619,7 +655,11 @@ class SlamShadow:
                 self.log(f"slam: {n} landmarks in {len(home.places)} images, {time.monotonic() - t0:.0f} s")
             mapstore.save(self.path, home)
             written.append(self.path)
-        self.log(f"slam: saved {', '.join(written) if written else 'nothing'}")
+            self._written_key = key
+        self.log(f"slam: saved {', '.join(written) if written else 'nothing new'}")
+        if not final:
+            self.status = f"map saved ({len(home.places) if home is not None and home.places is not None else 0} " \
+                "images)" if written else self.status
         return written
 
     # --- helpers

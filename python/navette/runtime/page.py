@@ -19,7 +19,9 @@ send them with a plain form or a "simple" fetch: a cross-origin JSON POST needs 
 server does not answer (no CORS middleware: keep it that way). Our own page is same-origin, so its buttons work.
   GET  /api/preview.jpg  latest camera | map view, 503 before the first one
   GET  /api/slam.jpg  the SLAM shadow's picture (runtime.slam_view: the saved home map and the current stretch
-                      placed in it), 503 without one; shown under the preview when /api/status says slam_map
+                      placed in it), 503 without one; shown under the preview when /api/status says slam_map,
+                      in a window where it zooms (pinch, wheel, + / - buttons) and pans (drag); "fit" shows it
+                      whole (also each time it is redrawn, until the operator zooms or pans)
 
 Joystick (teleop runs): one thumb, up = forward, sideways = turn (right = clockwise), scaled to the
 controller's caps (v_max, w_max of /api/status); sent every JOY_MS while the thumb is down, (0, 0) once on
@@ -50,6 +52,12 @@ PAGE = """<!doctype html>
  #speeds { font-family: monospace; font-size: 1.1em; white-space: pre; }
  .held { color: #ff6060; font-weight: bold; }
  #notice { color: #ff6060; font-weight: bold; white-space: pre-wrap; margin-top: 8px; }
+ /* the SLAM map: a window (60 % of the screen's height) the picture is zoomed and panned in */
+ #mapbox { display: none; position: relative; overflow: hidden; height: 60vh; margin-top: 8px; background: #222;
+           border-radius: 8px; touch-action: none; user-select: none; -webkit-user-select: none; }
+ #slammap { position: absolute; left: 0; top: 0; width: auto; max-width: none; transform-origin: 0 0; }
+ #mapbtns { position: absolute; right: 6px; top: 6px; }
+ #mapbtns button { width: 2.2em; font-size: 1.2em; padding: 4px 0; margin-left: 4px; background: #444; }
 </style></head><body>
 <div><button id="start" onclick="startButton()">START</button>
 <button id="stop" onclick="stopButton()">STOP</button></div>
@@ -57,7 +65,9 @@ PAGE = """<!doctype html>
 <div id="notice"></div>
 <div id="status">...</div>
 <img id="preview" alt="no preview yet">
-<img id="slammap" alt="" style="display: none; margin-top: 8px;">
+<div id="mapbox"><img id="slammap" alt="" draggable="false">
+ <div id="mapbtns"><button onclick="mapZoom(1.5)">+</button><button onclick="mapZoom(1 / 1.5)">&minus;</button><button
+  onclick="mapFit()">fit</button></div></div>
 <!-- the joystick last, at the bottom: the thumb on it then does not hide the camera image above -->
 <div id="teleop"><div id="speeds">...</div><div id="pad"><div id="knob"></div></div></div>
 <script>
@@ -158,6 +168,64 @@ if (TELEOP) {
   document.addEventListener('visibilitychange', () => { if (document.hidden) release(); });
   show();
 }
+// BEGIN zoomAt (tests/test_runtime_page.py runs it with Node)
+// The SLAM map's view: screen = translate(tx, ty) scale(s) of the picture. Zooming by k about the screen point
+// (px, py) keeps the picture's point under it there: t' = p - k (p - t). s stays within [sMin, sMax].
+function zoomAt(v, k, px, py, sMin, sMax) {
+  const s = Math.min(sMax, Math.max(sMin, v.s * k));
+  const kk = s / v.s;
+  return {s: s, tx: px - kk * (px - v.tx), ty: py - kk * (py - v.ty)};
+}
+// END zoomAt
+// SLAM map: one finger (or the mouse) pans, two fingers pinch, the wheel zooms; "fit" shows the whole map. The
+// view stays as it is when the picture is redrawn, unless the operator never moved it (then it is fitted again).
+const box = document.getElementById('mapbox'), sm = document.getElementById('slammap');
+let mv = {s: 1, tx: 0, ty: 0}, mapMoved = false;
+const ptrs = new Map();  // pointerId -> {x, y}
+function mapApply() { sm.style.transform = `translate(${mv.tx}px, ${mv.ty}px) scale(${mv.s})`; }
+function mapFitScale() {
+  const w = sm.naturalWidth, h = sm.naturalHeight;
+  return w && h ? Math.min(box.clientWidth / w, box.clientHeight / h) : 1;
+}
+function mapFit() {
+  const s = mapFitScale();
+  mv = {s: s, tx: (box.clientWidth - s * sm.naturalWidth) / 2, ty: (box.clientHeight - s * sm.naturalHeight) / 2};
+  mapMoved = false; mapApply();
+}
+function mapZoom(k, px, py) {
+  const f = mapFitScale();
+  mv = zoomAt(mv, k, px === undefined ? box.clientWidth / 2 : px, py === undefined ? box.clientHeight / 2 : py,
+              f / 2, f * 12);
+  mapMoved = true; mapApply();
+}
+sm.addEventListener('load', () => { if (!mapMoved) mapFit(); });
+box.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  const r = box.getBoundingClientRect();
+  mapZoom(e.deltaY < 0 ? 1.2 : 1 / 1.2, e.clientX - r.left, e.clientY - r.top);
+}, {passive: false});
+box.addEventListener('pointerdown', (e) => {
+  if (e.target.tagName === 'BUTTON') return;
+  box.setPointerCapture(e.pointerId); ptrs.set(e.pointerId, {x: e.clientX, y: e.clientY});
+});
+box.addEventListener('pointermove', (e) => {
+  const p = ptrs.get(e.pointerId);
+  if (!p) return;
+  const r = box.getBoundingClientRect();
+  if (ptrs.size === 1) {  // pan
+    mv.tx += e.clientX - p.x; mv.ty += e.clientY - p.y;
+  } else if (ptrs.size === 2) {  // pinch: zoom by the change of the fingers' distance, about their middle
+    const [a, b] = [...ptrs.values()], q = e.pointerId === [...ptrs.keys()][0] ? b : a;
+    const d0 = Math.hypot(p.x - q.x, p.y - q.y), d1 = Math.hypot(e.clientX - q.x, e.clientY - q.y);
+    if (d0 > 0) {
+      const f = mapFitScale();
+      mv = zoomAt(mv, d1 / d0, (e.clientX + q.x) / 2 - r.left, (e.clientY + q.y) / 2 - r.top, f / 2, f * 12);
+    }
+  }
+  ptrs.set(e.pointerId, {x: e.clientX, y: e.clientY});
+  mapMoved = true; mapApply();
+});
+for (const ev of ['pointerup', 'pointercancel']) box.addEventListener(ev, (e) => ptrs.delete(e.pointerId));
 // the preview only every few polls (page.preview_s): on a robot whose WiFi and Bluetooth share one radio, a
 // JPEG every 0.5 s coincided with a 0.9 s stall of the base's telemetry and the page losing its connection
 let n = 0;
@@ -170,8 +238,8 @@ async function poll() {
   } catch (e) { document.getElementById('status').textContent = 'no connection'; }
   if (n++ % __PREVIEW_EVERY__ === 0) {
     document.getElementById('preview').src = '/api/preview.jpg?' + Date.now();
-    const sm = document.getElementById('slammap');  // the SLAM map picture, only in a run with [slam] on
-    if (last && last.slam_map) { sm.style.display = 'block'; sm.src = '/api/slam.jpg?' + Date.now(); }
+    // the SLAM map picture, only in a run with [slam] on
+    if (last && last.slam_map) { box.style.display = 'block'; sm.src = '/api/slam.jpg?' + Date.now(); }
   }
 }
 setInterval(poll, __POLL_MS__); poll();

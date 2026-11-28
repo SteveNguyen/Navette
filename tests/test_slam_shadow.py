@@ -94,6 +94,46 @@ def test_first_run_makes_the_map_second_relocalises_and_merges(tmp_path, seq, mo
     assert np.allclose(new[0][:2], m1.poses[0][:2], atol=1e-6)
 
 
+def test_the_map_is_saved_at_each_stop_once_and_mapping_goes_on(tmp_path, seq):
+    """A checkpoint (the robot stopped) writes the home map; another one with nothing new writes nothing; driving
+    on after it and saving again holds every frame once (no chunk merged twice); the exit adds nothing new."""
+    cfg = slam_cfg(tmp_path)
+    path = str(tmp_path / "maps" / "flat.npz")
+    full = SlamShadow(cfg, "flat", "full", log=lambda m: None)  # the same frames without a checkpoint
+    feed(full, seq)
+    n_full = len(full.chunk.as_map().submaps)
+
+    logs = []
+    a = SlamShadow(cfg, "flat", "run1", log=logs.append)
+    a.request_checkpoint()                    # nothing driven yet: nothing to save
+    assert not a.saving and not os.path.exists(path)
+    feed(a, seq, 0, 150)
+    a.request_checkpoint()
+    assert not a.saving and os.path.exists(path) and a.status.startswith("map saved")
+    m1 = mapstore.load(path, a.vocab)
+    mtime = os.path.getmtime(path)
+    a.request_checkpoint()                    # stopped again, nothing new: not written again
+    assert os.path.getmtime(path) == mtime
+    feed(a, seq, 150)                         # driving on after the save
+    a.request_checkpoint()
+    m2 = mapstore.load(path, a.vocab)
+    assert len(m2.submaps) > len(m1.submaps)
+    assert a.save() == [] and logs[-1] == "slam: saved nothing new"  # the exit: already saved
+    # every frame once: the submaps of the run without checkpoints (each stop may split one; merged twice would
+    # give ~1.7x as many)
+    assert n_full <= len(m2.submaps) <= n_full + 2
+
+
+def test_start_waits_while_the_map_is_saved():
+    c = ctl.Controller(None, 0.15, 0.5)
+    saving = [True]
+    c.start_block = lambda: "saving the map" if saving[0] else ""
+    ok, msg = c.start()
+    assert not ok and msg == "saving the map" and c.state == ctl.IDLE and "saving the map" in c.notice
+    saving[0] = False
+    assert c.start()[0]
+
+
 def test_refine_agree():
     from navette.runtime.slam_shadow import refine_agree
 

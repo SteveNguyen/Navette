@@ -59,6 +59,31 @@ def test_poll_period_follows_the_page_timeout():
     assert "setInterval(poll, 200)" in TestClient(app).get("/").text
 
 
+ZOOM_SCENARIOS = """
+const v0 = {s: 2, tx: 10, ty: -20};
+const pic = (v, px, py) => [(px - v.tx) / v.s, (py - v.ty) / v.s];  // the picture's point under a screen point
+const z = zoomAt(v0, 1.5, 100, 50, 0.5, 12);
+const capped = zoomAt(v0, 100, 0, 0, 0.5, 12);
+console.log(JSON.stringify({before: pic(v0, 100, 50), after: pic(z, 100, 50), s: z.s, capped: capped.s}));
+"""
+
+
+def test_the_slam_map_zooms_about_the_fingers_and_has_a_fit_button():
+    """The SLAM map's zoom (zoomAt, run with Node): the picture's point under the fingers / the mouse stays there;
+    the scale stays within its bounds."""
+    import shutil
+    import subprocess
+
+    html = page.page_html(2.0, 2.0)
+    assert 'id="mapbox"' in html and 'onclick="mapFit()"' in html
+    if shutil.which("node") is None:
+        pytest.skip("no node")
+    js = html[html.index("// BEGIN zoomAt"):html.index("// END zoomAt")]
+    r = subprocess.run(["node", "-e", js + ZOOM_SCENARIOS], capture_output=True, text=True, timeout=30)
+    out = json.loads(r.stdout)
+    assert out["after"] == pytest.approx(out["before"]) and out["s"] == pytest.approx(3.0) and out["capped"] == 12
+
+
 def test_start_stop():
     c, ctrl, _ = client()
     assert c.post("/api/start", json={}).json() == {"ok": True, "status": "starting"}

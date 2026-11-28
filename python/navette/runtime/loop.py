@@ -283,7 +283,8 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
     every navigation step while the controller is DRIVING (not the glance's frames); the frames it keeps go to
     camera.save(frame), which a camera opened for keyframes has.
     slam: a navette.runtime.slam_shadow.SlamShadow (config [slam] on), or None: fed every navigation step and the
-    IMU samples; a START with an unsure pose turns in place first (RelocLook); the map is saved at exit. With
+    IMU samples; a START with an unsure pose turns in place first (RelocLook); the map is saved whenever the
+    robot stops (IDLE again: SlamShadow.request_checkpoint, START waits meanwhile) and at exit. With
     [slam] live, the navigator's pose and map follow its loop closures (navette.runtime.slam_live)."""
     camera, imu, base = robot.camera, robot.imu, robot.base
     fs = free_space(camera)
@@ -313,6 +314,8 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
         ctrl = ctl.Controller(base, cfg.controller.v_max, cfg.controller.w_max, dry_run,
                               stale_s=cfg.perception.stale_s, start_timeout_s=cfg.controller.start_timeout_s,
                               on_command=on_command, log=log, page_timeout_s=cfg.page.timeout_s)
+        if slam is not None:  # a START waits while the map is saved (SlamShadow.request_checkpoint)
+            ctrl.start_block = lambda: "saving the map" if slam.saving else ""
         threading.Thread(target=ctl.command_loop, args=(ctrl, threads_stop, log, cfg.controller.cmd_hz),
                          daemon=True).start()
         robot.on_stop(ctrl.stop)
@@ -369,6 +372,8 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
             wait_ms, w0 = (w1 - w0) * 1e3 - in_read, None
             t = frame.t
             if ctrl.state == ctl.IDLE:
+                if idle_since is None and slam is not None:  # just stopped: save the map now, not only at exit
+                    slam.request_checkpoint()
                 idle_since = t if idle_since is None else idle_since
             else:
                 idle_since = None
