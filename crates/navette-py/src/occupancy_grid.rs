@@ -283,7 +283,21 @@ impl PyOccupancyGrid {
         self.inner.reset();
     }
 
-    /// (obstacle, free) boolean (n, n) grids; the rest is unknown.
+    /// Block the cells holding the fixed-frame points xy (N, 2): obstacles whatever the scans say, until
+    /// reset() (a step the base cannot climb). Ignored before the first update and outside the grid. Returns
+    /// the number of cells newly blocked.
+    fn forbid(&mut self, xy: PyReadonlyArray2<'_, f64>) -> PyResult<usize> {
+        let pts: Vec<Point2> = rows(&xy, "xy")?;
+        Ok(self.inner.forbid(&pts))
+    }
+
+    /// Blocked cells (forbid), boolean (n, n).
+    #[getter]
+    fn forbidden<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<bool>>> {
+        self.grid(py, self.inner.forbidden().to_vec())
+    }
+
+    /// (obstacle, free) boolean (n, n) grids; the rest is unknown. Blocked cells (forbid) are obstacles.
     #[allow(clippy::type_complexity)]
     fn masks<'py>(
         &self,

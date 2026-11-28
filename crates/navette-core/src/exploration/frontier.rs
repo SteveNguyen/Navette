@@ -760,9 +760,14 @@ impl Window {
         let lo = [0, 1].map(|a| min[a].min(rij[a]).saturating_sub(3));
         let hi = [0, 1].map(|a| (max[a].max(rij[a]) + 4).min(n));
         let (h, w) = (hi[0] - lo[0], hi[1] - lo[1]);
-        let crop = |pick: fn(f32, f32) -> bool| -> Vec<bool> {
+        // blocked cells (OccupancyGrid::forbid) are obstacles, as in OccupancyGrid::masks
+        let forbidden = grid.forbidden();
+        let crop = |pick: fn(f32, f32, bool) -> bool| -> Vec<bool> {
             (0..h * w)
-                .map(|c| pick(l[(lo[0] + c / w) * n + lo[1] + c % w], thr))
+                .map(|c| {
+                    let idx = (lo[0] + c / w) * n + lo[1] + c % w;
+                    pick(l[idx], thr, forbidden[idx])
+                })
                 .collect()
         };
         Some(Self {
@@ -770,8 +775,8 @@ impl Window {
             h,
             w,
             robot: [rij[0] - lo[0], rij[1] - lo[1]],
-            obst: crop(|l, thr| l > thr),
-            free: crop(|l, thr| l < -thr),
+            obst: crop(|l, thr, b| b || l > thr),
+            free: crop(|l, thr, b| !b && l < -thr),
         })
     }
 

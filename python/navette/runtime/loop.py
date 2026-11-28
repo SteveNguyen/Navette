@@ -33,6 +33,7 @@ from navette import interfaces as itf
 from navette.runtime import controller as ctl
 from navette.runtime.glance import Glance
 from navette.runtime.localization import OdometryLocalization
+from navette.runtime.pitch_check import PitchCheck, zone_ahead
 from navette.runtime.up import LiveUp
 
 # steps.csv columns shared by the robot run and the replay (step_row)
@@ -372,6 +373,7 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
         t0, t_prev, t_preview, preview_ms, w0 = None, None, 0.0, 0.0, None
         mount_checked = False
         idle_since = None  # frame time the controller became IDLE (IDLE_SAVE_S)
+        pitch_check = PitchCheck()
         status.message = "ready" + (" (DRY RUN)" if dry_run else "")
         log(status.message)
         while not stop_event.is_set():
@@ -482,6 +484,12 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
             req = joystick.get() if mode == "teleop" else None
             if req is not None:  # teleop: the operator's last request, aged by the navigator
                 nav.set_request(*req)
+            # a step the base cannot climb (runtime.pitch_check): block the strip ahead before this step
+            if pitch_check.update(t, pitch_down_deg(up_c), ctrl.state == ctl.DRIVING):
+                grid = nav.grid  # (a test double may have none)
+                n = grid.forbid(zone_ahead(x, y, th, cfg.footprint.radius)) if grid is not None else 0
+                log(f"pitch {pitch_check.excess:+.1f} deg above normal while driving (a step the base cannot "
+                    f"climb?): {n} cells ahead blocked")
             out = nav.step(t, dt, pose, scan, cam_h, a, v, w, v_prev)
             if live is not None:
                 live.poll(nav)  # between navigator calls: a corrected map swapped in, or its rebuild started
