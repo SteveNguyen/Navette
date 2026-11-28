@@ -454,6 +454,10 @@ pub struct FrontierPlanner {
 
 /// Goal mode: the robot is at the goal within this distance (m).
 pub const GOAL_AT_M: f64 = 0.15;
+/// Goal mode: once arrived, the robot stays arrived until farther than this from the goal (m). Robot 1,
+/// 2026-11-28: turning to the goal's heading, the balancing base rolled a few cm past GOAL_AT_M and the goto
+/// went back and forth between arrived and going for 20 s.
+const GOAL_LEAVE_M: f64 = 0.3;
 /// Goal mode: a goal cell that is not traversable (too near a wall) moves to the nearest traversable cell within
 /// this distance (m), else it is unreachable.
 const GOAL_SNAP_M: f64 = 0.3;
@@ -719,7 +723,8 @@ impl FrontierPlanner {
     }
 
     /// Goal mode's plan ([`Self::set_goal`]): on the whole grid, unknown cells traversable, its prior walls a
-    /// cost; arrived within GOAL_AT_M of the goal; a goal cell too near an obstacle moves to the nearest
+    /// cost; arrived within GOAL_AT_M of the goal (and still arrived up to GOAL_LEAVE_M); a goal cell too near an
+    /// obstacle moves to the nearest
     /// traversable cell within GOAL_SNAP_M; no path (obstacles of this run, or the goal outside the grid):
     /// unreachable.
     fn plan_goal(
@@ -732,7 +737,8 @@ impl FrontierPlanner {
     ) {
         let (g, _) = goal;
         self.look = None;
-        if distance(g, [pose.x, pose.y]) <= GOAL_AT_M {
+        let d = distance(g, [pose.x, pose.y]);
+        if d <= GOAL_AT_M || (self.arrived && d <= GOAL_LEAVE_M) {
             (self.done, self.arrived, self.unreachable, self.path, self.target) =
                 (true, true, false, None, Some(g));
             return;
@@ -1098,6 +1104,21 @@ mod tests {
         assert!(p.done() && p.unreachable() && !p.arrived() && p.path().is_none());
         let p = goal_plan(&g, [9.0, 0.0]); // outside the grid
         assert!(p.done() && p.unreachable());
+    }
+
+    #[test]
+    fn goal_mode_stays_arrived_until_the_robot_is_clearly_away() {
+        // robot 1, 2026-11-28: the base rolled a few cm past GOAL_AT_M turning to the goal's heading, and the
+        // goto went back and forth between arrived and going
+        let g = room(0.8);
+        let mut p = goal_plan(&g, [0.1, 0.05]); // the robot at the origin: arrived
+        assert!(p.arrived());
+        p.plan(1.0, Pose2::new(-0.12, 0.0, 0.0), &g, &[], 0.0); // 0.23 m away: still arrived
+        assert!(p.arrived() && p.done() && p.path().is_none());
+        p.plan(2.0, Pose2::new(-0.3, 0.0, 0.0), &g, &[], 0.0); // 0.40 m away: on the way again
+        assert!(!p.arrived() && !p.done() && p.path().is_some());
+        p.plan(3.0, Pose2::new(-0.12, 0.0, 0.0), &g, &[], 0.0); // not arrived before: GOAL_AT_M again
+        assert!(!p.arrived());
     }
 
     fn count(mask: &[bool]) -> usize {
