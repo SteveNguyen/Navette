@@ -12,7 +12,7 @@ from navette.slam.frontend import Submap  # noqa: E402
 from navette.slam.places import (FloorCamera, PlaceDB, PlaceParams, Vocabulary, cluster_votes,  # noqa: E402
                                  floor_relpose, orb_features, relocalise_views, train_vocabulary, verify)
 from navette.slam.metrics import compose  # noqa: E402
-from navette.slam.reloc import local, map_layers, relocalise  # noqa: E402
+from navette.slam.reloc import local, map_layers  # noqa: E402
 
 
 def scene(seed, w=640, h=360):
@@ -169,19 +169,6 @@ def test_local_fit_with_the_anchor_far_from_its_points():
     placed = [r.pose[0] + math.cos(r.pose[2]) * c[0] - math.sin(r.pose[2]) * c[1],
               r.pose[1] + math.sin(r.pose[2]) * c[0] + math.cos(r.pose[2]) * c[1]]
     assert math.hypot(placed[0] - near[:, 0].mean(), placed[1] - near[:, 1].mean()) < 0.06
-
-
-def test_relocalise_takes_the_image_vote_and_rejects_without_one(db, monkeypatch):
-    from navette.slam import places as pl
-
-    pts, obs = room()
-    voted = pl.PlaceResult(True, "ok", (1.5, 1.8, 0.3), votes=5, cluster=5)
-    monkeypatch.setattr(pl, "relocalise_views", lambda *a, **k: voted)
-    r = relocalise(db, [], pts, obs, None)
-    assert r.accepted and r.source == "images" and r.pose == voted.pose
-    monkeypatch.setattr(pl, "relocalise_views", lambda *a, **k: pl.PlaceResult(False, "1 agreeing views < 4"))
-    r = relocalise(db, [], pts, obs, None)
-    assert not r.accepted and r.reason.startswith("images:")
 
 
 def test_map_file_round_trip(tmp_path, db, vocab):

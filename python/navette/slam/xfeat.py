@@ -1,5 +1,5 @@
 """XFeat local features (Potje et al., CVPR 2024, github.com/verlab/accelerated_features, Apache-2.0) for the
-relocalisation (navette.slam.places.relocalise_geo): lighting-robust where ORB is not (office runs 2026-11-24, a
+relocalisation (navette.slam.georeloc.relocalise_geo): lighting-robust where ORB is not (office runs 2026-11-24, a
 morning map queried in the afternoon: ORB 8 of 52 looks placed, XFeat 27 (2 wrong), docs/SLAM.md).
 
 The network (the CNN only, exported to ONNX at one input size by the offline script of docs/SLAM.md) runs through

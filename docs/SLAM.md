@@ -292,6 +292,8 @@ Offline kidnap tests (2026-11-22; 4 recorded runs, 11 spin submaps as looks, tru
 Implemented (offline, not in the runtime): navette.slam.places (vocabulary, PlaceDB, verification, voting),
 navette.slam.reloc (images then local scan refinement), navette.slam.mapstore (map file: submaps, poses,
 keyframe images; atomic write), navette.slam.reloc_eval (the test above on any recorded runs), tests.
+(2026-11-28: the ORB-vote relocalisation and this test were removed: superseded by navette.slam.georeloc;
+navette.slam.reloc keeps the scan refinement, navette.slam.reloc_eval is now georeloc's benchmark.)
 
 Relative pose of a vote (instead of "the robot is at the keyframe"), offline on 562 revisit pairs of 5 runs
 (query and its best verified keyframe; truth = odometry):

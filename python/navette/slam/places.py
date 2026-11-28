@@ -288,7 +288,8 @@ class FloorCamera:
     def from_calib(cls, path, **kw):
         import json
 
-        c = json.load(open(path))
+        with open(path) as f:
+            c = json.load(f)
         return cls(np.array(c["K"], float), np.array(c["D"], float), int(c["image_resolution"][0]), **kw)
 
 

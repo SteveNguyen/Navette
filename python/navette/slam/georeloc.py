@@ -1,33 +1,24 @@
-"""Relocalisation with a relative pose per matched image (docs/SLAM.md): XFeat matches (navette.slam.xfeat) of a
-look's views against the map's keyframe images, each giving the turn and the direction between the two cameras;
-the look's place is where those directions meet.
+"""Relocalisation by XFeat matches (navette.slam.xfeat) of a look's views against the map's keyframe images
+(docs/SLAM.md). Two solvers (GeoParams.solver):
 
-Why (office runs 2026-11-24, a morning map queried with 52 afternoon looks): places.relocalise_views puts the
-robot AT the matched image's pose, while 20 of the 52 looks had no map image within 1 m and 30 deg: even a right
-match was 1-2 m off. And its check (a fundamental matrix) accepts almost anything when the matches lie in one
-thin band of the image, as here (the camera looks down; the carpet has no features, the walls' foot all of
-them). Here, with the same retrieval (this module and navette.slam.xfeat, 2026-11-25): 27 looks placed, 2
-wrong (both pinned by the same few consecutive map images: their poses, or the truth there, may be off), 1
-falsely placed with the near images removed (ORB votes: 8 placed, none wrong); position error median 0.55 m
-against a truth itself ~0.3-0.5 m uncertain (the scan refinement follows).
+- "pnp" (default; relocalise_pnp): the map images' XFeat points triangulated into 3D landmarks at map save
+  (build_landmarks, from the images' metric poses); each view's pose by planar PnP against the landmarks of its
+  best matched map images; the look's anchor where >= pnp_min_views views agree. Needs a map with landmarks and
+  views with their camera attitude. Offline (52 afternoon looks, a morning map, 2026-11-27): 28 right / 0 wrong /
+  0 false, median 0.30 m.
+- "snap" (the fallback for a map without landmarks or views without attitude): per view, the relative pose to
+  its best matched map image (planar_pose: the planar essential matrix in LEVEL camera coordinates, by RANSAC,
+  refined; rejected on one plane (h_max) or a free rotation not a yaw (tilt_max)) gives the anchor's heading; the
+  anchor is put AT that map image (solve_snap), where >= min_views views agree. Offline: 26 right / 2 wrong,
+  median 0.54 m (the views' distance to the map images).
 
-Per view: the map images most similar by ORB words (top orb_top: PlaceDB.retrieve), ranked by their XFeat mutual
-nearest-neighbour count; the best top_c (>= min_matches) get a relative pose (planar_pose):
-  - the matches in LEVEL camera coordinates (the camera's nav pitch undone, FloorCamera);
-  - the base moves on the floor: the planar essential matrix (a yaw, a horizontal direction) by RANSAC, refitted
-    on its inliers; its inliers >= min_inliers;
-  - rejected when its inliers lie on one plane (h_max), or when the matches' free essential matrix is not a floor
-    motion (tilt_max: an alias, a camera not level);
-  -> the yaw between the cameras (the anchor's heading) and the direction from the view to the map image: a ray
-     the anchor lies on (no scale from one image).
-A look: its rays clustered by anchor heading (cluster_deg); in the best cluster, the point the rays of the most
-distinct views pass near (within ray_deg seen from the map image, ray_near_m..ray_m; candidates: the rays'
-pairwise intersections and their own origins) and triangulated (among its rays, two from map images spot_m
-apart crossing at cross_deg: rays from one map spot all meet there whatever the distance), then least squares
-over those rays; accepted with >= min_views views.
+Why not the ORB votes (places.relocalise_views): they put the robot at the matched image's pose too, and their
+check (a fundamental matrix) accepts almost anything when the matches lie in one thin band of the image, as here
+(the camera looks down): offline 8 placed. A "rays" solver (the anchor where the relative poses' directions
+meet) was dropped: those directions are noise on real images (8 right / 4 wrong).
 
-CM4 cost (2026-11-25, 12 views, orb_top 30): ~2.2 s of matching, ~1.5 s of relative poses, plus the 12 views'
-XFeat features (0.1 s each, during the turn).
+Candidates of a view, both solvers: the map images most similar by ORB words (top orb_top: PlaceDB.retrieve),
+ranked by their XFeat mutual nearest-neighbour count (>= min_matches).
 """
 import math
 from dataclasses import dataclass, replace
@@ -51,24 +42,15 @@ class GeoParams:
     #                             synthetic walls: a right and a 50 deg wrong motion explained all; never seen offline)
     tilt_max: float = 6.0       # no ray when the matches' free rotation is this far from a yaw, deg (spin pairs
     #                             offline: median 3.5). Offline: off -> 3 false; on -> 1
-    min_inliers: int = 20       # planar inliers of a ray (offline: 15 -> 27 right, 4 wrong, 3 false; 20 -> 27, 2, 1)
-    cluster_deg: float = 15.0   # rays of one place: anchor headings within this
-    ray_m: float = 0.3          # a ray supports a point passing within this ...
-    ray_deg: float = 5.0        # ... and, when > 0, within this angle seen from the map image (s tan(ray_deg),
-    ray_near_m: float = 0.1     # at least ray_near_m): a point near the image is not "on" every ray from it.
-    #                             Offline (52 looks, an earlier version): 0 -> 24 right 1 wrong; 5 -> 24, 0; 10 -> 22, 2
-    min_views: int = 3          # distinct views supporting the place (a margin over the best other place, as the
-    #                             ORB votes': offline, 1.5x lost 8 right looks and no false one)
+    min_inliers: int = 20       # planar inliers of a relative pose (offline, an earlier solver: 15 -> 27 right,
+    #                             4 wrong, 3 false; 20 -> 27, 2, 1)
+    cluster_deg: float = 15.0   # snap: votes of one place have anchor headings within this
+    min_views: int = 3          # snap: distinct views supporting the place (a margin over the best other place,
+    #                             as the ORB votes': offline, 1.5x lost 8 right looks and no false one)
     other_m: float = 1.0        # another place: this far (or another heading); reported as PlaceResult.second
-    spot_m: float = 0.3         # a place must be triangulated: supported by rays from two map images this far apart
-    cross_deg: float = 10.0     # ... crossing at this angle at least. Rays from one spot (a map look: its images
-    #                             all at one pose) all "meet" at that spot whatever the distance: robot run
-    #                             2026-11-25, placements put exactly on such spots, 1-2 m off
-    ray_min_m: float = 0.3      # a ray supports only points this far along it: near its map image every ray from
-    #                             that image passes (same run: a spot's 7 rays of random directions + 1 crossing)
     solver: str = "pnp"         # "pnp": each view's pose from the map's 3D landmarks (relocalise_pnp; needs a map
     #                             with landmarks and views with their camera attitude, else "snap"); "snap": each
-    #                             view AT its matched map image (solve_snap); "rays": where the rays meet (solve_rays)
+    #                             view AT its matched map image (solve_snap)
     snap_m: float = 1.0         # snap: votes of one place lie within this (map images up to ~1 m apart share views)
     # --- landmarks (build_landmarks): each map image's points triangulated with nearby map images (known poses)
     lm_partners: int = 8        # the nearest map images ...
@@ -266,9 +248,10 @@ def sampson(x1, x2, E):
 
 
 def view_rays(db, view, vi, camera, p, mask=None, image_width=640):
-    """The rays of one view: [(anchor heading, qx, qy, ux, uy, view index, entry, inliers)]; the anchor lies at
-    q - s u, s >= 0 (u: the direction from the view to the map image, map frame). view: (ORB keypoints, ORB
-    descriptors, rel, (XFeat keypoints, descriptors)); rel as places.relocalise_views."""
+    """The relative poses of one view to its best matched map images, as rays: [(anchor heading, qx, qy, ux, uy,
+    view index, entry, inliers)]; the anchor lies at q - s u, s >= 0 (u: the direction from the view to the map
+    image, map frame; solve_snap takes s = 0). view: (ORB keypoints, ORB descriptors, rel, (XFeat keypoints,
+    descriptors)); rel as places.relocalise_views."""
     _, desc, rel, (xk, xd) = view
     dx, dy, dth = (0.0, 0.0, float(rel)) if np.ndim(rel) == 0 else (float(v) for v in rel)
     scored = []
@@ -294,11 +277,11 @@ def view_rays(db, view, vi, camera, p, mask=None, image_width=640):
 
 
 def solve_snap(rays, p):
-    """(anchor pose, supporting rays, distinct views of the best other place) as solve_rays, each ray taken at its
-    origin: the anchor as if the view's camera stood at the matched map image (heading from the relative pose's
-    yaw). The place: the ray origins within snap_m and cluster_deg of one origin with the most distinct views;
-    pose = their median (heading: median offset from the circular mean). Precision: the views' distance to the
-    map images (the map's spots), ~1 m."""
+    """(anchor pose (x, y, heading), supporting rays, distinct views of the best other place), or (None, [], 0)
+    without rays. Each ray taken at its origin: the anchor as if the view's camera stood at the matched map image
+    (heading from the relative pose's yaw). The place: the ray origins within snap_m and cluster_deg of one origin
+    with the most distinct views; pose = their median (heading: median offset from the circular mean). Precision:
+    the views' distance to the map images (the map's spots), ~1 m."""
     def around(r0):
         return [r for r in rays if math.hypot(r[1] - r0[1], r[2] - r0[2]) <= p.snap_m
                 and abs(math.degrees(wrap(r[0] - r0[0]))) <= p.cluster_deg]
@@ -318,83 +301,20 @@ def solve_snap(rays, p):
     return (x, y, h), sup, second
 
 
-def solve_rays(rays, p):
-    """(anchor pose (x, y, heading), supporting rays, distinct views supporting the best other place) of the place
-    the rays of the most distinct views meet, or (None, [], 0)."""
-    best = (0, [])
-    seen, cands = set(), []  # cands: (views, point, cluster heading) of every candidate point
-    for r0 in rays:
-        sel = [r for r in rays if abs(math.degrees(wrap(r[0] - r0[0]))) <= p.cluster_deg]
-        key = tuple(id(r) for r in sel)
-        if key in seen:
-            continue
-        seen.add(key)
-        pts = [(r[1], r[2]) for r in sel]  # a ray's origin: the view at the map image (s = 0)
-        for i in range(len(sel)):
-            for j in range(i + 1, len(sel)):
-                a, b = sel[i], sel[j]
-                M = np.array([[-a[3], b[3]], [-a[4], b[4]]])
-                if abs(np.linalg.det(M)) < 0.2:  # near parallel
-                    continue
-                s = np.linalg.solve(M, np.array([b[1] - a[1], b[2] - a[2]]))
-                if s[0] >= -p.ray_m and s[1] >= -p.ray_m:
-                    pts.append((a[1] - s[0] * a[3], a[2] - s[0] * a[4]))
-        S = np.array([r[1:5] for r in sel])
-        D = np.array(pts)[:, None, :] - S[None, :, :2]
-        s = -(D[..., 0] * S[:, 2] + D[..., 1] * S[:, 3])  # how far along -u
-        dist = np.where(s < 0, np.hypot(D[..., 0], D[..., 1]), np.abs(D[..., 0] * S[:, 3] - D[..., 1] * S[:, 2]))
-        tol = p.ray_m if p.ray_deg <= 0 else np.clip(np.maximum(s, 0) * math.tan(math.radians(p.ray_deg)),
-                                                     p.ray_near_m, p.ray_m)
-        # a ray supports only points ray_min_m along it: nearer, a point is "on" every ray from that map image
-        # (and a short baseline's direction is noise)
-        ok = (dist <= tol) & (s >= p.ray_min_m)
-        # triangulated: among a point's supporting rays, two from map images spot_m apart crossing at cross_deg
-        far = np.hypot(S[:, None, 0] - S[None, :, 0], S[:, None, 1] - S[None, :, 1]) >= p.spot_m
-        crossing = np.abs(S[:, None, 2] * S[None, :, 3] - S[:, None, 3] * S[None, :, 2]) \
-            >= math.sin(math.radians(p.cross_deg))
-        okf = ok.astype(float)
-        tri = np.einsum("ki,ij,kj->k", okf, (far & crossing).astype(float), okf) > 0
-        views = np.array([r[5] for r in sel])
-        for k in range(len(pts)):
-            if not tri[k]:
-                continue
-            n = len(set(views[ok[k]]))
-            cands.append((n, pts[k], r0[0]))
-            if n > best[0]:
-                best = (n, [r for r, o in zip(sel, ok[k]) if o])
-    sup = best[1]
-    if not sup:
-        return None, [], 0
-    A, b = np.zeros((2, 2)), np.zeros(2)
-    for r in sup:  # least squares: the point nearest to the supporting rays' lines
-        nrm = np.array([-r[4], r[3]])
-        A += np.outer(nrm, nrm)
-        b += np.outer(nrm, nrm) @ np.array([r[1], r[2]])
-    x, y = np.linalg.lstsq(A + 1e-6 * np.eye(2), b, rcond=None)[0]
-    h = math.atan2(sum(math.sin(r[0]) for r in sup), sum(math.cos(r[0]) for r in sup))
-    # the best other place: a candidate point other_m away, or of another heading
-    second = max((n for n, pt, hc in cands if math.hypot(pt[0] - x, pt[1] - y) > p.other_m
-                  or abs(math.degrees(wrap(hc - h))) > p.cluster_deg), default=0)
-    return (float(x), float(y), h), sup, second
-
-
 def relocalise_geo(db, views, camera, p=None, mask=None, image_width=640):
     """views: [(ORB keypoints, ORB descriptors, rel, (XFeat keypoints, descriptors))], rel as
     places.relocalise_views; db: a PlaceDB with XFeat features (has_xfeat). The anchor pose in the map frame, or
     not accepted (a places.PlaceResult: votes = rays, cluster = supporting views, entries = their map images)."""
     p = p or GeoParams()
-    if p.solver == "pnp":
-        if getattr(db, "has_landmarks", False) and all(len(v) > 4 and v[4] is not None for v in views):
-            return relocalise_pnp(db, views, camera, p, mask, image_width)
-        p = replace(p, solver="snap")  # a map without landmarks, or views without their camera attitude
+    if p.solver == "pnp" and getattr(db, "has_landmarks", False) and \
+            all(len(v) > 4 and v[4] is not None for v in views):
+        return relocalise_pnp(db, views, camera, p, mask, image_width)
+    # the snap: asked for, or a map without landmarks, or views without their camera attitude
     rays = [r for vi, v in enumerate(views) for r in view_rays(db, v, vi, camera, p, mask, image_width)]
-    pose, sup, second = (solve_snap if p.solver == "snap" else solve_rays)(rays, p)
+    pose, sup, second = solve_snap(rays, p)
     n = len({r[5] for r in sup})
     res = PlaceResult(False, "", votes=len(rays), cluster=n, second=second, entries=[r[6] for r in sup],
                       all_votes=[(r[1], r[2], r[0], float(r[7]), r[6], r[5]) for r in rays])
-    if pose is None and rays:
-        res.reason = f"no place where rays from distinct map images cross ({len(rays)} matched images)"
-        return res
     if n < p.min_views:
         res.reason = f"{n} agreeing views < {p.min_views} ({len(rays)} matched images)"
         return res

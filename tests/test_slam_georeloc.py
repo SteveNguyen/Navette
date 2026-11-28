@@ -248,22 +248,6 @@ def test_planar_pose_rejects_a_tilted_camera():
     assert r is None or r[2] < p.min_inliers  # no floor motion explains the matches: no ray
 
 
-RAYS = georeloc.GeoParams(solver="rays")
-
-
-def test_rays_relocalise_between_the_map_images():
-    """The look's spot is 0.5-0.8 m from every map image: the rays solver places it where it is (synthetic: exact
-    matches all over the image; on real images the rays' directions are noise), heading right."""
-    rng = np.random.default_rng(5)
-    pts, desc = room()
-    ref = map_ref(pts, desc, rng)
-    anchor = (3.7, 3.6, 0.4)
-    r = georeloc.relocalise_geo(ref, look(pts, desc, anchor, rng), CAM, RAYS)
-    assert r.accepted, r.reason
-    assert math.hypot(r.pose[0] - anchor[0], r.pose[1] - anchor[1]) < 0.15
-    assert abs(math.degrees(georeloc.wrap(r.pose[2] - anchor[2]))) < 3
-
-
 def test_snap_puts_a_look_at_the_nearby_map_spot_heading_right():
     """The default solver: the look 0.15 m from a map spot (the others 3 m away or more) -> placed at that spot,
     heading from the yaws. (On the dense grid every spot matches about equally: synthetic clutter, no nearest.)"""
@@ -286,57 +270,6 @@ def test_snap_counts_distinct_views_and_reports_the_other_place():
     pose, sup, second = georeloc.solve_snap(rays, georeloc.GeoParams())
     assert len({r[5] for r in sup}) == 3 and second == 2
     assert abs(pose[0] - 1.05) < 1e-9 and abs(pose[1] - 1.05) < 1e-9
-
-
-def test_relocalise_while_driving_views_placed_by_odometry():
-    """A retry (rays solver): views along a drive, rel = each camera pose in the anchor's frame."""
-    rng = np.random.default_rng(6)
-    pts, desc = room()
-    ref = map_ref(pts, desc, rng)
-    anchor = np.array([5.2, 4.1, 2.0])
-    r = georeloc.relocalise_geo(ref, drive_views(pts, desc, anchor, rng), CAM, RAYS)
-    assert r.accepted, r.reason
-    assert math.hypot(r.pose[0] - anchor[0], r.pose[1] - anchor[1]) < 0.2
-    assert abs(math.degrees(georeloc.wrap(r.pose[2] - anchor[2]))) < 3
-
-
-def rays_to(spots, robot, heading=0.3):
-    """Rays (as view_rays) of one view per map spot, each from the spot towards the robot: u = from robot to spot."""
-    out = []
-    for vi, (qx, qy) in enumerate(spots):
-        d = math.hypot(qx - robot[0], qy - robot[1])
-        out.append((heading, qx, qy, (qx - robot[0]) / d, (qy - robot[1]) / d, vi, vi, 50))
-    return out
-
-
-def test_rays_from_one_map_spot_are_not_a_place():
-    """A map look (all its images at one pose) matched by 4 views: the rays all start at that spot and meet only
-    there, whatever the robot's distance: no place (robot run 2026-11-25: placements 1-2 m off)."""
-    spot = (3.0, 2.3)
-    robot_dirs = [(4.5, 2.3), (3.0, 4.0), (1.8, 1.0), (4.2, 3.4)]  # each view sees the spot from another side
-    rays = [(0.3, spot[0], spot[1], (spot[0] - x) / math.hypot(spot[0] - x, spot[1] - y),
-             (spot[1] - y) / math.hypot(spot[0] - x, spot[1] - y), vi, vi, 50) for vi, (x, y) in enumerate(robot_dirs)]
-    pose, sup, _ = georeloc.solve_rays(rays, georeloc.GeoParams())
-    assert pose is None and sup == []
-
-
-def test_a_spots_rays_and_one_crossing_ray_are_not_a_place():
-    """Rays of random directions from one spot (their origins all "meet" there) and one ray from another spot
-    through it: the near rays do not count, one ray is not a place."""
-    spot = (5.6, 2.9)
-    rays = [(0.0, spot[0], spot[1], math.cos(t), math.sin(t), vi, vi, 50)
-            for vi, t in enumerate(np.radians([-137, -8, -103, -146, 10]))]
-    rays += rays_to([(6.1, 3.7)], (5.6, 2.9))[:1]
-    rays[-1] = rays[-1][:5] + (9, 9, 50)
-    pose, _, _ = georeloc.solve_rays(rays, georeloc.GeoParams())
-    assert pose is None
-
-
-def test_rays_from_distinct_map_spots_meet_at_the_robot():
-    robot = (2.0, 1.0)
-    pose, sup, _ = georeloc.solve_rays(rays_to([(3.5, 1.2), (2.4, 2.8), (0.8, 2.5)], robot), georeloc.GeoParams())
-    assert pose is not None and len(sup) == 3
-    assert math.hypot(pose[0] - robot[0], pose[1] - robot[1]) < 0.01
 
 
 def test_no_place_when_the_map_never_saw_it():
@@ -456,6 +389,20 @@ def test_pnp_relocalises_a_look_between_the_map_images():
     # views without their attitude, or a map without landmarks: the snap
     snap = georeloc.relocalise_geo(ref, [v[:4] for v in views], CAM)
     assert snap.reason.startswith("ok") and math.hypot(snap.pose[0] - anchor[0], snap.pose[1] - anchor[1]) > 0.3
+
+
+def test_pnp_relocalises_while_driving_views_placed_by_odometry():
+    """A retry: views along a drive, rel = each camera pose in the anchor's frame (relocalise_pnp moves each
+    view's pose back by its rel)."""
+    rng = np.random.default_rng(6)
+    pts, desc = room()
+    ref = lm_map(pts, desc, rng)
+    anchor = np.array([5.2, 4.1, 2.0])
+    views = [(*v, ATT) for v in drive_views(pts, desc, anchor, rng)]
+    r = georeloc.relocalise_geo(ref, views, CAM)
+    assert r.accepted, r.reason
+    assert math.hypot(r.pose[0] - anchor[0], r.pose[1] - anchor[1]) < 0.05
+    assert abs(math.degrees(georeloc.wrap(r.pose[2] - anchor[2]))) < 0.5
 
 
 def test_map_keeps_attitudes_and_landmarks_and_moves_them(tmp_path, vocab):

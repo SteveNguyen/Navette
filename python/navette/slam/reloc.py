@@ -1,10 +1,7 @@
-"""Relocalisation in a saved map (docs/SLAM.md, version 2, item 3): where is this 360 deg look in the map?
-
-Two stages:
-1. Images (navette.slam.places): the look's views vote for an anchor pose; this decides accept / reject.
-2. Floor scan, local (local()): the look's spin submap matched around the voted pose, in the map's obstacle
-   points; its result replaces the vote when it passes the loop-closure checks (it mostly sharpens the heading:
-   offline, median 6.5 -> 3.2 deg, position unchanged ~0.2 m).
+"""Floor-scan refinement of a relocalisation (docs/SLAM.md, version 2, item 3): local() matches a look's spin
+submap around a pose found from the images (navette.slam.georeloc), in the map's obstacle points (map_layers),
+with the loop-closure checks. It mostly sharpens the heading (offline, ORB votes: median 6.5 -> 3.2 deg, position
+unchanged ~0.2 m).
 
 A global search over the floor-scan map alone was tried and dropped: offline (4 recorded runs, 11 looks) the true
 place often scored lower than a wrong one (2 m scan views do not tell a home's places apart); it never accepted a
@@ -39,13 +36,11 @@ class RelocResult:
     accepted: bool
     reason: str
     pose: tuple | None = None    # anchor pose of the look in the map frame
-    source: str = ""             # "scan" (refined) or "images" (the vote) for an accepted result
-    score: float = 0.0           # local(): the match's score
+    score: float = 0.0           # the match's score
     n: int = 0
     n_obs: int = 0
     sigma_xy: float = float("nan")
     sigma_th: float = float("nan")
-    places: object = None        # the places.PlaceResult (relocalise())
 
 
 def map_layers(submaps, poses):
@@ -106,23 +101,5 @@ def local(map_points, map_observed, query, guess, params=None, floor_at_guess=Fa
     why = _check(r, p)
     cov = np.asarray(r["covariance"], float)
     pose = compose(np.asarray(r["pose"], float)[None], np.array([[-c[0], -c[1], 0.0]]))[0]  # back to the anchor
-    return RelocResult(why is None, why or "ok", tuple(float(v) for v in pose), "scan", float(r["score"]),
+    return RelocResult(why is None, why or "ok", tuple(float(v) for v in pose), float(r["score"]),
                        int(r["n"]), int(r["observed"]), math.sqrt(r["xy_eigenvalues"][1]), math.sqrt(cov[2, 2]))
-
-
-def relocalise(db, views, map_points, map_observed, query, place_params=None, params=None, mask=None, camera=None):
-    """The look (views: places.relocalise_views; query: its spin submap's obstacle points, anchor frame) in the
-    map: accepted from the images, refined by local() when that passes its checks."""
-    from navette.slam.places import relocalise_views
-
-    pl = relocalise_views(db, views, place_params, mask, camera)
-    if not pl.accepted:
-        return RelocResult(False, f"images: {pl.reason}", places=pl)
-    out = RelocResult(True, "ok", pl.pose, "images", places=pl)
-    if query is not None and len(query):
-        r = local(map_points, map_observed, query, pl.pose, params)
-        if r.accepted:
-            r.places = pl
-            return r
-        out.reason = f"ok (scan refinement not used: {r.reason})"
-    return out
