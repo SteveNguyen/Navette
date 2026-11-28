@@ -252,7 +252,8 @@ def load_imu_fifo(path):
     """imu_fifo.py log -> (t_gyro, gyro rad/s, t_acc, acc m/s^2, info). Times in time.monotonic s."""
     with open(path) as f:
         head = json.loads(f.readline())
-        recs = [json.loads(line) for line in f]
+        # a power cut mid-write leaves a tail of NUL bytes (robot 1, 2026-11-28): such lines are skipped
+        recs = [json.loads(line) for line in f if line.strip("\x00 \n")]
     g = np.array([v for r in recs for v in r["g"]], float).reshape(-1, 3)
     a = np.array([v for r in recs for v in r["a"]], float).reshape(-1, 3)
     t0 = [r["t0"] for r in recs]

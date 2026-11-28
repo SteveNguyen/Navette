@@ -31,8 +31,8 @@ def make_run(d, base=True, fifo=False, fallback_t=None, steps=None, args=None, p
     base.jsonl: the base driving forward at V from t = 9.6 s (wheel angles as the firmware signs them).
     fallback_t: the robot switched to the daemon IMU then (meta imu_fallback_t); state.jsonl then holds a daemon
     IMU tilted by 10 deg (camera looking up), so the switch shows in the pitch. steps: robot steps.csv rows
-    {frame: (run, v_prev)} or {frame: (run, v_prev, state)}. args: meta.json "args". power_cut: base.jsonl ends
-    with a line of NUL bytes, as a power cut mid-write leaves it."""
+    {frame: (run, v_prev)} or {frame: (run, v_prev, state)}. args: meta.json "args". power_cut: base.jsonl,
+    state.jsonl and imu_fifo.jsonl end with a line of NUL bytes, as a power cut mid-write leaves them."""
     os.makedirs(d / "frames")
     meta = {"robot": {"imu_fallback_t": fallback_t}}
     if args is not None:
@@ -50,6 +50,8 @@ def make_run(d, base=True, fifo=False, fallback_t=None, steps=None, args=None, p
                 f.write(json.dumps({"t": round(float(t), 4), "kind": "imu",
                                     "accelerometer": [0, 9.81 * np.sin(tilt), 9.81 * np.cos(tilt)],
                                     "gyroscope": [0, 0, 0], "quaternion": [1, 0, 0, 0]}) + "\n")
+        if power_cut:
+            f.write("\x00" * 3893)  # robot 1, 2026-11-28: every log ended so
     if steps is not None:
         req = any(len(v) > 3 for v in steps.values())  # (run, v_prev, state, v_req, w_req): with the request
         with open(d / "steps.csv", "w") as f:
@@ -64,6 +66,8 @@ def make_run(d, base=True, fifo=False, fallback_t=None, steps=None, args=None, p
                 n = 8  # 400 Hz
                 f.write(json.dumps({"t0": float(t), "t": float(t) + 0.002, "g": [0, 0, 0] * n, "gov": False,
                                     "a": [0, 0, 10920] * n, "st": [], "an": 7 * n}) + "\n")
+            if power_cut:
+                f.write("\x00" * 1095)
     if base:
         wl = -V / R  # both wheels turn 'backward' in their own sign for a forward drive (poussah_link.Odometry)
         with open(d / "base.jsonl", "w") as f:
@@ -142,8 +146,10 @@ def test_replay_pose_of_the_frame_s_arrival_without_pose_at_capture(tmp_path):
     assert x == pytest.approx(V * (t - 9.6), abs=V * 0.021)
 
 
-def test_replay_of_a_run_cut_by_a_power_loss(tmp_path):
-    rows = replay(tmp_path, pose_at_capture=False, power_cut=True)
+@pytest.mark.parametrize("fifo", [False, True])
+def test_replay_of_a_run_cut_by_a_power_loss(tmp_path, fifo):
+    rows = replay(tmp_path, pose_at_capture=False, power_cut=True, fifo=fifo)
+    assert rows
     t = FRAMES_T[[int(r["frame"]) for r in rows]]
     assert np.array([float(r["x"]) for r in rows]) == pytest.approx(V * (t - 9.6), abs=V * 0.021)
 

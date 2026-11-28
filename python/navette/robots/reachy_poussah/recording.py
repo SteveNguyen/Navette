@@ -44,6 +44,8 @@ class Recording:
         t, acc, gyro, pose_t, poses = [], [], [], [], []
         with open(os.path.join(run_dir, "state.jsonl")) as f:
             for line in f:
+                if not line.strip("\x00 \n"):  # a power cut's tail of NUL bytes (as base.jsonl)
+                    continue
                 rec = json.loads(line)
                 if rec["kind"] == "imu":
                     t.append(rec["t"])
