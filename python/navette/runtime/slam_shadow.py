@@ -242,6 +242,11 @@ def merge(a, b):
 CONSIST_FREE_MAX = 0.35  # MapCheck: a new submap disagrees when more than this fraction of its wall points ...
 CONSIST_TOL_M = 0.15     # ... lie on the saved map's observed floor, farther than this from its walls
 CONSIST_RES = 0.05
+# MapCheck's walls: a cell is one when more than this fraction of the saved submaps seeing it hit it (prior_layers).
+# Not the goto prior's 0.5: robot 1, 2026-11-29, against a map whose corridor walls were smeared over 0.3-0.4 m by
+# earlier runs, the 0.5 walls were full of holes and good runs failed (53 of 80 submaps, 0-4% of their points off
+# the union's walls); at 0.2: 2 of 80 and 2 of 92, and a drifted run's worst submaps (0.54-0.69) still out.
+CONSIST_WALL_FRAC = 0.2
 
 
 class MapCheck:
@@ -255,7 +260,8 @@ class MapCheck:
     def __init__(self, saved):
         import cv2
 
-        walls, seen = prior_layers(saved.submaps, np.asarray(saved.poses, float).reshape(-1, 3), CONSIST_RES)
+        walls, seen = prior_layers(saved.submaps, np.asarray(saved.poses, float).reshape(-1, 3), CONSIST_RES,
+                                   CONSIST_WALL_FRAC)
         self.empty = not len(seen)
         if self.empty:
             return

@@ -175,6 +175,22 @@ def test_a_submap_whose_walls_lie_on_the_saved_floor_disagrees():
     assert check.free_fraction(new_area, np.zeros(3)) == 0.0
 
 
+def test_a_good_submap_agrees_with_a_smeared_saved_map():
+    """Robot 1, 2026-11-29: earlier runs had smeared the corridor walls over 0.3-0.4 m, each copy hit by fewer
+    than half the submaps seeing it; with the goto prior's walls (> 0.5) the check found no wall there and failed
+    the good runs (53 of 80 submaps). Saved: 5 submaps of the room, its x = 0 wall at x = 0 / 0.15 / 0.3 (2, 2
+    and 1 of them). A new submap on one copy agrees; one across the floor still does not."""
+    walls, floor = _square(0.0, 0.0, 3.0)
+    on_x0 = np.abs(walls[:, 0]) < 1e-9
+    subs = [_room_submap(np.where(on_x0[:, None], walls + [dx, 0.0], walls), floor) for dx in (0, 0, .15, .15, .3)]
+    saved = mapstore.SavedMap(subs, np.zeros((5, 3)), None, {})
+    check = slam_shadow.MapCheck(saved)
+    good = _room_submap(walls[on_x0] + [0.15, 0.0], floor)
+    across = _room_submap(np.c_[np.full(41, 1.5), np.linspace(0.5, 2.5, 41)], floor)
+    assert check.free_fraction(good, np.zeros(3)) < 0.05
+    assert check.free_fraction(across, np.zeros(3)) > 0.9
+
+
 def test_a_disagreeing_submap_is_held_out_with_its_images():
     walls, floor = _square(0.0, 0.0, 3.0)
     saved = mapstore.SavedMap([_room_submap(walls, floor)], np.zeros((1, 3)), None, {})
