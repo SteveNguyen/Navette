@@ -261,7 +261,8 @@ def test_reachy_config_gives_the_core_defaults_exactly():
     p = loop.navigator_params(cfg)
     # the core's defaults, plus the frontier choice of 2026-11-29 (gain_k, near_m, near_timeout_s: 0 in the core)
     assert p["frontier"] == navette.FrontierParams(gain_k=loop.FRONTIER_GAIN_K, near_m=loop.NEAR_M,
-                                                   near_timeout_s=loop.NEAR_TIMEOUT_S)
+                                                   near_timeout_s=loop.NEAR_TIMEOUT_S,
+                                                   give_up_bans=loop.GIVE_UP_BANS)
     # the Navigator's own default, but the switches this robot turns on
     assert p["explore"] == navette.ExploreParams(rotate_in_place=True, **REACHY_SWITCHES)
     core = navette.ExploreParams()

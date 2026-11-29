@@ -46,7 +46,6 @@ const SAME_TARGET_M: f64 = 0.3;
 /// near_timeout_s counts only while the target is within this of the robot's heading (deg): about the camera's
 /// half field of view, so the camera looks at it.
 const NEAR_FACING_DEG: f64 = 35.0;
-
 /// Planner parameters. The defaults are the ones tuned on Reachy Mini.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FrontierParams {
@@ -87,6 +86,10 @@ pub struct FrontierParams {
     /// forth.
     pub near_m: f64,
     pub near_timeout_s: f64,
+    /// A frontier banned this many times (within ban_r) is given up for good (0: never; bans only expire). Robot
+    /// 1, 2026-11-29: with only banned frontiers left the planner retried the oldest at once, and two unreachable
+    /// doorway targets alternated every target_timeout_s, the robot turning between them.
+    pub give_up_bans: u32,
 }
 
 impl Default for FrontierParams {
@@ -108,6 +111,7 @@ impl Default for FrontierParams {
             gain_k: 0.0,
             near_m: 0.0,
             near_timeout_s: 0.0,
+            give_up_bans: 0,
         }
     }
 }
@@ -483,9 +487,11 @@ pub struct FrontierPlanner {
     target_since: f64,
     /// Time the robot first came within near_m of the current target (s), if it has.
     near_since: Option<f64>,
-    /// Targets given up after near_timeout_s (the camera could not see them from near): their frontier cells
-    /// (within ban_r) count as explored for good, so the exploration can end.
+    /// Targets given up after near_timeout_s (the camera could not see them from near) or banned give_up_bans
+    /// times: their frontier cells (within ban_r) count as explored for good, so the exploration can end.
     given_up: Vec<Point2>,
+    /// How many times each place was banned (give_up_bans).
+    ban_counts: Vec<(Point2, u32)>,
     /// The last plan found no reachable frontier.
     done: bool,
     /// Banned targets: (time of the ban, point), oldest first.
@@ -529,9 +535,12 @@ const PRIOR_K: f64 = 60.0;
 /// 2026-11-29: as obstacles, one bump on the living-room doorstep closed the room and the exploration
 /// "finished".
 const COSTLY_K: f64 = 60.0;
-/// Goal mode, with a prior: extra cost per metre of path where neither the saved map nor the scans have been
-/// (3x a known cell's): the plan keeps to the mapped flat.
-const PRIOR_UNKNOWN_K: f64 = 2.0;
+/// Goal mode: the saved walls' cost reaches this far beyond `clear` (m): the voted walls of a multi-run map are
+/// dotted, and the plan slipped through their gaps (robot 1, 2026-11-29).
+const PRIOR_WALL_EXTRA_M: f64 = 0.1;
+/// Goal mode: a cell farther than this (m) from any cell the saved map observed (and not seen free, not driven)
+/// is not traversable; nearer, it is a hole of the moved prior's sampling.
+const PRIOR_SEEN_GAP_M: f64 = 0.1;
 
 impl FrontierPlanner {
     /// An error if a parameter is invalid ([`FrontierParams::validate`]).
@@ -544,6 +553,7 @@ impl FrontierPlanner {
             target_since: 0.0,
             near_since: None,
             given_up: Vec::new(),
+            ban_counts: Vec::new(),
             done: false,
             banned: Vec::new(),
             frontier: Vec::new(),
@@ -637,6 +647,21 @@ impl FrontierPlanner {
         }
         if let Some(target) = self.target.take() {
             self.banned.push((t, target));
+            if self.params.give_up_bans > 0 {
+                // the same place banned again: given up for good once banned give_up_bans times
+                let r = self.params.ban_r;
+                match self.ban_counts.iter_mut().find(|(q, _)| distance(*q, target) < r) {
+                    Some((_, n)) => *n += 1,
+                    None => self.ban_counts.push((target, 1)),
+                }
+                if self
+                    .ban_counts
+                    .iter()
+                    .any(|&(q, n)| n >= self.params.give_up_bans && distance(q, target) < r)
+                {
+                    self.given_up.push(target);
+                }
+            }
         }
         self.path = None;
     }
@@ -903,26 +928,33 @@ impl FrontierPlanner {
         g: Point2,
     ) -> Option<Vec<Point2>> {
         let (h, w, res) = (win.h, win.w, grid.params().res);
-        let (trav, mut cost, _) = self.traversable(win, res, pose, near, near_half, true);
+        let (mut trav, mut cost, _) = self.traversable(win, res, pose, near, near_half, true);
         // The prior (a saved map's walls) where the scans have not seen the cell free: a cost, not an obstacle.
         // Robot 1, 2026-11-28: the saved map, merged from runs that drifted, had walls 0.3-0.5 m thick and
         // doorways smeared shut; as obstacles they left no path, and the plan without them went straight
         // through the walls. Costed, the plan crosses as little saved wall as it can (the corridor, then the
         // thinnest part of a smeared doorway); a door closed in the saved map but open today stays possible.
-        // Where neither the saved map nor the scans have been costs more (PRIOR_UNKNOWN_K): costed walls alone,
-        // the replay of that run went round the whole flat through the unmapped space outside it.
+        // Where neither the saved map nor the scans have been is not traversable (with a saved map): robot 1,
+        // 2026-11-29, at a cost (+2/m) the plan to a room this START had not seen went out of the flat through a
+        // gap of the saved map's dotted walls, round the outside and back in through another (9.7 m, 241 of its
+        // 298 points on cells unknown to the live map). The saved walls cost within clear + PRIOR_WALL_EXTRA_M:
+        // gaps up to ~0.56 m in the voted walls are closed, real doorways (>= 0.7 m) stay open.
         let (l, thr, prior) = (grid.log_odds(), grid.params().thr as f32, grid.prior());
         let wall: Vec<bool> = (0..h * w)
             .map(|c| prior[c] == PRIOR_WALL && l[c] >= -thr)
             .collect();
         if prior.iter().any(|&v| v != PRIOR_NONE) {
             let d_wall = distance_transform(&wall, h, w);
-            for (c, (cost, d)) in cost.iter_mut().zip(d_wall).enumerate() {
-                if d * res < self.params.clear {
-                    *cost += PRIOR_K; // the robot's body would overlap a saved wall here
+            // distance to the nearest cell the saved map observed: its cell centres, moved into this grid's
+            // frame (rotated), leave single empty cells inside what it saw; those are not "never seen"
+            let seen: Vec<bool> = prior.iter().map(|&v| v != PRIOR_NONE).collect();
+            let d_seen = distance_transform(&seen, h, w);
+            for (c, ((cost, d), ds)) in cost.iter_mut().zip(d_wall).zip(d_seen).enumerate() {
+                if d * res < self.params.clear + PRIOR_WALL_EXTRA_M {
+                    *cost += PRIOR_K; // the robot's body would overlap a saved wall here (or a gap in it)
                 }
-                if prior[c] == PRIOR_NONE && !win.free[c] && !win.obst[c] {
-                    *cost += PRIOR_UNKNOWN_K;
+                if ds * res > PRIOR_SEEN_GAP_M && !win.free[c] && !win.driven[c] {
+                    trav[c] = false; // never seen by the saved map nor this START: outside the known flat
                 }
             }
         }
@@ -1164,6 +1196,47 @@ mod tests {
             .collect()
     }
 
+    /// A saved map that observed the whole test grid (6 x 6 m about the origin): its cell centres.
+    fn seen_all() -> Vec<Point2> {
+        (0..120)
+            .flat_map(|i| (0..120).map(move |j| [-2.975 + i as f64 * 0.05, -2.975 + j as f64 * 0.05]))
+            .collect()
+    }
+
+    #[test]
+    fn goal_mode_never_plans_where_neither_the_saved_map_nor_the_scans_have_been() {
+        // Robot 1, 2026-11-29: at a cost, the plan went out of the flat through a gap of the saved walls and
+        // round the outside. The test room's door (x = +1) opens on space the saved map observed only up to
+        // x = 1.5 here: a goal beyond is unreachable, one within it is reached.
+        let mut g = room(0.8);
+        let seen: Vec<Point2> = seen_all().into_iter().filter(|p| p[0] < 1.5).collect();
+        g.set_prior(&[], &seen);
+        assert!(goal_plan(&g, [2.5, 0.0]).unreachable());
+        let p = goal_plan(&g, [1.3, 0.0]);
+        assert!(!p.unreachable() && p.path().is_some());
+    }
+
+    #[test]
+    fn goal_mode_does_not_slip_through_a_gap_of_a_dotted_saved_wall() {
+        // a saved wall at x = 2 with a 0.4 m gap at y in [-0.2, 0.2], all of it observed: the plan to (2.5, 0)
+        // goes round the wall's end (y > 1.2) rather than through the gap, which a voted wall leaves
+        let mut g = room(0.8);
+        let mut wall = prior_wall(2.0, -3.0, -0.2);
+        wall.extend(prior_wall(2.0, 0.2, 1.2));
+        g.set_prior(&wall, &seen_all());
+        let p = goal_plan(&g, [2.5, 0.0]);
+        let crossing: Vec<&Point2> = p
+            .path()
+            .unwrap()
+            .iter()
+            .filter(|q| (q[0] - 2.0).abs() < 0.05)
+            .collect();
+        assert!(
+            !crossing.is_empty() && crossing.iter().all(|q| q[1] > 1.2),
+            "{crossing:?}"
+        );
+    }
+
     #[test]
     fn goal_mode_plans_through_unknown_space_to_the_goal() {
         let g = room(0.8);
@@ -1182,7 +1255,7 @@ mod tests {
     fn goal_mode_goes_around_prior_walls_unless_seen_free() {
         let mut g = room(0.8);
         // a saved map's wall at x = 2 from y = -3 to 1.2: the way to (2.5, 0) goes round its end
-        g.set_prior(&prior_wall(2.0, -3.0, 1.2), &[]);
+        g.set_prior(&prior_wall(2.0, -3.0, 1.2), &seen_all());
         let p = goal_plan(&g, [2.5, 0.0]);
         let crossing: Vec<&Point2> = p
             .path()
@@ -1202,7 +1275,7 @@ mod tests {
         }
         let prior: Vec<Point2> = prior_wall(2.0, -3.0, 1.2);
         g.set_map([-3.0, -3.0], &l);
-        g.set_prior(&prior, &[]);
+        g.set_prior(&prior, &seen_all());
         let p = goal_plan(&g, [2.5, 0.0]);
         assert!(p.path().unwrap().iter().all(|q| q[1].abs() < 0.6));
     }
@@ -1211,6 +1284,11 @@ mod tests {
     /// sliver: just wide enough to reach its middle) and a 1.2 m one at x in [1.3, 2.5] on the -y side (a
     /// doorway), unknown beyond both.
     fn two_openings() -> OccupancyGrid {
+        openings(true, true)
+    }
+
+    /// The corridor of [`two_openings`], its sliver and its doorway open or walled.
+    fn openings(sliver_open: bool, door_open: bool) -> OccupancyGrid {
         let mut g = OccupancyGrid::new(OccupancyGridParams {
             size_m: 6.0,
             ..Default::default()
@@ -1221,8 +1299,8 @@ mod tests {
             .map(|c| {
                 let (x, y) = ((c / n) as f64 * 0.05 - 2.975, (c % n) as f64 * 0.05 - 2.975);
                 let inside = (-1.0..2.6).contains(&x) && y.abs() < 0.5;
-                let sliver = (0.55..1.05).contains(&x) && y > 0.0;
-                let door = (1.3..2.5).contains(&x) && y < 0.0;
+                let sliver = sliver_open && (0.55..1.05).contains(&x) && y > 0.0;
+                let door = door_open && (1.3..2.5).contains(&x) && y < 0.0;
                 if inside {
                     -2.0
                 } else if (-1.1..2.7).contains(&x) && y.abs() < 0.6 && !sliver && !door {
@@ -1234,6 +1312,30 @@ mod tests {
             .collect();
         g.set_map([-3.0, -3.0], &l);
         g
+    }
+
+    #[test]
+    fn a_place_banned_give_up_bans_times_is_given_up_and_the_exploration_can_end() {
+        // Robot 1, 2026-11-29: two unreachable doorway targets alternated every target_timeout_s
+        let g = openings(true, false); // only the sliver (0.5 m: one ban covers it)
+        let mut p = FrontierPlanner::new(FrontierParams {
+            give_up_bans: 2,
+            ..Default::default()
+        })
+        .unwrap();
+        let pose = Pose2::new(0.0, 0.0, 0.0);
+        p.plan(0.0, pose, &g, &[], 0.0);
+        assert!(p.target().is_some());
+        p.ban(1.0); // blocked once: banned, retried (the only one left)
+        p.plan(2.0, pose, &g, &[], 0.0);
+        assert!(p.target().is_some() && p.given_up().is_empty());
+        p.ban(3.0); // blocked again: given up for good
+        assert_eq!(p.given_up().len(), 1);
+        for t in [4.0, 70.0, 140.0] {
+            // nothing left: done, not retried even once the bans expired
+            p.plan(t, pose, &g, &[], 0.0);
+            assert!(p.done() && p.target().is_none());
+        }
     }
 
     #[test]
@@ -1367,7 +1469,7 @@ mod tests {
             pts.extend(prior_wall(x, 0.4, 3.0));
         }
         pts.extend(prior_wall(2.15, -0.4, 0.4));
-        g.set_prior(&pts, &[]);
+        g.set_prior(&pts, &seen_all());
         let p = goal_plan(&g, [2.6, 1.5]);
         assert!(!p.done() && !p.unreachable());
         let crossing: Vec<&Point2> = p
@@ -1392,7 +1494,7 @@ mod tests {
         box_pts
             .extend((0..=32).flat_map(|k| [[2.0 + k as f64 * 0.025, -0.5], [2.0 + k as f64 * 0.025, 0.5]]));
         // boxed in by the saved map's walls only (a door closed then, maybe open now): a path all the same
-        g.set_prior(&box_pts, &[]);
+        g.set_prior(&box_pts, &seen_all());
         let p = goal_plan(&g, [2.4, 0.0]);
         assert!(!p.done() && !p.unreachable() && p.path().is_some());
         // boxed in by costly cells too (a step the base tipped on): a cost, still a path

@@ -234,6 +234,10 @@ FRONTIER_GAIN_K = 2.0
 # (TARGET_COLS) to see why such targets stay frontiers.
 NEAR_M = 0.0
 NEAR_TIMEOUT_S = 5.0
+# A place banned (blocked on the way, not reached in time) GIVE_UP_BANS times is given up for good. Robot 1,
+# 2026-11-29: with only banned frontiers left the planner retried the oldest at once, and two unreachable doorway
+# targets alternated every 30 s (target_timeout_s), the robot turning between them.
+GIVE_UP_BANS = 2
 
 
 def navigator_params(cfg):
@@ -267,7 +271,8 @@ def navigator_params(cfg):
     return {"safety": navette.SafetyParams(**cfg.safety_params()),
             "grid": grid,
             "frontier": navette.FrontierParams(clear=radius + margin, blind=cfg.camera.blind_m, gain_k=FRONTIER_GAIN_K,
-                                               near_m=NEAR_M, near_timeout_s=NEAR_TIMEOUT_S),
+                                               near_m=NEAR_M, near_timeout_s=NEAR_TIMEOUT_S,
+                                               give_up_bans=GIVE_UP_BANS),
             "explore": navette.ExploreParams(v_set=v_set, moving_v=moving_v, rotate_in_place=True, **switches)}
 
 
