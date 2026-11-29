@@ -43,7 +43,7 @@ The robot config `robots/reachy_poussah.toml` names four files in its `[adapter]
 
 | Key | File | Where it comes from |
 |---|---|---|
-| `model` | `models/floor.onnx` | the floor segmentation model of the `floor_seg` project, `v10b_infinigen2` for now (public development repo; its card DEV_MODELS.md has the scores): `hf download SteveNguyen/reachy-mini-floor-seg-dev --include "v10b_infinigen2/floor.onnx" --local-dir <dir>` |
+| `model` | `models/floor.onnx` | the floor segmentation model of the `floor_seg` project, `v10c_crossdoor` for now (public development repo; its card has the scores): `hf download SteveNguyen/reachy-mini-floor-seg-dev --include "v10c_crossdoor/floor.onnx" --local-dir <dir>` |
 | `calib` | `calib/calib.json` | camera intrinsics `{"image_resolution", "K", "D"}` of the head camera |
 | `r_cam_imu` | `calib/R_cam_imu.json` | rotation from the head IMU's axes to the camera's |
 | `handeye` | `calib/handeye_X.json` | camera pose in the head frame |
