@@ -38,3 +38,10 @@ uv tool run --with ziglang maturin build --release --target aarch64-unknown-linu
   controller, navigator).
 - Comment the why of non-obvious code (frames, units, measured facts). Keep changes minimal.
 - Frames: x forward, y left, theta counter-clockwise; metres, seconds, radians; `time.monotonic` clock.
+
+## Robots
+
+- **Deploying** to a robot that already runs Navette (update, launch / stop, runs, maps, roll back):
+  `docs/DEPLOY.md`. Its helper scripts for the Reachy Mini + Poussah are in `tools/reachy_poussah/`.
+- **Another robot** (a second unit, or a new kind): `docs/NEW_ROBOT.md`.
+- Never push: report "ready to push" with what was checked; the human pushes.

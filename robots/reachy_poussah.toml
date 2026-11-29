@@ -189,7 +189,7 @@ live = true
 # offline 2026-11-26: 27 of 52 looks placed, none wrong, median 0.3 m; "votes" 8, none wrong). "geo" needs XFeat
 # features in the map (images saved by a run with "geo") and, for PnP, the camera attitude of its images (runs
 # since 2026-11-26; older maps: the images placed at their matched map image, ~0.5 m).
-reloc = "votes"
+reloc = "geo"           # robot 1 since 2026-11-27 (every robot test since; needs the xfeat_model file)
 xfeat_model = "models/xfeat_640x352.onnx"   # not in the repository (INSTALL.md), like the floor model
 xfeat_width = 640     # the model's input width (320 matched mostly the carpet's texture wrong: 21% consistent, 45% at 640)
 

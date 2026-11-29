@@ -133,9 +133,9 @@ def edited(tmp_path, old, new, count=1):
     (r"^near_n = 3$", "near_n = 0", r"\[perception\] near_n = 0: must be finite and > 0"),
     (r"^pose_at_capture = true$", "pose_at_capture = 1", r"\[perception\] pose_at_capture = 1: expected bool"),
     (r"^pose_at_capture = true$", "", r"\[perception\]: missing \['pose_at_capture'\]"),
-    (r'^reloc = "votes"$', 'reloc = "xfeat"', r"\[slam\] reloc must be one of votes, geo"),
-    (r'^reloc = "votes"$', "", r"\[slam\]: missing \['reloc'\]"),
-    (r'^reloc = "votes"\nxfeat_model = .*$', 'reloc = "geo"\nxfeat_model = ""', r"reloc = 'geo' needs xfeat_model"),
+    (r'^reloc = "geo" .*$', 'reloc = "xfeat"', r"\[slam\] reloc must be one of votes, geo"),
+    (r'^reloc = "geo" .*$', "", r"\[slam\]: missing \['reloc'\]"),
+    (r'^reloc = "geo".*\nxfeat_model = .*$', 'reloc = "geo"\nxfeat_model = ""', r"reloc = 'geo' needs xfeat_model"),
     (r"^xfeat_width = 640 .*$", "", r"\[slam\]: missing \['xfeat_width'\]"),
 ])
 def test_bad_config_is_an_error(tmp_path, old, new, message):
@@ -144,11 +144,12 @@ def test_bad_config_is_an_error(tmp_path, old, new, message):
 
 
 def test_geo_relocalisation_and_its_model_path_relative_to_the_config(tmp_path):
-    cfg = config.load(edited(tmp_path, r'^reloc = "votes"$', 'reloc = "geo"'))
+    cfg = config.load(edited(tmp_path, r'^reloc = "geo" .*$', 'reloc = "geo"'))
     assert cfg.slam.reloc == "geo"
     assert cfg.slam.xfeat_model == os.path.join(str(tmp_path), "models", "xfeat_640x352.onnx")
     assert cfg.slam.xfeat_width == 640
-    assert config.load(ROBOT_TOML).slam.reloc == "votes"  # off by default
+    assert config.load(ROBOT_TOML).slam.reloc == "geo"  # the robot's choice since 2026-11-27
+    assert config.load(edited(tmp_path, r'^reloc = "geo" .*$', 'reloc = "votes"')).slam.reloc == "votes"
 
 
 def test_teleop_can_be_the_default_behaviour(tmp_path):

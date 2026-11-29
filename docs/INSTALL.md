@@ -5,7 +5,8 @@ Pi CM4, 64-bit Raspberry Pi OS) runs. The robot has too little disk space for a 
 cross-built on the laptop and copied over. Nothing here touches the robot's own Python environments.
 
 Reference setup: Reachy Mini (Wireless) on the Poussah base. Commands assume the robot answers as
-`reachy-mini.local` and its user is `pollen`.
+`reachy-mini.local` and its user is `pollen`. Updating a robot already installed, maps, rolling back:
+`docs/DEPLOY.md`; another robot: `docs/NEW_ROBOT.md`.
 
 **Base firmware**: `hoverboard-nav` branch of `pollen-robotics/firmware_poussah`, commit 09b917e or later (it loads
 its Mini settings from its seat switch, gives the gyro heading and the ready-to-stand flag, and since 09b917e
