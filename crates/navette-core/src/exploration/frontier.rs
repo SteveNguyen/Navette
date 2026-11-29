@@ -828,6 +828,18 @@ impl FrontierPlanner {
             let open = win.free[c] || (unknown && !win.obst[c]);
             trav[c] = ((open || blind) && dist[c] >= p.clear) || (at_robot && !win.obst[c]);
         }
+        // the robot's own path (its centre's cells and one cell around): it came that way, so it can go back
+        // whatever the scans said since (OccupancyGrid::driven); the collision monitor still sees the scan
+        for c in 0..h * w {
+            if win.driven[c] {
+                trav[c] = true;
+                for &(di, dj, _) in &NEIGHBOURS {
+                    if let Some(nb) = neighbour(c, h, w, di, dj) {
+                        trav[nb] = true;
+                    }
+                }
+            }
+        }
         // costly cells: a cost wherever the robot's body would overlap one (within `clear`), as the prior walls
         let d_costly = win
             .costly
@@ -1038,6 +1050,9 @@ struct Window {
     free: Vec<bool>,
     /// Costly cells ([`OccupancyGrid::forbid`]), row-major (h, w): a cost of the plan (COSTLY_K), not obstacles.
     costly: Vec<bool>,
+    /// Driven cells ([`OccupancyGrid::driven`]), row-major (h, w): traversable (with a cell around) whatever the
+    /// scans say since.
+    driven: Vec<bool>,
 }
 
 impl Window {
@@ -1084,6 +1099,12 @@ impl Window {
             obst: crop(|l, thr, _| l > thr),
             free: crop(|l, thr, _| l < -thr),
             costly: crop(|_, _, b| b),
+            driven: {
+                let dr = grid.driven();
+                (0..h * w)
+                    .map(|c| dr[(lo[0] + c / w) * n + lo[1] + c % w])
+                    .collect()
+            },
         })
     }
 
@@ -1106,6 +1127,7 @@ impl Window {
             obst,
             free,
             costly: grid.forbidden().to_vec(),
+            driven: grid.driven().to_vec(),
         })
     }
 
@@ -1277,6 +1299,35 @@ mod tests {
             p.plan(t, away, &g, &[], 0.0);
         }
         assert!(p.given_up().is_empty() && !p.done() && p.target().is_some());
+    }
+
+    #[test]
+    fn a_doorway_sealed_after_the_robot_drove_through_it_stays_passable() {
+        // Robot 1, 2026-11-29: a few frames took the open doorway for an obstacle once the robot was inside
+        let mut g = room(0.8);
+        let n = g.n();
+        let mut l = g.log_odds().to_vec();
+        for (c, v) in l.iter_mut().enumerate() {
+            let (x, y) = ((c / n) as f64 * 0.05 - 2.975, (c % n) as f64 * 0.05 - 2.975);
+            if (0.95..1.1).contains(&x) && y.abs() < 0.5 {
+                *v = 2.0; // the doorway, now "seen" as an obstacle
+            }
+        }
+        g.set_map([-3.0, -3.0], &l);
+        assert!(goal_plan(&g, [2.5, 0.0]).unreachable());
+        // the robot had come in that way: its path through the doorway
+        let path: Vec<Point2> = (0..=50).map(|k| [2.5 - k as f64 * 0.05, 0.0]).collect();
+        assert!(g.drive(&path) > 0);
+        let p = goal_plan(&g, [2.5, 0.0]);
+        assert!(!p.unreachable() && p.path().is_some());
+        // only along it: the sealed doorway's other cells stay obstacles
+        let crossing: Vec<&Point2> = p
+            .path()
+            .unwrap()
+            .iter()
+            .filter(|q| (q[0] - 1.0).abs() < 0.05)
+            .collect();
+        assert!(crossing.iter().all(|q| q[1].abs() <= 0.1), "{crossing:?}");
     }
 
     #[test]

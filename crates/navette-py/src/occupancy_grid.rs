@@ -283,12 +283,26 @@ impl PyOccupancyGrid {
         self.inner.reset();
     }
 
-    /// Block the cells holding the fixed-frame points xy (N, 2): obstacles whatever the scans say, until
-    /// reset() (a step the base cannot climb). Ignored before the first update and outside the grid. Returns
-    /// the number of cells newly blocked.
+    /// Mark the cells holding the fixed-frame points xy (N, 2) costly: the planner's paths pay to cross them,
+    /// whatever the scans say, until reset() (a step the base tipped on). Not obstacles. Ignored before the first
+    /// update and outside the grid. Returns the number of cells newly marked.
     fn forbid(&mut self, xy: PyReadonlyArray2<'_, f64>) -> PyResult<usize> {
         let pts: Vec<Point2> = rows(&xy, "xy")?;
         Ok(self.inner.forbid(&pts))
+    }
+
+    /// Mark the cells holding the fixed-frame points xy (N, 2) driven (the robot's centre was there; each
+    /// update marks its own pose): the planner keeps them passable whatever the scans say. Ignored before the
+    /// first update and outside the grid. Returns the number of cells newly marked.
+    fn drive(&mut self, xy: PyReadonlyArray2<'_, f64>) -> PyResult<usize> {
+        let pts: Vec<Point2> = rows(&xy, "xy")?;
+        Ok(self.inner.drive(&pts))
+    }
+
+    /// Driven cells (drive, update), boolean (n, n).
+    #[getter]
+    fn driven<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<bool>>> {
+        self.grid(py, self.inner.driven().to_vec())
     }
 
     /// Replace the prior by a saved map's cells moved into this grid's frame: xy (N, 2) its walls, seen (M, 2)
@@ -309,13 +323,13 @@ impl PyOccupancyGrid {
         Ok(self.inner.set_prior(&pts, &seen))
     }
 
-    /// Blocked cells (forbid), boolean (n, n).
+    /// Costly cells (forbid), boolean (n, n).
     #[getter]
     fn forbidden<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<bool>>> {
         self.grid(py, self.inner.forbidden().to_vec())
     }
 
-    /// (obstacle, free) boolean (n, n) grids; the rest is unknown. Blocked cells (forbid) are obstacles.
+    /// (obstacle, free) boolean (n, n) grids; the rest is unknown. Costly cells (forbid) are as the scans say.
     #[allow(clippy::type_complexity)]
     fn masks<'py>(
         &self,

@@ -382,6 +382,9 @@ def keep_map(prev, nav, log):
     blocked = np.argwhere(old.forbidden)
     if len(blocked):  # cell centres, back in the fixed frame
         new.forbid(np.ascontiguousarray((blocked + 0.5) * old.res + [old.x0, old.y0], dtype=float))
+    driven = np.argwhere(old.driven)  # the path driven so far: the planner keeps it passable
+    if len(driven):
+        new.drive(np.ascontiguousarray((driven + 0.5) * old.res + [old.x0, old.y0], dtype=float))
     log(f"START: keeps this session's map ({int((np.abs(old.log_odds) > old.thr).sum())} cells known, "
         f"{len(blocked)} costly)")
 

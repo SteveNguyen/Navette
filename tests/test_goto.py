@@ -141,11 +141,13 @@ def test_a_goto_start_keeps_the_runs_map_and_its_blocked_cells():
     lo[100:110, 50:60], lo[200:210, 50:60] = 2.0, -2.0  # an obstacle, a free patch
     old.grid.set_map(-6.0, -6.0, lo)
     old.grid.forbid(np.array([[1.0, 1.0]]))
+    old.grid.drive(np.array([[0.5, 0.5], [0.55, 0.5]]))
     logs = []
     loop.keep_map(old, new, logs.append)
     assert (new.grid.x0, new.grid.y0) == (-6.0, -6.0)
     assert np.array_equal(new.grid.log_odds, old.grid.log_odds)
     assert np.array_equal(new.grid.forbidden, old.grid.forbidden) and new.grid.forbidden.sum() == 1
+    assert np.array_equal(new.grid.driven, old.grid.driven) and new.grid.driven.sum() == 2
     assert "keeps this session's map" in logs[0]
     empty = loop.new_navigator(cfg, "explore", cfg.behaviour.forward_v, True)
     loop.keep_map(empty, new, logs.append)  # nothing seen yet: nothing to keep

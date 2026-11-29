@@ -184,6 +184,8 @@ pub struct OccupancyGrid {
     /// Prior cells ([`Self::set_prior`]): a saved map's, PRIOR_NONE / PRIOR_SEEN / PRIOR_WALL, a cost of a goal's
     /// plan only.
     prior: Vec<u8>,
+    /// Driven cells ([`Self::update`], [`Self::drive`]): the robot's centre has been there, until [`Self::reset`].
+    driven: Vec<bool>,
 }
 
 impl OccupancyGrid {
@@ -203,7 +205,34 @@ impl OccupancyGrid {
             obst: Vec::new(),
             forbidden: vec![false; n * n],
             prior: vec![PRIOR_NONE; n * n],
+            driven: vec![false; n * n],
         })
+    }
+
+    /// Mark the cells holding these fixed-frame points as driven (the robot's centre was there): another
+    /// navigator's path kept across a START. Points outside the grid, or before the first update, are ignored.
+    /// Returns the number of cells newly marked.
+    pub fn drive(&mut self, points: &[Point2]) -> usize {
+        let Some(origin) = self.origin else {
+            return 0;
+        };
+        let mut n_new = 0;
+        for &p in points {
+            if let Some(idx) = index(origin, self.params.res, self.n, p) {
+                n_new += !self.driven[idx] as usize;
+                self.driven[idx] = true;
+            }
+        }
+        n_new
+    }
+
+    /// Driven cells: the robot's centre has been there (every [`Self::update`] marks its pose's cell, keyframe or
+    /// not). The planner keeps them passable whatever the scans say since: the robot came that way. Robot 1,
+    /// 2026-11-29: a few frames that took an open doorway for an obstacle sealed the room the robot had just
+    /// entered through it; every frontier outside became unreachable and the exploration "finished" inside.
+    /// Row-major like [`Self::log_odds`].
+    pub fn driven(&self) -> &[bool] {
+        &self.driven
     }
 
     /// Replace the prior with a saved map's cells, moved into this grid's frame: `walls` its obstacle points,
@@ -313,6 +342,7 @@ impl OccupancyGrid {
         self.l.fill(0.0);
         self.forbidden.fill(false);
         self.prior.fill(PRIOR_NONE);
+        self.driven.fill(false);
         self.origin = None;
         self.keyframes.clear();
     }
@@ -347,6 +377,7 @@ impl OccupancyGrid {
             let half = self.n as f64 * self.params.res / 2.0;
             self.origin = Some([pose.x - half, pose.y - half]);
         }
+        self.drive(&[[pose.x, pose.y]]);
         if let (Some(k), false) = (self.keyframes.last(), force) {
             let p = &self.params;
             let dth = wrap_angle(pose.theta - k.pose.theta).abs();
