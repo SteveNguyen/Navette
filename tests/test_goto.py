@@ -146,7 +146,7 @@ def test_a_goto_start_keeps_the_runs_map_and_its_blocked_cells():
     assert (new.grid.x0, new.grid.y0) == (-6.0, -6.0)
     assert np.array_equal(new.grid.log_odds, old.grid.log_odds)
     assert np.array_equal(new.grid.forbidden, old.grid.forbidden) and new.grid.forbidden.sum() == 1
-    assert "keeps this run's map" in logs[0]
+    assert "keeps this session's map" in logs[0]
     empty = loop.new_navigator(cfg, "explore", cfg.behaviour.forward_v, True)
     loop.keep_map(empty, new, logs.append)  # nothing seen yet: nothing to keep
     assert len(logs) == 1

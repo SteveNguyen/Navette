@@ -73,6 +73,16 @@ pub struct FrontierParams {
     pub ban_s: f64,
     /// Radius of a ban (m); also how far the target may move and still be the same target.
     pub ban_r: f64,
+    /// A frontier cell's cost is divided by 1 + gain_k x the length (m) of its frontier group: a wide opening
+    /// beats a sliver at the same distance (0: nearest first). Robot 1, 2026-11-29: the open living-room door
+    /// (a 1.8 m group, path 1.7-4.2 m) lost every time to the kitchen's corner slivers just ahead.
+    pub gain_k: f64,
+    /// Once the robot has come within near_m of its target, the target is banned after near_timeout_s more if
+    /// still a frontier (0: off): a frontier the camera cannot see from there (in the blind disk, behind a corner)
+    /// no longer holds the robot for target_timeout_s. Robot 1, 2026-11-29: one held it 30 s, turning back and
+    /// forth.
+    pub near_m: f64,
+    pub near_timeout_s: f64,
 }
 
 impl Default for FrontierParams {
@@ -91,6 +101,9 @@ impl Default for FrontierParams {
             target_timeout_s: 30.0,
             ban_s: 60.0,
             ban_r: 0.5,
+            gain_k: 0.0,
+            near_m: 0.0,
+            near_timeout_s: 0.0,
         }
     }
 }
@@ -113,6 +126,9 @@ impl FrontierParams {
             ("keep_ratio", self.keep_ratio),
             ("ban_s", self.ban_s),
             ("ban_r", self.ban_r),
+            ("gain_k", self.gain_k),
+            ("near_m", self.near_m),
+            ("near_timeout_s", self.near_timeout_s),
         ] {
             params::non_negative(&format!("FrontierParams.{name}"), value)?;
         }
@@ -174,6 +190,38 @@ fn remove_small_groups(mask: &mut [bool], h: usize, w: usize, diagonal: bool, mi
             }
         }
     }
+}
+
+/// For each cell of `mask` (h, w), the number of cells of its 8-connected group (0 outside the mask).
+fn group_sizes(mask: &[bool], h: usize, w: usize) -> Vec<usize> {
+    let mut size = vec![0; mask.len()];
+    let mut visited = vec![false; mask.len()];
+    let mut group = Vec::new();
+    for seed in 0..mask.len() {
+        if !mask[seed] || visited[seed] {
+            continue;
+        }
+        group.clear();
+        group.push(seed);
+        visited[seed] = true;
+        let mut next = 0;
+        while next < group.len() {
+            let c = group[next];
+            next += 1;
+            for &(di, dj, _) in &NEIGHBOURS {
+                if let Some(nb) = neighbour(c, h, w, di, dj) {
+                    if mask[nb] && !visited[nb] {
+                        visited[nb] = true;
+                        group.push(nb);
+                    }
+                }
+            }
+        }
+        for &c in &group {
+            size[c] = group.len();
+        }
+    }
+    size
 }
 
 /// Frontier cells of an (h, w) grid: free cells with an unknown (neither obstacle nor free) 4-neighbour,
@@ -429,6 +477,11 @@ pub struct FrontierPlanner {
     target: Option<Point2>,
     /// Time the current target was first chosen (s).
     target_since: f64,
+    /// Time the robot first came within near_m of the current target (s), if it has.
+    near_since: Option<f64>,
+    /// Targets given up after near_timeout_s (the camera could not see them from near): their frontier cells
+    /// (within ban_r) count as explored for good, so the exploration can end.
+    given_up: Vec<Point2>,
     /// The last plan found no reachable frontier.
     done: bool,
     /// Banned targets: (time of the ban, point), oldest first.
@@ -485,6 +538,8 @@ impl FrontierPlanner {
             path: None,
             target: None,
             target_since: 0.0,
+            near_since: None,
+            given_up: Vec::new(),
             done: false,
             banned: Vec::new(),
             frontier: Vec::new(),
@@ -597,32 +652,52 @@ impl FrontierPlanner {
         let (trav, cost, in_disk) = self.traversable(&win, res, pose, near, near_half, false);
         let min_cells = ((p.min_frontier_m / res).round_ties_even() as usize).max(1);
         let min_unknown = (p.min_unknown_m2 / (res * res)).round_ties_even() as usize;
-        let cells: Vec<usize> = frontier_cells(&win.obst, &win.free, h, w, min_cells, min_unknown)
-            .into_iter()
+        let fmask = frontier_cells(&win.obst, &win.free, h, w, min_cells, min_unknown);
+        // the length (m) of each frontier cell's group, for gain_k (its blind-disk cells included)
+        let group_m: Vec<f64> = if p.gain_k > 0.0 {
+            group_sizes(&fmask, h, w)
+                .into_iter()
+                .map(|n| n as f64 * res)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let cells: Vec<usize> = fmask
+            .iter()
             .enumerate()
-            .filter_map(|(c, f)| (f && !in_disk[c]).then_some(c))
+            .filter_map(|(c, &f)| (f && !in_disk[c]).then_some(c))
             .collect();
         // Only the costs of the frontier cells and the path to the chosen one are read below: the search
         // stops once they are all known (see dijkstra_to), which saves the far side of a large known map.
         let start = win.robot[0] * w + win.robot[1];
         let (d, pred) = dijkstra_to(&trav, &cost, h, w, res, start, &cells);
         let centres: Vec<Point2> = cells.iter().map(|&c| win.centre(grid, c)).collect();
-        // cost of each frontier cell: the path to it + the turn toward it
+        // cost of each frontier cell: the path to it + the turn toward it, divided by its group's gain
         let base: Vec<f64> = cells
             .iter()
             .zip(&centres)
             .map(|(&c, q)| {
                 let bearing = (q[1] - pose.y).atan2(q[0] - pose.x) - pose.theta;
-                d[c] + p.turn_k * wrap_angle(bearing).abs()
+                let cost = d[c] + p.turn_k * wrap_angle(bearing).abs();
+                if group_m.is_empty() {
+                    cost
+                } else {
+                    cost / (1.0 + p.gain_k * group_m[c])
+                }
             })
             .collect();
-        let reachable = base.iter().any(|c| c.is_finite());
         self.banned.retain(|&(tb, _)| t - tb < p.ban_s);
         self.frontier.clone_from(&centres);
 
-        // Selection. It starts again after lifting or adding a ban.
+        // Selection. It starts again after lifting or adding a ban, or giving a target up.
         let k = loop {
             let mut fc = base.clone();
+            for (c, centre) in fc.iter_mut().zip(&centres) {
+                if self.given_up.iter().any(|g| distance(*centre, *g) < p.ban_r) {
+                    *c = f64::INFINITY; // given up from near: explored for good, never retried
+                }
+            }
+            let reachable = fc.iter().any(|c| c.is_finite());
             for (_, q) in &self.banned {
                 for (c, centre) in fc.iter_mut().zip(&centres) {
                     if distance(*centre, *q) < p.ban_r {
@@ -636,8 +711,11 @@ impl FrontierPlanner {
                     self.banned.remove(0);
                     continue;
                 }
-                // No reachable frontier (d holds the whole search then: no target cell settled it early).
+                // No reachable frontier (d holds the whole search then: no target cell settled it early), or
+                // only given-up ones (then d may not: no look again, they were looked at from near)
+                let only_given_up = base.iter().any(|c| c.is_finite());
                 if self.look_again_m > 0.0
+                    && !only_given_up
                     && self.choose_viewpoint(t, &win, grid, &d, &pred, &cells, &centres)
                 {
                     return;
@@ -665,7 +743,17 @@ impl FrontierPlanner {
                         continue;
                     }
                 }
-                _ => self.target_since = t,
+                _ => (self.target_since, self.near_since) = (t, None),
+            }
+            // near it and still a frontier after near_timeout_s: the camera cannot see it from here (the timer
+            // starts with this plan for a new target, so only a kept one is banned)
+            if p.near_m > 0.0 && distance([pose.x, pose.y], centres[k]) < p.near_m {
+                let since = *self.near_since.get_or_insert(t);
+                if t - since > p.near_timeout_s {
+                    self.given_up.push(centres[k]);
+                    (self.target, self.path) = (None, None);
+                    continue;
+                }
             }
             break k;
         };
@@ -1078,6 +1166,81 @@ mod tests {
         g.set_prior(&prior, &[]);
         let p = goal_plan(&g, [2.5, 0.0]);
         assert!(p.path().unwrap().iter().all(|q| q[1].abs() < 0.6));
+    }
+
+    /// A corridor x in [-1, 2.6], |y| < 0.5 (walls around), with a 0.5 m opening at x = 0.8 on the +y side (a
+    /// sliver: just wide enough to reach its middle) and a 1.2 m one at x in [1.3, 2.5] on the -y side (a
+    /// doorway), unknown beyond both.
+    fn two_openings() -> OccupancyGrid {
+        let mut g = OccupancyGrid::new(OccupancyGridParams {
+            size_m: 6.0,
+            ..Default::default()
+        })
+        .unwrap();
+        let n = g.n();
+        let l: Vec<f32> = (0..n * n)
+            .map(|c| {
+                let (x, y) = ((c / n) as f64 * 0.05 - 2.975, (c % n) as f64 * 0.05 - 2.975);
+                let inside = (-1.0..2.6).contains(&x) && y.abs() < 0.5;
+                let sliver = (0.55..1.05).contains(&x) && y > 0.0;
+                let door = (1.3..2.5).contains(&x) && y < 0.0;
+                if inside {
+                    -2.0
+                } else if (-1.1..2.7).contains(&x) && y.abs() < 0.6 && !sliver && !door {
+                    2.0
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        g.set_map([-3.0, -3.0], &l);
+        g
+    }
+
+    #[test]
+    fn gain_k_prefers_a_wide_opening_to_a_nearer_sliver() {
+        // Robot 1, 2026-11-29: the living-room door lost to the kitchen's slivers just ahead
+        let g = two_openings();
+        let target = |gain_k: f64| {
+            let mut p = FrontierPlanner::new(FrontierParams {
+                gain_k,
+                ..Default::default()
+            })
+            .unwrap();
+            p.plan(0.0, Pose2::new(-0.6, 0.0, 0.0), &g, &[], 0.0);
+            p.target().unwrap()
+        };
+        let near = target(0.0);
+        assert!((0.55..1.05).contains(&near[0]) && near[1] > 0.0, "{near:?}");
+        let wide = target(3.0);
+        assert!((1.3..2.5).contains(&wide[0]) && wide[1] < 0.0, "{wide:?}");
+    }
+
+    #[test]
+    fn a_target_still_a_frontier_once_near_is_banned_after_near_timeout_s() {
+        // a frontier the camera cannot see from where the robot gets (here: the robot stays put next to it)
+        let g = two_openings();
+        let mut p = FrontierPlanner::new(FrontierParams {
+            near_m: 1.0,
+            near_timeout_s: 3.0,
+            ..Default::default()
+        })
+        .unwrap();
+        let pose = Pose2::new(0.6, 0.0, std::f64::consts::FRAC_PI_2); // facing the sliver ~0.6 m away
+        p.plan(0.0, pose, &g, &[], 0.0);
+        let first = p.target().unwrap();
+        assert!(first[1] > 0.0, "{first:?}");
+        p.plan(2.0, pose, &g, &[], 0.0);
+        assert_eq!(p.target(), Some(first)); // kept for near_timeout_s
+        p.plan(3.5, pose, &g, &[], 0.0);
+        let next = p.target().unwrap();
+        assert!(next[1] < 0.0 && p.banned().is_empty(), "{next:?}"); // given up: the doorway now
+                                                                     // the doorway the same way from beside it: nothing left, done (given up for good, not retried)
+        let by_door = Pose2::new(1.9, 0.0, -std::f64::consts::FRAC_PI_2);
+        p.plan(4.0, by_door, &g, &[], 0.0);
+        p.plan(10.0, by_door, &g, &[], 0.0);
+        p.plan(10.5, by_door, &g, &[], 0.0);
+        assert!(p.done() && p.target().is_none());
     }
 
     #[test]

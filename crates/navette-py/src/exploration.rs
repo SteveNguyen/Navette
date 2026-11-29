@@ -38,6 +38,9 @@ fn point_to_py(py: Python<'_>, p: Point2) -> Bound<'_, PyArray1<f64>> {
 ///   keep_ratio        switch target only if the new one costs < keep_ratio x the current (0: commit)
 ///   target_timeout_s  a target not reached after this long is banned,
 ///   ban_s, ban_r      for ban_s, within ban_r of it
+///   gain_k            a frontier cell's cost is divided by 1 + gain_k x its group's length (m) (0: nearest)
+///   near_m, near_timeout_s  a target still a frontier near_timeout_s after the robot came within near_m is
+///                     banned (0: off)
 /// ValueError on an invalid value (negative, not finite, soft_m or target_timeout_s = 0): at construction,
 /// and where the parameters are used (the attributes can be set afterwards).
 #[pyclass(name = "FrontierParams", module = "navette", get_all, set_all, eq)]
@@ -56,6 +59,9 @@ pub struct PyFrontierParams {
     target_timeout_s: f64,
     ban_s: f64,
     ban_r: f64,
+    gain_k: f64,
+    near_m: f64,
+    near_timeout_s: f64,
 }
 
 impl PyFrontierParams {
@@ -75,6 +81,9 @@ impl PyFrontierParams {
             target_timeout_s: self.target_timeout_s,
             ban_s: self.ban_s,
             ban_r: self.ban_r,
+            gain_k: self.gain_k,
+            near_m: self.near_m,
+            near_timeout_s: self.near_timeout_s,
         };
         p.validate().map_err(param_err)?;
         Ok(p)
@@ -95,6 +104,9 @@ impl PyFrontierParams {
             target_timeout_s: p.target_timeout_s,
             ban_s: p.ban_s,
             ban_r: p.ban_r,
+            gain_k: p.gain_k,
+            near_m: p.near_m,
+            near_timeout_s: p.near_timeout_s,
         }
     }
 }
@@ -104,7 +116,7 @@ impl PyFrontierParams {
     #[new]
     #[pyo3(signature = (clear=0.18, soft_m=0.3, soft_k=3.0, blind=0.5, min_frontier_m=0.25, min_unknown_m2=0.1,
                         turn_k=0.5, replan_s=1.0, lookahead=0.6, keep_ratio=0.0, target_timeout_s=30.0,
-                        ban_s=60.0, ban_r=0.5))]
+                        ban_s=60.0, ban_r=0.5, gain_k=0.0, near_m=0.0, near_timeout_s=0.0))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         clear: f64,
@@ -120,6 +132,9 @@ impl PyFrontierParams {
         target_timeout_s: f64,
         ban_s: f64,
         ban_r: f64,
+        gain_k: f64,
+        near_m: f64,
+        near_timeout_s: f64,
     ) -> PyResult<Self> {
         let p = Self {
             clear,
@@ -135,6 +150,9 @@ impl PyFrontierParams {
             target_timeout_s,
             ban_s,
             ban_r,
+            gain_k,
+            near_m,
+            near_timeout_s,
         };
         p.to_core()?;
         Ok(p)
@@ -144,7 +162,7 @@ impl PyFrontierParams {
         format!(
             "FrontierParams(clear={:?}, soft_m={:?}, soft_k={:?}, blind={:?}, min_frontier_m={:?}, \
              min_unknown_m2={:?}, turn_k={:?}, replan_s={:?}, lookahead={:?}, keep_ratio={:?}, \
-             target_timeout_s={:?}, ban_s={:?}, ban_r={:?})",
+             target_timeout_s={:?}, ban_s={:?}, ban_r={:?}, gain_k={:?}, near_m={:?}, near_timeout_s={:?})",
             self.clear,
             self.soft_m,
             self.soft_k,
@@ -157,7 +175,10 @@ impl PyFrontierParams {
             self.keep_ratio,
             self.target_timeout_s,
             self.ban_s,
-            self.ban_r
+            self.ban_r,
+            self.gain_k,
+            self.near_m,
+            self.near_timeout_s
         )
     }
 }

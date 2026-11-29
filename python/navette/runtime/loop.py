@@ -211,6 +211,14 @@ MOVING_V = 0.05  # m/s: applied speed from which the arc controller counts the r
 # after a loop closure starts from the kept keyframes only: with 4000 it would erase what the first of a longer
 # run saw. 12000: ~100 min, ~90 MB (~7.5 KB each), twice that while a rebuild runs on a copy.
 LIVE_MAX_KEYFRAMES = 12000
+# Frontier choice (FrontierParams.gain_k): a frontier's cost divided by 1 + gain_k x its group's length (m). Robot 1,
+# 2026-11-29 (replay of run 20261129-100210): nearest first, the open living-room door (a 1.8 m frontier, path
+# 1.7-4.2 m) lost every time to the kitchen's slivers just ahead.
+FRONTIER_GAIN_K = 2.0
+# A target still a frontier NEAR_TIMEOUT_S after the robot came within blind_m + NEAR_EXTRA_M is banned: the camera
+# cannot see it from there (same replay: one held the robot 30 s, turning back and forth).
+NEAR_EXTRA_M = 0.5
+NEAR_TIMEOUT_S = 5.0
 
 
 def navigator_params(cfg):
@@ -243,7 +251,9 @@ def navigator_params(cfg):
         grid["max_keyframes"] = LIVE_MAX_KEYFRAMES
     return {"safety": navette.SafetyParams(**cfg.safety_params()),
             "grid": grid,
-            "frontier": navette.FrontierParams(clear=radius + margin, blind=cfg.camera.blind_m),
+            "frontier": navette.FrontierParams(clear=radius + margin, blind=cfg.camera.blind_m, gain_k=FRONTIER_GAIN_K,
+                                               near_m=cfg.camera.blind_m + NEAR_EXTRA_M,
+                                               near_timeout_s=NEAR_TIMEOUT_S),
             "explore": navette.ExploreParams(v_set=v_set, moving_v=moving_v, rotate_in_place=True, **switches)}
 
 
@@ -360,10 +370,11 @@ class Goto:
 
 
 def keep_map(prev, nav, log):
-    """Goto START: the new navigator's grid takes the previous one's map (log-odds and blocked cells) instead of
-    starting empty. Robot 1, 2026-11-28: a goto after an explore had an empty live map; the plan crossed what the
-    explore had just seen. Only valid in the same odometry frame (the caller: no handling since). Nothing to do
-    without a grid or before its first update."""
+    """Goto or explore START: the new navigator's grid takes the previous one's map (log-odds and costly cells)
+    instead of starting empty. Robot 1, 2026-11-28: a goto after an explore had an empty live map; the plan crossed
+    what the explore had just seen. 2026-11-29: each explore START re-explored the room it started in. Only valid
+    in the same odometry frame (the caller: no handling since). Nothing to do without a grid or before its first
+    update."""
     old, new = getattr(prev, "grid", None), getattr(nav, "grid", None)
     if old is None or new is None or old.x0 is None:
         return
@@ -371,8 +382,8 @@ def keep_map(prev, nav, log):
     blocked = np.argwhere(old.forbidden)
     if len(blocked):  # cell centres, back in the fixed frame
         new.forbid(np.ascontiguousarray((blocked + 0.5) * old.res + [old.x0, old.y0], dtype=float))
-    log(f"goto: keeps this run's map ({int((np.abs(old.log_odds) > old.thr).sum())} cells known, "
-        f"{len(blocked)} blocked)")
+    log(f"START: keeps this session's map ({int((np.abs(old.log_odds) > old.thr).sum())} cells known, "
+        f"{len(blocked)} costly)")
 
 
 def default_up_filter(g):
@@ -540,8 +551,11 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
             if ctrl.run != nav_run:  # START: a new navigator from here (the mode chosen with it), empty map
                 mode = status.behaviour
                 prev, nav, nav_run, t_prev = nav, make_navigator(odometry, nav_behaviour(mode)), ctrl.run, None
-                if mode == "goto" and live is None and slam is not None and slam.chunk is nav_chunk:
-                    keep_map(prev, nav, log)  # same odometry frame (not carried since): what was seen still holds
+                # same odometry frame (not carried, nor stuck, since: the same SLAM chunk): what was seen still holds.
+                # Explore too (robot 1, 2026-11-29: each START began with an empty map, re-explored the kitchen it
+                # started in and never got to the living room)
+                if mode in ("goto", "explore") and live is None and slam is not None and slam.chunk is nav_chunk:
+                    keep_map(prev, nav, log)
                 nav_chunk = slam.chunk if slam is not None else None
                 glance_pending = glance is not None  # the map is empty: look at the blind zone before moving
                 # turn in place and relocalise first: always in the relocalise mode (then stop), when the pose is
