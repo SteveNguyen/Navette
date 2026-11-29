@@ -223,6 +223,25 @@ def test_a_misplaced_run_is_not_merged_and_does_not_trim(tmp_path, seq):
     assert mapstore.load(path).sub_runs.count("run2") == n1
 
 
+def test_every_matching_attempt_is_recorded_and_accepted_loops_are_logged(tmp_path, seq):
+    """Robot 1, 2026-11-29: a loop correction moved the corridor's submaps 0.2-0.5 m and nothing recorded it."""
+    import csv
+
+    logs = []
+    a = SlamShadow(slam_cfg(tmp_path), "flat", "run1", log=logs.append, out_dir=str(tmp_path / "run"))
+    feed(a, seq)
+    rows = list(csv.DictReader(open(tmp_path / "run" / "slam" / "matches.csv")))
+    fe = a.chunk.fe
+    assert len(rows) == len(fe.matches) > 0 and list(rows[0]) == SlamShadow.MATCH_COLS
+    accepted = [r for r in rows if r["accepted"] == "1"]
+    assert len(accepted) == sum(m.accepted for m in fe.matches)
+    assert sum(x.startswith("slam: loop closure:") for x in logs) == len(accepted)
+    for r, m in zip(rows, fe.matches):
+        assert int(r["query"]) == m.query and r["kind"] == m.kind
+        if m.pose is not None and m.guess is not None:
+            assert float(r["dx"]) == pytest.approx(m.pose[0] - m.guess[0], abs=1e-3)
+
+
 def test_each_run_trims_the_map_the_previous_one_kept(tmp_path, seq):
     """Three runs over the same place (T = 0): the second keeps the first's submaps (the previous run is
     protected), the third drops them (its walls confirm them) and keeps the second's. The file as it was before

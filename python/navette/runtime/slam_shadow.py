@@ -138,6 +138,7 @@ class Chunk:
         self.refine = None     # an accepted look waiting for its scan refinement (SlamShadow._try_refine)
         self.fixes = []        # placements (T) that agree: the relocalisation's, then the full looks' (T = their mean)
         self.loops = 0         # loop closures accepted so far (the version of its published correction)
+        self.n_logged = 0      # its front end's matches written to slam/matches.csv so far
 
     def as_map(self, T=None):
         """This chunk as a SavedMap in the map frame (T, default its own)."""
@@ -528,6 +529,8 @@ class SlamShadow:
             return
         c = self.chunk
         c.fe.add(t, odom, scan, cam_h, cam_heading)
+        if len(c.fe.matches) > c.n_logged:
+            self._log_matches(c, t)
         if self.cfg.live:
             self._publish(c)
         c.cum.append(c.cum[-1] + math.hypot(odom[0] - c.last_odom[0], odom[1] - c.last_odom[1]) if c.cum else 0.0)
@@ -570,6 +573,40 @@ class SlamShadow:
         if t - self._view_t >= VIEW_S:
             self._view_t = t
             self._update_view()
+
+    MATCH_COLS = ["t", "chunk", "query", "kind", "ref", "guess_x", "guess_y", "guess_th_deg", "dx", "dy", "dth_deg",
+                  "score", "n", "n_obs", "sigma_xy", "sigma_th_deg", "accepted", "reason"]
+
+    def _log_matches(self, c, t):
+        """The front end's new matching attempts of chunk c: one row each in <out_dir>/slam/matches.csv (accepted
+        or not, with the correction they asked for: pose - guess), and a log line per accepted loop closure.
+        Robot 1, 2026-11-29: a correction moved the corridor's submaps 0.2-0.5 m off the odometry (the drift seen
+        on the page) and nothing recorded which match it was."""
+        new, c.n_logged = c.fe.matches[c.n_logged:], len(c.fe.matches)
+        k = self.chunks.index(c)
+        rows = []
+        for m in new:
+            g = m.guess if m.guess is not None else (math.nan,) * 3
+            d = ((m.pose[0] - g[0], m.pose[1] - g[1], math.degrees(wrap(m.pose[2] - g[2])))
+                 if m.pose is not None and m.guess is not None else (math.nan,) * 3)
+            rows.append([f"{t:.3f}", k, m.query, m.kind, " ".join(str(r) for r in m.ref), f"{g[0]:.3f}", f"{g[1]:.3f}",
+                         f"{math.degrees(g[2]):.2f}", f"{d[0]:.3f}", f"{d[1]:.3f}", f"{d[2]:.2f}", f"{m.score:.3f}",
+                         m.n, m.n_obs, f"{m.sigma_xy:.3f}", f"{math.degrees(m.sigma_th):.2f}", int(m.accepted),
+                         m.reason])
+            if m.accepted:
+                self.log(f"slam: loop closure: chunk {k} submap {m.query} ({m.kind}) on {list(m.ref)}: moved "
+                         f"{d[0]:+.2f} {d[1]:+.2f} m {d[2]:+.1f} deg (score {m.score:.2f}, sigma {m.sigma_xy:.2f} m)")
+        if self.out_dir:
+            import csv
+
+            path = os.path.join(self.out_dir, "slam", "matches.csv")
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            first = not os.path.exists(path)
+            with open(path, "a", newline="") as f:
+                w = csv.writer(f)
+                if first:
+                    w.writerow(self.MATCH_COLS)
+                w.writerows(rows)
 
     def _xfeat(self, gray):
         """The frame's XFeat features ([slam] reloc = "geo"), else None."""
