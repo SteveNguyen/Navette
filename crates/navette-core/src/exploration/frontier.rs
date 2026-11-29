@@ -462,8 +462,16 @@ const GOAL_LEAVE_M: f64 = 0.3;
 /// this distance (m), else it is unreachable.
 const GOAL_SNAP_M: f64 = 0.3;
 /// Goal mode: extra cost per metre of path within `clear` of a prior wall cell (a saved map's wall not seen free
-/// by the scans): crossing a saved wall (~0.4 m of path with the clearance) costs ~8 m of detour.
-const PRIOR_K: f64 = 20.0;
+/// by the scans): crossing a saved wall (~0.4 m of path with the clearance) costs ~24 m of detour. Robot 1,
+/// 2026-11-29: at 20 (~8 m) a goal in a room this START had not explored planned through the saved wall (the
+/// way round was longer) and the floor model took the obstacle there for floor.
+const PRIOR_K: f64 = 60.0;
+/// Extra cost per metre of path within `clear` of a costly cell ([`OccupancyGrid::forbid`]: a step the base tipped
+/// on, ~0.2 m deep): crossing it (~0.5 m of path with the clearance) costs ~30 m of detour; still possible when
+/// there is no other way (a doorway; the user's choice, 2026-11-29: a cost, never a wall). Robot 1,
+/// 2026-11-29: as obstacles, one bump on the living-room doorstep closed the room and the exploration
+/// "finished".
+const COSTLY_K: f64 = 60.0;
 /// Goal mode, with a prior: extra cost per metre of path where neither the saved map nor the scans have been
 /// (3x a known cell's): the plan keeps to the mapped flat.
 const PRIOR_UNKNOWN_K: f64 = 2.0;
@@ -715,9 +723,20 @@ impl FrontierPlanner {
             let open = win.free[c] || (unknown && !win.obst[c]);
             trav[c] = ((open || blind) && dist[c] >= p.clear) || (at_robot && !win.obst[c]);
         }
+        // costly cells: a cost wherever the robot's body would overlap one (within `clear`), as the prior walls
+        let d_costly = win
+            .costly
+            .iter()
+            .any(|&b| b)
+            .then(|| distance_transform(&win.costly, h, w));
         let cost: Vec<f64> = dist
             .iter()
-            .map(|&d| 1.0 + p.soft_k * (1.0 - (d - p.clear) / p.soft_m).clamp(0.0, 1.0))
+            .enumerate()
+            .map(|(c, &d)| {
+                let on = d_costly.as_ref().is_some_and(|dc| dc[c] * res < p.clear);
+                1.0 + p.soft_k * (1.0 - (d - p.clear) / p.soft_m).clamp(0.0, 1.0)
+                    + if on { COSTLY_K } else { 0.0 }
+            })
             .collect();
         (trav, cost, in_disk)
     }
@@ -912,6 +931,8 @@ struct Window {
     /// Obstacle and free cells, row-major (h, w).
     obst: Vec<bool>,
     free: Vec<bool>,
+    /// Costly cells ([`OccupancyGrid::forbid`]), row-major (h, w): a cost of the plan (COSTLY_K), not obstacles.
+    costly: Vec<bool>,
 }
 
 impl Window {
@@ -940,7 +961,7 @@ impl Window {
         let lo = [0, 1].map(|a| min[a].min(rij[a]).saturating_sub(3));
         let hi = [0, 1].map(|a| (max[a].max(rij[a]) + 4).min(n));
         let (h, w) = (hi[0] - lo[0], hi[1] - lo[1]);
-        // blocked cells (OccupancyGrid::forbid) are obstacles, as in OccupancyGrid::masks
+        // costly cells (OccupancyGrid::forbid): a cost of the plan (traversable), as in OccupancyGrid::masks
         let forbidden = grid.forbidden();
         let crop = |pick: fn(f32, f32, bool) -> bool| -> Vec<bool> {
             (0..h * w)
@@ -955,8 +976,9 @@ impl Window {
             h,
             w,
             robot: [rij[0] - lo[0], rij[1] - lo[1]],
-            obst: crop(|l, thr, b| b || l > thr),
-            free: crop(|l, thr, b| !b && l < -thr),
+            obst: crop(|l, thr, _| l > thr),
+            free: crop(|l, thr, _| l < -thr),
+            costly: crop(|_, _, b| b),
         })
     }
 
@@ -970,7 +992,7 @@ impl Window {
         if rij.iter().any(|&c| c < 0 || c >= n as i64) {
             return None;
         }
-        let (obst, free) = grid.masks(); // blocked cells included
+        let (obst, free) = grid.masks();
         Some(Self {
             lo: [0, 0],
             h: n,
@@ -978,6 +1000,7 @@ impl Window {
             robot: [rij[0] as usize, rij[1] as usize],
             obst,
             free,
+            costly: grid.forbidden().to_vec(),
         })
     }
 
@@ -1058,6 +1081,30 @@ mod tests {
     }
 
     #[test]
+    fn a_costly_strip_is_gone_round_when_there_is_another_way_else_crossed() {
+        // Robot 1, 2026-11-29: a step the base tipped on, marked costly (forbid) across the way to the goal from
+        // y = -0.3 to 0.3; going round its end is a ~1 m detour: taken
+        let mut g = room(0.8);
+        let strip = prior_wall(1.5, -0.3, 0.3);
+        g.forbid(&strip);
+        let p = goal_plan(&g, [2.5, 0.0]);
+        let crossing: Vec<&Point2> = p
+            .path()
+            .unwrap()
+            .iter()
+            .filter(|q| (q[0] - 1.5).abs() < 0.05)
+            .collect();
+        assert!(
+            !crossing.is_empty() && crossing.iter().all(|q| q[1].abs() > 0.3),
+            "{crossing:?}"
+        );
+        // the strip across the whole room: crossed all the same (a cost, not a wall)
+        g.forbid(&prior_wall(1.5, -3.0, 3.0));
+        let p = goal_plan(&g, [2.5, 0.0]);
+        assert!(!p.unreachable() && p.path().is_some());
+    }
+
+    #[test]
     fn goal_mode_crosses_a_smeared_saved_map_where_it_is_thinnest() {
         // Robot 1, 2026-11-28: a saved map merged from drifted runs, its wall a 0.3 m band across the whole
         // grid (x = 2.0 to 2.3) and its doorway (|y| < 0.4) smeared shut by a thin line of points (x = 2.15):
@@ -1098,10 +1145,10 @@ mod tests {
         g.set_prior(&box_pts, &[]);
         let p = goal_plan(&g, [2.4, 0.0]);
         assert!(!p.done() && !p.unreachable() && p.path().is_some());
-        // boxed in by obstacles of this run (here blocked cells): no path
+        // boxed in by costly cells too (a step the base tipped on): a cost, still a path
         g.forbid(&box_pts);
         let p = goal_plan(&g, [2.4, 0.0]);
-        assert!(p.done() && p.unreachable() && !p.arrived() && p.path().is_none());
+        assert!(!p.done() && !p.unreachable() && p.path().is_some());
         let p = goal_plan(&g, [9.0, 0.0]); // outside the grid
         assert!(p.done() && p.unreachable());
     }

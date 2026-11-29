@@ -234,6 +234,77 @@ def merge(a, b):
     return mapstore.SavedMap(subs, poses, db, meta, a.runs_of_submaps() + b.runs_of_submaps())
 
 
+CONSIST_FREE_MAX = 0.35  # MapCheck: a new submap disagrees when more than this fraction of its wall points ...
+CONSIST_TOL_M = 0.15     # ... lie on the saved map's observed floor, farther than this from its walls
+CONSIST_RES = 0.05
+
+
+class MapCheck:
+    """A new submap against the saved map (robot 1, 2026-11-29: a session's placement drifted 0.6-0.7 m along the
+    corridor, its submaps were merged and trimmed the good ones away). free_fraction: the fraction of a submap's
+    wall points (map frame) on the saved map's observed floor (prior_layers: observed, not a wall) farther than
+    CONSIST_TOL_M from its walls; in a new area (nothing observed) 0. Offline on that session's 61 submaps against
+    the map before it: the well placed ones 0.00-0.35 (near an old wall 0.75-1.0), the drifted corridor and the
+    goto's end 0.36-0.89. A wheel-spin path entirely outside the map is not seen here (runtime.stuck_check)."""
+
+    def __init__(self, saved):
+        import cv2
+
+        walls, seen = prior_layers(saved.submaps, np.asarray(saved.poses, float).reshape(-1, 3), CONSIST_RES)
+        self.empty = not len(seen)
+        if self.empty:
+            return
+        both = np.vstack([walls, seen]) if len(walls) else seen
+        # on prior_layers' own cell boundaries: a point and the cell centre it is in land in the same index
+        self.lo = np.floor((both.min(0) - 1.0) / CONSIST_RES) * CONSIST_RES
+        hi = both.max(0) + 1.0
+        self.n = np.ceil((hi - self.lo) / CONSIST_RES).astype(int) + 1
+        img = np.full(tuple(self.n), 255, np.uint8)
+        if len(walls):
+            ij = ((walls - self.lo) / CONSIST_RES).astype(int)
+            img[ij[:, 0], ij[:, 1]] = 0
+        self.dist = cv2.distanceTransform(img, cv2.DIST_L2, 5) * CONSIST_RES  # m to the nearest saved wall
+        self.seen = np.zeros(tuple(self.n), bool)
+        sj = ((seen - self.lo) / CONSIST_RES).astype(int)
+        self.seen[sj[:, 0], sj[:, 1]] = True
+
+    def free_fraction(self, sm, pose):
+        from navette.slam.reloc import map_layers
+
+        h, _ = map_layers([sm], [pose])
+        if self.empty or not len(h):
+            return 0.0
+        q = ((h - self.lo) / CONSIST_RES).astype(int)
+        ok = (q >= 0).all(1) & (q < self.n).all(1)
+        on_free = np.zeros(len(h), bool)
+        on_free[ok] = self.seen[q[ok, 0], q[ok, 1]] & (self.dist[q[ok, 0], q[ok, 1]] > CONSIST_TOL_M)
+        return float(on_free.mean())
+
+    def consistent_part(self, m, kf_frames):
+        """m (a chunk as a map at its T: front-end submaps with first / last frames, its images in order) without
+        the submaps that disagree and the images taken during them (kf_frames: each image's front-end frame).
+        (m, the kept image indices, the number of submaps dropped)."""
+        poses = np.asarray(m.poses, float).reshape(-1, 3)
+        bad = [self.free_fraction(s, p) > CONSIST_FREE_MAX for s, p in zip(m.submaps, poses)]
+        n_img = len(m.places) if m.places is not None else 0
+        if not any(bad):
+            return m, list(range(n_img)), 0
+        spans = [(s.first, s.last if s.last is not None else math.inf) for s, b in zip(m.submaps, bad) if b]
+        keep_img = [j for j in range(n_img) if not any(a <= kf_frames[j] <= b for a, b in spans)]
+        db = None
+        if m.places is not None:
+            from navette.slam.places import PlaceDB
+
+            src, db = m.places, PlaceDB(m.places.vocab)
+            for j in keep_img:
+                db.add(src.poses[j], src.kps[j], src.descs[j], src.tags[j], src.hists[j], src.xfs[j], src.atts[j],
+                       src.lms[j])
+        keep = [k for k, b in enumerate(bad) if not b]
+        runs = m.runs_of_submaps()
+        out = mapstore.SavedMap([m.submaps[k] for k in keep], poses[keep], db, dict(m.meta), [runs[k] for k in keep])
+        return out, keep_img, sum(bad)
+
+
 TRIM_WALL_M = 0.4     # trim(): a wall point of an old submap is confirmed within this of the new walls
 TRIM_FRAC = 0.7       # ... and the old submap goes when this fraction of its wall points are
 TRIM_DRES = 0.025     # distance grid resolution (m)
@@ -330,6 +401,8 @@ class SlamShadow:
         self.goal = None                # the page's goal (x, y, heading; map frame), drawn on the picture
         self._walls = None              # the saved map's (obstacle points, observed cells) (prior_points)
         self._lms = {}                  # chunk index -> {its image index: landmarks in the chunk's frame, or None}
+        self._check = None              # MapCheck of the saved map (built at the first save that needs it)
+        self._dropped = {}              # chunk index -> submaps held out at the last save (logged on a change)
         self._view, self._view_t, self._view_failed = None, -math.inf, False
         self._q = queue.Queue() if threaded else None
         self._worker = None
@@ -352,6 +425,13 @@ class SlamShadow:
     def set_moving(self, on, t):
         """The base is up (standing, driving, sitting down): handling detection pauses."""
         self.handling.set_balancing(on, t)
+
+    def mark_stuck(self, t):
+        """The wheels turned on the spot (runtime.stuck_check): the odometry is not trusted from there, as after
+        a handling: the current chunk ends (its map so far kept) and the next START relocalises. Robot 1,
+        2026-11-29: 15 m of wheel spin drawn as a drive wrecked the saved map."""
+        self.handling.events.append((t, t))
+        self.handling.handled = True
 
     def has_reference(self, include_current=False):
         """A saved map, or a chunk of this run with a known place and frames (the current one too if asked)."""
@@ -802,7 +882,7 @@ class SlamShadow:
         final: also each chunk in its own frame (run folder) and the unconfirmed ones apart (maps folder)."""
         os.makedirs(self.maps_dir, exist_ok=True)
         written, home = [], self.saved
-        spans = []  # (chunk index, its first image's index in home.places, its image count) merged
+        spans = []  # (chunk index, its first image's index in home.places, the chunk's indices of its images) merged
         meta = {"runs": [self.run]}
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         key = self._merged_key()
@@ -826,13 +906,23 @@ class SlamShadow:
                 mapstore.save(p, m)
                 written.append(p)
                 continue
-            merged.append((k, m))
+            kept_img = list(range(len(m.places) if m.places is not None else 0))
+            if self.saved is not None:  # its submaps that disagree with the saved map: not merged, nor trimming
+                if self._check is None:
+                    self._check = MapCheck(self.saved)
+                n_all = len(m.submaps)
+                m, kept_img, n_bad = self._check.consistent_part(m, c.kf_frames)
+                if n_bad and self._dropped.get(k) != n_bad:
+                    self._dropped[k] = n_bad
+                    self.log(f"slam: {n_bad} of the {n_all} submaps of chunk {k} disagree with the saved map "
+                             f"(drift?): not merged, with their images")
+            merged.append((k, m, kept_img))
         if home is not None and merged:  # the saved map's submaps this run's cover go (trim); its images stay
-            home = self._trimmed(home, merged)
-        for k, m in merged:
+            home = self._trimmed(home, [(k, m) for k, m, _ in merged])
+        for k, m, kept_img in merged:
             n0 = len(home.places) if home is not None and home.places is not None else 0
             home = m if home is None else merge(home, m)  # (merge appends m's images after home's)
-            spans.append((k, n0, len(m.places) if m.places is not None else 0))
+            spans.append((k, n0, kept_img))
         if home is not None and home is not self.saved and key != self._written_key:
             home.meta.setdefault("home", self.home)
             if self.xfeat is not None and self.camera is not None and home.places is not None:
@@ -849,19 +939,19 @@ class SlamShadow:
 
                 t0 = time.monotonic()
                 db, todo = home.places, []
-                for k, n0, n in spans:
+                for k, n0, idx in spans:  # idx: the chunk's image index of each merged image (some held out)
                     built = self._lms.setdefault(k, {})
-                    for j in range(n):
+                    for pos, j in enumerate(idx):
                         if j in built:
-                            db.lms[n0 + j] = _lm_moved(built[j], db.poses[n0 + j])
+                            db.lms[n0 + pos] = _lm_moved(built[j], db.poses[n0 + pos])
                         else:
-                            todo.append(n0 + j)
+                            todo.append(n0 + pos)
                 n_lm = build_landmarks(db, self.camera, only=todo)
-                for k, n0, n in spans:  # the ones just built, kept for the next save
+                for k, n0, idx in spans:  # the ones just built, kept for the next save
                     built = self._lms[k]
-                    for j in range(n):
+                    for pos, j in enumerate(idx):
                         if j not in built:
-                            built[j] = _lm_moved(db.lms[n0 + j], db.poses[n0 + j], back=True)
+                            built[j] = _lm_moved(db.lms[n0 + pos], db.poses[n0 + pos], back=True)
                 self.log(f"slam: {n_lm} landmarks in the {len(todo)} new images of {len(home.places)}, "
                          f"{time.monotonic() - t0:.0f} s")
             mapstore.save(self.path, home)

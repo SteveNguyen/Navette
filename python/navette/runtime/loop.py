@@ -34,6 +34,7 @@ from navette.runtime import controller as ctl
 from navette.runtime.glance import Glance
 from navette.runtime.localization import OdometryLocalization
 from navette.runtime.pitch_check import PitchCheck, zone_ahead
+from navette.runtime.stuck_check import StuckCheck, small_gray
 from navette.runtime.up import LiveUp
 
 # steps.csv columns shared by the robot run and the replay (step_row)
@@ -479,6 +480,7 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
         mount_checked = False
         idle_since = None  # frame time the controller became IDLE (IDLE_SAVE_S)
         pitch_check = PitchCheck()
+        stuck_check = StuckCheck()
         status.message = "ready" + (" (DRY RUN)" if dry_run else "")
         log(status.message)
         while not stop_event.is_set():
@@ -605,12 +607,21 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
                 if why:
                     log(why)
                     ctrl.stop(why)
-            # a step the base cannot climb (runtime.pitch_check): block the strip ahead before this step
+            # a step the base cannot climb (runtime.pitch_check): the strip ahead costly before this step
             if pitch_check.update(t, pitch_down_deg(up_c), ctrl.state == ctl.DRIVING):
                 grid = nav.grid  # (a test double may have none)
                 n = grid.forbid(zone_ahead(x, y, th, cfg.footprint.radius)) if grid is not None else 0
                 log(f"pitch {pitch_check.excess:+.1f} deg above normal while driving (a step the base cannot "
-                    f"climb?): {n} cells ahead blocked")
+                    f"climb?): {n} cells ahead costly")
+            # wheels turning, view still (runtime.stuck_check): stop, warn, and end the SLAM chunk here
+            if stuck_check.update(t, odom.v if odom is not None else 0.0, small_gray(frame.image),
+                                  odometry and ctrl.state == ctl.DRIVING):
+                why = "STUCK: the wheels turn but the robot does not move (an obstacle the camera missed?)"
+                log(f"{why}: image change {stuck_check.change:.1f}")
+                ctrl.stop(why)
+                ctrl.notice = why
+                if slam is not None:
+                    slam.mark_stuck(t)
             out = nav.step(t, dt, pose, scan, cam_h, a, v, w, v_prev)
             if live is not None:
                 live.poll(nav)  # between navigator calls: a corrected map swapped in, or its rebuild started

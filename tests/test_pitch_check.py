@@ -111,12 +111,14 @@ def explore_doorway(check_on, steps=1500):
     return dict(stats, collided=summary["collided"], finished=summary["finished_at"] is not None)
 
 
-def test_a_step_the_base_cannot_climb_is_blocked_after_a_moment():
-    """Without the check the explorer pushes at the step for good (the robot tipped after 3 s); with it, the
-    strip ahead is blocked within ~0.5 s and the robot does not push at it again."""
+def test_a_step_the_base_cannot_climb_is_marked_costly_within_a_moment():
+    """The check fires within ~0.5 s of pushing at the step and marks the strip ahead costly. A cost, not a wall
+    (the user's choice, 2026-11-29: as a wall, one bump on a doorstep closed the living room and the exploration
+    "finished"): here the doorway is the only way on, so the explorer goes on trying it (the step's sim never lets
+    it through); with another way it goes round (navette-core frontier test
+    a_costly_strip_is_gone_round_when_there_is_another_way_else_crossed)."""
     off, on = explore_doorway(False), explore_doorway(True)
     print(f"\noff {off}\non  {on}")
     assert off["stuck"] * DT > 5.0                           # the control: the step is reached and pushed at
     assert on["fired"] >= 1 and not on["collided"]
-    assert on["stuck_after"] * DT < 1.0                      # stopped pushing once blocked
-    assert (on["stuck"] - on["stuck_after"]) * DT < 1.0      # blocked within HOLD_S of pushing (+ the lag)
+    assert (on["stuck"] - on["stuck_after"]) * DT < 1.0      # fired within HOLD_S of pushing (+ the lag)

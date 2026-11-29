@@ -143,6 +143,86 @@ def test_trim_drops_the_old_submaps_whose_walls_the_new_ones_confirm():
     assert slam_shadow.trim(unknown, [new], [np.zeros(3)], protect={"b"}) == [1, 3]
 
 
+def _room_submap(walls, observed, first=-1, last=-1):
+    from navette.slam.frontend import Submap
+
+    return Submap(index=0, kind="travel", first=first, last=last, anchor_odom=(0.0, 0.0, 0.0),
+                  points=np.asarray(walls, float), observed=np.asarray(observed, float))
+
+
+def _square(x0, y0, side, step=0.05):
+    """Walls of a side x side room at (x0, y0) and its floor (cell centres)."""
+    s = np.arange(0.0, side + 1e-9, step)
+    walls = np.vstack([np.c_[x0 + s, np.full_like(s, y0)], np.c_[x0 + s, np.full_like(s, y0 + side)],
+                       np.c_[np.full_like(s, x0), y0 + s], np.c_[np.full_like(s, x0 + side), y0 + s]])
+    g = np.arange(step, side, step)
+    floor = np.array([[x0 + a, y0 + b] for a in g for b in g])
+    return walls, floor
+
+
+def test_a_submap_whose_walls_lie_on_the_saved_floor_disagrees():
+    """Robot 1, 2026-11-29: a drifted session's corridor walls landed on the old map's floor (0.36-0.89 of their
+    points) while well placed submaps stayed under 0.35. A submap on the saved walls agrees, one across the saved
+    floor does not, one in a new area (nothing observed there) is not judged."""
+    walls, floor = _square(0.0, 0.0, 3.0)
+    saved = mapstore.SavedMap([_room_submap(walls, floor)], np.zeros((1, 3)), None, {})
+    check = slam_shadow.MapCheck(saved)
+    same = _room_submap(walls + [0.05, 0.0], floor)                  # 5 cm off: a well placed run
+    across = _room_submap(np.c_[np.linspace(0.5, 2.5, 41), np.full(41, 1.5)], floor)  # a wall through the room
+    new_area = _room_submap(walls + [10.0, 0.0], floor + [10.0, 0.0])
+    assert check.free_fraction(same, np.zeros(3)) < 0.05
+    assert check.free_fraction(across, np.zeros(3)) > 0.9
+    assert check.free_fraction(new_area, np.zeros(3)) == 0.0
+
+
+def test_a_disagreeing_submap_is_held_out_with_its_images():
+    walls, floor = _square(0.0, 0.0, 3.0)
+    saved = mapstore.SavedMap([_room_submap(walls, floor)], np.zeros((1, 3)), None, {})
+    check = slam_shadow.MapCheck(saved)
+    vocab = places.Vocabulary.load(config.load(ROBOT_TOML).slam.vocab)
+    db = places.PlaceDB(vocab)
+    kp, desc, hist = np.zeros((1, 2)), np.zeros((1, 32), np.uint8), np.zeros(vocab.k, np.float32)
+    for j in range(6):
+        db.add((0.1 * j, 0.0, 0.0), kp, desc, tag=float(j), hist=hist)
+    good = _room_submap(walls, floor, first=0, last=9)
+    bad = _room_submap(np.c_[np.linspace(0.5, 2.5, 41), np.full(41, 1.5)], floor, first=10, last=19)
+    good2 = _room_submap(walls, floor, first=20, last=29)
+    m = mapstore.SavedMap([good, bad, good2], np.zeros((3, 3)), db, {}, ["r"] * 3)
+    kf_frames = [2, 8, 12, 18, 22, 28]  # images 2 and 3 taken during the bad submap
+    out, kept_img, n_bad = check.consistent_part(m, kf_frames)
+    assert n_bad == 1 and out.submaps == [good, good2] and out.sub_runs == ["r", "r"]
+    assert kept_img == [0, 1, 4, 5] and out.places.tags == [0.0, 1.0, 4.0, 5.0]
+    same, kept_all, n0 = check.consistent_part(mapstore.SavedMap([good], np.zeros((1, 3)), db, {}), kf_frames)
+    assert n0 == 0 and same.places is db and kept_all == list(range(6))
+
+
+def test_a_misplaced_run_is_not_merged_and_does_not_trim(tmp_path, seq):
+    """A second run placed 1 m and 20 deg off (a drifted placement, confirmed all the same): its submaps that land
+    on the saved map's floor are neither merged nor used to trim it (those landing outside what the map observed
+    are not judged); well placed, they all are."""
+    cfg = slam_cfg(tmp_path)
+    path = str(tmp_path / "maps" / "flat.npz")
+    a = SlamShadow(cfg, "flat", "run1", log=lambda m: None)
+    feed(a, seq)
+    a.save()
+    n1 = len(mapstore.load(path).submaps)
+    run1 = open(path, "rb").read()
+    logs = []
+    b = SlamShadow(cfg, "flat", "run2", log=logs.append)
+    b.chunk.T, b.chunk.confirmed = (1.0, 0.0, math.radians(20)), True
+    feed(b, seq)
+    b.request_checkpoint()
+    m = mapstore.load(path)
+    assert m.sub_runs.count("run2") < n1 // 2 and m.sub_runs.count("run1") == n1  # nothing of run1 trimmed
+    assert any("disagree with the saved map" in x for x in logs)
+    open(path, "wb").write(run1)  # the control: the same run well placed
+    c = SlamShadow(cfg, "flat", "run2", log=logs.append)
+    c.chunk.T, c.chunk.confirmed = (0.0, 0.0, 0.0), True
+    feed(c, seq)
+    c.request_checkpoint()
+    assert mapstore.load(path).sub_runs.count("run2") == n1
+
+
 def test_each_run_trims_the_map_the_previous_one_kept(tmp_path, seq):
     """Three runs over the same place (T = 0): the second keeps the first's submaps (the previous run is
     protected), the third drops them (its walls confirm them) and keeps the second's. The file as it was before

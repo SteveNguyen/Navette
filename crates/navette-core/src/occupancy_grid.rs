@@ -178,7 +178,8 @@ pub struct OccupancyGrid {
     touched: Vec<u32>,
     /// Obstacle samples (cell, increment).
     obst: Vec<(u32, f32)>,
-    /// Blocked cells ([`Self::forbid`]): obstacles whatever the scans say, until [`Self::reset`].
+    /// Costly cells ([`Self::forbid`]): a cost of the planner's paths whatever the scans say, until
+    /// [`Self::reset`].
     forbidden: Vec<bool>,
     /// Prior cells ([`Self::set_prior`]): a saved map's, PRIOR_NONE / PRIOR_SEEN / PRIOR_WALL, a cost of a goal's
     /// plan only.
@@ -232,11 +233,14 @@ impl OccupancyGrid {
         &self.prior
     }
 
-    /// Block the cells holding these fixed-frame points: they count as obstacles in [`Self::masks`] and
-    /// [`Self::obstacle_points`] whatever the scans say, until [`Self::reset`] (kept by [`Self::replay`] and
-    /// [`Self::set_map`]). For what the camera cannot see as an obstacle: a step the base cannot climb (it tipped
-    /// onto its front rest on a doorstep the floor model, by design, calls floor). Points outside the grid, or
-    /// any before the first update (no position yet), are ignored. Returns the number of cells newly blocked.
+    /// Mark the cells holding these fixed-frame points as costly: the frontier planner's paths pay a cost to
+    /// cross them (exploration::frontier, COSTLY_K), whatever the scans say, until [`Self::reset`] (kept by
+    /// [`Self::replay`] and [`Self::set_map`]). Not obstacles ([`Self::masks`], [`Self::obstacle_points`] and
+    /// the collision monitor ignore them). For what the camera cannot see as an obstacle: a step the base tipped
+    /// on (a doorstep the floor model, by design, calls floor). Robot 1, 2026-11-29: as obstacles, one bump closed
+    /// a doorway and the exploration "finished"; a step is avoided when there is another way, not forbidden.
+    /// Points outside the grid, or any before the first update (no position yet), are ignored. Returns the
+    /// number of cells newly marked.
     pub fn forbid(&mut self, points: &[Point2]) -> usize {
         let Some(origin) = self.origin else {
             return 0;
@@ -251,7 +255,7 @@ impl OccupancyGrid {
         n_new
     }
 
-    /// Blocked cells ([`Self::forbid`]), row-major like [`Self::log_odds`].
+    /// Costly cells ([`Self::forbid`]), row-major like [`Self::log_odds`].
     pub fn forbidden(&self) -> &[bool] {
         &self.forbidden
     }
@@ -486,14 +490,13 @@ impl OccupancyGrid {
         }
     }
 
-    /// (obstacle, free) cells, row-major like [`Self::log_odds`]; the rest is unknown. Blocked cells
-    /// ([`Self::forbid`]) are obstacles.
+    /// (obstacle, free) cells, row-major like [`Self::log_odds`]; the rest is unknown. Costly cells
+    /// ([`Self::forbid`]) are as the scans say.
     pub fn masks(&self) -> (Vec<bool>, Vec<bool>) {
         let thr = self.params.thr as f32;
-        let f = &self.forbidden;
         (
-            self.l.iter().zip(f).map(|(&l, &b)| b || l > thr).collect(),
-            self.l.iter().zip(f).map(|(&l, &b)| !b && l < -thr).collect(),
+            self.l.iter().map(|&l| l > thr).collect(),
+            self.l.iter().map(|&l| l < -thr).collect(),
         )
     }
 
@@ -548,7 +551,7 @@ impl OccupancyGrid {
         known
     }
 
-    /// Centres of the obstacle cells (blocked ones included) closer than `max_range` (m) to the robot, in the
+    /// Centres of the obstacle cells (not the costly ones) closer than `max_range` (m) to the robot, in the
     /// robot frame, ordered by cell (i, then j).
     pub fn obstacle_points(&self, pose: Pose2, max_range: f64) -> Vec<Point2> {
         let Some(origin) = self.origin else {
@@ -565,7 +568,7 @@ impl OccupancyGrid {
         for i in window(ci) {
             for j in window(cj) {
                 let idx = (i * n + j) as usize;
-                if self.l[idx] > thr || self.forbidden[idx] {
+                if self.l[idx] > thr {
                     // fixed frame -> robot frame, as Pose2::to_robot
                     let c = centre(origin, res, i, j);
                     let (dx, dy) = (c[0] - pose.x, c[1] - pose.y);
@@ -948,27 +951,24 @@ mod tests {
     }
 
     #[test]
-    fn blocked_cells_are_obstacles_whatever_the_scans_say_until_reset() {
+    fn costly_cells_are_kept_until_reset_but_are_not_obstacles() {
         let mut g = grid();
         assert_eq!(g.forbid(&[[0.5, 0.0]]), 0); // no position before the first update: ignored
         update(&mut g, 0.0, HERE, &wall()); // the floor up to the wall 1 m ahead, seen free
         let ahead = [[0.4, 0.0], [0.4, 0.0], [0.4, 0.2], [50.0, 0.0]]; // one twice; one outside the grid
         assert_eq!(g.forbid(&ahead), 2);
-        assert_eq!(g.forbid(&ahead), 0); // already blocked
+        assert_eq!(g.forbid(&ahead), 0); // already marked
         let [i, j] = g.cell([0.4, 0.0]);
         let idx = i as usize * g.n() + j as usize;
         assert!(g.log_odds()[idx] < -(g.params().thr as f32)); // the scans say free ...
         let (obst, free) = g.masks();
-        assert!(obst[idx] && !free[idx]); // ... it is an obstacle
-        assert!(g
-            .obstacle_points(HERE, 1.5)
-            .iter()
-            .any(|p| (p[0] - 0.425).abs() < 1e-9 && p[1].abs() < 0.03));
+        assert!(!obst[idx] && free[idx] && g.forbidden()[idx]); // ... free, and costly
+        assert!(g.obstacle_points(HERE, 0.6).is_empty()); // the collision monitor does not see it
         for t in 1..5 {
             update(&mut g, t as f64 * 10.0, HERE, &wall()); // seen free again and again
         }
         g.replay();
-        assert!(g.masks().0[idx]);
+        assert!(g.forbidden()[idx]);
         g.reset();
         assert!(g.forbidden().iter().all(|&b| !b));
     }

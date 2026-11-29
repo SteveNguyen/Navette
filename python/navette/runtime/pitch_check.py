@@ -8,9 +8,11 @@ baseline (the median of the last BASE_S of driving) by more than THR_DEG for HOL
 2026-11-27 and 2026-11-28 (~30 min of driving): never above 6 deg for 0.3 s while driving normally (max 6.0 once,
 briefly; 8 deg for 0.4 s once, a doorstep it crossed), and above it 3 s before the tip.
 
-When it fires, the runtime blocks a strip just ahead of the robot in the navigator's map (zone_ahead,
-OccupancyGrid.forbid): the collision monitor stops the forward motion into it and the planner goes elsewhere.
-No reverse: the camera does not see behind.
+When it fires, the runtime marks a strip just ahead of the robot costly in the navigator's map (zone_ahead,
+OccupancyGrid.forbid): the planner's paths pay to cross it (frontier COSTLY_K), so it goes another way when there
+is one, and crosses it again when there is none. Not a wall (2026-11-29, the user's choice: as a wall, one bump on
+the living-room doorstep closed the room and the exploration "finished"). No reverse: the camera does not see
+behind.
 """
 import math
 from collections import deque
@@ -20,7 +22,7 @@ HOLD_S = 0.3      # ... for this long: fire
 BASE_S = 10.0     # baseline: median pitch of the last BASE_S of driving ...
 BASE_MIN_S = 2.0  # ... once it spans this long (none at a START: no check before)
 COOLDOWN_S = 3.0  # at most one firing per COOLDOWN_S (the robot may stay pitched while it turns away)
-ZONE_DEPTH_M = 0.2   # the blocked strip: from the footprint's front edge this far ahead ...
+ZONE_DEPTH_M = 0.2   # the costly strip: from the footprint's front edge this far ahead ...
 ZONE_MARGIN_M = 0.05  # ... and this much wider than the footprint on each side
 
 
