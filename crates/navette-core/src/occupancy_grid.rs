@@ -292,6 +292,25 @@ impl OccupancyGrid {
         &self.forbidden
     }
 
+    /// Is a costly cell ([`Self::forbid`]) within `r` (m) of `p` (cell centres)? False before the first update.
+    pub fn costly_near(&self, p: Point2, r: f64) -> bool {
+        let Some(origin) = self.origin else {
+            return false;
+        };
+        let res = self.params.res;
+        let k = (r / res).ceil() as i64;
+        let [ci, cj] = self.cell(p);
+        (ci - k..=ci + k).any(|i| {
+            (cj - k..=cj + k).any(|j| {
+                let inside = (0..self.n as i64).contains(&i) && (0..self.n as i64).contains(&j);
+                let c = centre(origin, res, i, j);
+                inside
+                    && self.forbidden[i as usize * self.n + j as usize]
+                    && (c[0] - p[0]).hypot(c[1] - p[1]) <= r
+            })
+        })
+    }
+
     pub fn params(&self) -> &OccupancyGridParams {
         &self.params
     }

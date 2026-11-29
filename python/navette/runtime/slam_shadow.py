@@ -128,7 +128,11 @@ class Chunk:
         self.fe = SlamFrontEnd()
         self.db = PlaceDB(vocab)
         self.last_kf = None    # (t, x, y, camera heading) of the last place keyframe
-        self.T = None          # map <- odom of this chunk, once known
+        # map <- this chunk's loop-corrected frame (fe.poses: corrected pose = correction o odometry), once known.
+        # Built from look anchors moved by the correction at their frame (SlamShadow._placement): every user
+        # (as_map, places, the prior, goto) applies it to corrected poses. Robot 1, 2026-11-29: built from raw
+        # odometry anchors, after loop closures of +6 deg the fixes disagreed and the averaged T lagged.
+        self.T = None
         self.confirmed = False  # T exact enough to merge (see the module docstring)
         self.frames = 0
         self.cum = []          # odometry distance driven at each frame (fe's frame indices)
@@ -566,7 +570,7 @@ class SlamShadow:
                 # to its first one by odometry), relocalised when the look ends
                 if self.fix_look is None:
                     self.fix_look = {"anchor": (odom[0], odom[1], cam), "views": [], "grays": [], "chunk": c,
-                                     "start": c.frames - 1}
+                                     "start": c.frames - 1, "anchor_frame": c.frames - 1}
                 a = np.asarray(self.fix_look["anchor"], float)
                 rel = tuple(float(v) for v in compose(inverse(a[None]), np.array([[odom[0], odom[1], cam]]))[0])
                 self.fix_look["views"].append((kp, desc, rel, xf, att))
@@ -647,7 +651,9 @@ class SlamShadow:
                 m = mapstore.from_frontend(c.fe)
                 pts = map_layers(m.submaps, compose(np.broadcast_to(T, m.poses.shape), m.poses))[0] \
                     if len(m.submaps) else None
-                robot = compose(T[None], np.asarray(c.last_odom, float)[None])[0]
+                # T is map <- corrected: the robot's odometry pose moved by the latest loop correction first
+                robot = compose(T[None], compose(np.asarray(c.fe.map_to_odom(), float)[None],
+                                                 np.asarray(c.last_odom, float)[None]))[0]
                 how = "scan-confirmed" if c.confirmed else "images only, ~0.3 m"
                 img = self._view.draw(pts, robot, self.status, f"grey: saved map  orange: here ({how})",
                                       goal=self.goal)
@@ -662,7 +668,7 @@ class SlamShadow:
     def _begin_look(self, cam_pose):
         self._after_handling()
         self.look = {"anchor": tuple(float(v) for v in cam_pose), "views": [], "grays": [], "last": None,
-                     "start": self.chunk.frames}
+                     "start": self.chunk.frames, "anchor_frame": self.chunk.frames}  # its first frame (next fed)
 
     def end_look(self):
         """Relocalise the look's views in the reference; on success the current chunk gets its T."""
@@ -689,7 +695,7 @@ class SlamShadow:
                   c.db.xfs[k], c.db.atts[k])
                  for k in range(n - RETRY_VIEWS, n)]
         look = {"anchor": tuple(float(v) for v in anchor), "views": views, "grays": [],
-                "start": c.kf_frames[n - RETRY_VIEWS], "retry": True}
+                "start": c.kf_frames[n - RETRY_VIEWS], "retry": True, "anchor_frame": c.kf_frames[n - 1]}
         r = self._relocalise(look, "relocalised while driving", quiet_fail=True)
         if not r.accepted:
             self.status = f"not relocalised (retrying every {RETRY_M:g} m driven: {r.reason})"
@@ -716,6 +722,18 @@ class SlamShadow:
         self._inspect(look, info, r)
         return r
 
+    @staticmethod
+    def _placement(c, pose, anchor, frame):
+        """Chunk c's placement (map <- its corrected frame, see Chunk.T) from a look: `pose` the look anchor's
+        pose in the map, `anchor` its odometry pose, at front-end frame `frame` (moved by the loop correction
+        there; the last frame's if not fed yet, or frame None)."""
+        corr = c.fe.corrections()
+        a = np.asarray(anchor, float)[None]
+        if len(corr):
+            k = len(corr) - 1 if frame is None else min(max(int(frame), 0), len(corr) - 1)
+            a = compose(corr[k][None], a)
+        return compose(np.asarray(pose, float)[None], inverse(a))[0]
+
     def _update_placement(self, c, look):
         """A full look of placed chunk c relocalised: its placement (anchor in the map o anchor in odom^-1) joins
         c's fixes when within FIX_GATE_M / FIX_GATE_DEG of c's T (else it is a wrong match, or c's T is: either
@@ -726,7 +744,7 @@ class SlamShadow:
         if not r.accepted:
             self.log(f"slam: full look not relocalised ({r.reason}): placement unchanged")
             return
-        Tk = compose(np.array([r.pose]), inverse(np.array([look["anchor"]])))[0]
+        Tk = self._placement(c, r.pose, look["anchor"], look.get("anchor_frame"))
         T = np.asarray(c.T, float)
         d, dth = math.hypot(Tk[0] - T[0], Tk[1] - T[1]), math.degrees(wrap(Tk[2] - T[2]))
         if d > FIX_GATE_M or abs(dth) > FIX_GATE_DEG:
@@ -749,11 +767,12 @@ class SlamShadow:
         self.last = r
         c = self.chunk
         if r.accepted:
-            c.T = tuple(float(v) for v in compose(np.array([r.pose]), inverse(np.array([look["anchor"]])))[0])
+            c.T = tuple(float(v) for v in self._placement(c, r.pose, look["anchor"], look.get("anchor_frame")))
             c.fixes = [c.T]
             c.confirmed = False
             c.refine = dict(vote=tuple(float(v) for v in r.pose), anchor=look["anchor"], start=look["start"],
-                            end=c.frames, look_n=self.looks, retry=look.get("retry", False))
+                            end=c.frames, look_n=self.looks, retry=look.get("retry", False),
+                            anchor_frame=look.get("anchor_frame"))
             self.handling.clear()
             self.status = (f"{what}: x {r.pose[0]:.2f} y {r.pose[1]:.2f} heading "
                            f"{math.degrees(r.pose[2]):.0f} deg ({r.cluster} of {len(look['views'])} views)")
@@ -853,7 +872,7 @@ class SlamShadow:
         a, b = fit(look_subs), fit(driven_subs)
         ok, why = refine_agree(vote, a, b)
         if ok:
-            c.T = tuple(float(v) for v in compose(np.array([b]), inverse(anchor[None]))[0])
+            c.T = tuple(float(v) for v in self._placement(c, b, anchor, f.get("anchor_frame")))
             c.fixes = [c.T]  # the refined placement replaces the vote's as the first fix
             c.confirmed = True
             self.status = (f"relocalised, refined: x {b[0]:.2f} y {b[1]:.2f} heading {math.degrees(b[2]):.0f} deg "

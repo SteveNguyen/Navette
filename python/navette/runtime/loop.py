@@ -316,9 +316,11 @@ class Goto:
     once the START's relocalisation is over: why (the runtime stops).
 
     held: [slam] live, a function giving the loop correction the navigator's poses hold (SlamLive.held, nav =
-    held o odom); None: the navigator is in the odometry frame. T is map <- odom, so map <- nav = T o held^-1.
-    Robot 1, 2026-11-29: without the live map, after loop closures of +6 deg the navigator's map was rotated
-    against the saved map's walls and the goal: the plan crossed walls, the corridor's goal was unreachable."""
+    held o odom); None: the navigator is in the odometry frame. T is map <- the chunk's corrected frame
+    (Chunk.T), corrected = C o odom with C the chunk's latest published correction (slam.correction), so
+    map <- nav = T o C o held^-1 (= T once the live map holds C). Robot 1, 2026-11-29: without the live map,
+    after loop closures of +6 deg the navigator's map was rotated against the saved map's walls and the goal:
+    the plan crossed walls, the corridor's goal was unreachable."""
 
     def __init__(self, goal, slam, log, out_dir=None, held=None):
         self.goal, self.slam, self.log, self.out_dir = np.asarray(goal, float), slam, log, out_dir
@@ -333,6 +335,9 @@ class Goto:
         if T is None:
             return None
         T = np.asarray(T, float)
+        c, chunks = getattr(self.slam, "correction", None), getattr(self.slam, "chunks", None)
+        if c is not None and chunks and c.chunk < len(chunks) and chunks[c.chunk] is self.slam.chunk:  # this chunk's: corrected <- odom
+            T = compose(T[None], np.asarray(c.T[-1], float)[None])[0]
         if self.held is None:
             return T
         return compose(T[None], inverse(np.asarray(self.held(), float)[None]))[0]
@@ -682,6 +687,11 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
                 n = grid.forbid(zone_ahead(x, y, th, cfg.footprint.radius)) if grid is not None else 0
                 log(f"pitch {pitch_check.excess:+.1f} deg above normal while driving (a step the base cannot "
                     f"climb?): {n} cells ahead costly")
+                # the bump may have turned the heading by several degrees (robot 1, 2026-11-29: the loop
+                # closures after each doorstep asked +5-6 deg): a full look once off the step, whose views fix
+                # the placement and whose submap closes loops (exploring only: a goto does not stop on its way)
+                if hasattr(nav, "request_look"):
+                    nav.request_look()
             # wheels turning, view still (runtime.stuck_check): stop, warn, and end the SLAM chunk here
             driving = odometry and ctrl.state == ctl.DRIVING
             spin = stuck_check.update(t, odom.v if odom is not None else 0.0, small_gray(frame.image), driving)

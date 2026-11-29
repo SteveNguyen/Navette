@@ -190,6 +190,30 @@ def test_with_the_live_map_the_goal_and_path_go_through_the_held_correction():
     assert np.allclose(got, want, atol=1e-3)
 
 
+def test_the_placement_is_of_the_corrected_frame_and_goto_follows_the_latest_correction():
+    """Chunk.T is map <- corrected (SlamShadow._placement: the look anchor moved by the loop correction at its
+    frame). Two fixes of the same true placement, one before and one after a +6 deg loop closure, agree (built
+    on raw odometry anchors they differed by the closure). Goto then maps through T o C o held^-1."""
+    from navette.runtime import loop
+    from navette.runtime.slam_live import Correction
+    from navette.runtime.slam_shadow import SlamShadow
+
+    P = np.array([1.0, 2.0, 0.3])                       # the true map <- corrected
+    C = np.array([0.1, -0.2, math.radians(6.0)])         # the loop correction from frame 1 on
+    corr = np.array([[0.0, 0.0, 0.0], C, C])
+    c = SimpleNamespace(fe=SimpleNamespace(corrections=lambda: corr))
+    for frame, anchor in [(0, np.array([0.5, 0.0, 0.2])), (2, np.array([2.0, 1.0, -0.4]))]:
+        corrected = compose(corr[frame][None], anchor[None])[0]
+        pose = compose(P[None], corrected[None])[0]     # where the look found the anchor in the map
+        assert np.allclose(SlamShadow._placement(c, pose, anchor, frame), P, atol=1e-9)
+    chunk = SimpleNamespace(T=tuple(P))
+    slam = SimpleNamespace(chunk=chunk, chunks=[chunk], correction=Correction(0, 1, [0.0, 1.0], [C, C]))
+    want = compose(P[None], C[None])[0]                 # map <- odom
+    assert np.allclose(loop.Goto((0, 0, 0), slam, None).map_from_nav(), want, atol=1e-9)
+    live = loop.Goto((0, 0, 0), slam, None, held=lambda: C).map_from_nav()  # the live map holds C
+    assert np.allclose(live, P, atol=1e-9)
+
+
 def test_a_start_with_the_live_map_keeps_the_keyframes_for_the_next_rebuild():
     """keep_live_map: the new navigator's grid takes the old one's keyframes too (keep_map's copy forgets them),
     so a loop closure after the START rebuilds what the earlier STARTs saw."""

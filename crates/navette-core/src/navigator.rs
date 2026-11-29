@@ -351,6 +351,14 @@ impl Navigator {
         self.explore.full_looks
     }
 
+    /// Ask the exploration behaviour for a full look as soon as one may start (off a costly step; only with
+    /// `ExploreParams::look360_m` > 0): [`FrontierExplore::request_look`].
+    ///
+    /// [`FrontierExplore::request_look`]: crate::exploration::frontier_explore::FrontierExplore::request_look
+    pub fn request_look(&mut self) {
+        self.explore.request_look();
+    }
+
     /// Go to a pose instead of exploring (the exploration behaviour only): `goal` = ((x, y) fixed frame,
     /// heading rad), None: explore. The planner plans to it ([`FrontierPlanner::set_goal`]: unknown cells
     /// traversable, the grid's prior walls a cost where not seen free); at the goal the robot turns to its heading, then

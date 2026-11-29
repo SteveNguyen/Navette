@@ -55,6 +55,11 @@ struct FullLook {
     again: bool,
 }
 
+/// A full look never starts with a costly cell (OccupancyGrid::forbid: a step the base tipped on) within this
+/// distance (m) of the robot: it waits until the robot has moved on. Robot 1, 2026-11-29: the robot stopped and
+/// turned in place on the doorstep, where the base tips most easily.
+const LOOK_COSTLY_M: f64 = 0.4;
+
 /// Look again: the robot is at its viewpoint within this distance (m) of it.
 const LOOK_AGAIN_AT_M: f64 = 0.2;
 /// Goal mode: at the goal, the robot turns in place until its heading is within this (deg) of the goal's.
@@ -275,6 +280,8 @@ pub struct FrontierExplore {
     full_look: Option<FullLook>,
     /// and the full looks started so far (logs, tests).
     pub full_looks: u32,
+    /// A full look asked for ([`Self::request_look`]), started as soon as one may start.
+    look_due: bool,
 }
 
 impl FrontierExplore {
@@ -313,31 +320,42 @@ impl FrontierExplore {
             last_pose: None,
             full_look: None,
             full_looks: 0,
+            look_due: false,
         })
+    }
+
+    /// Ask for a full look before the next `look360_m` (only with look360_m > 0): the runtime after a bump on a
+    /// step (its heading may have jumped; the look's views fix the placement, its submap closes loops). It
+    /// starts under the usual conditions ([`Self::full_look`]), so off the step (LOOK_COSTLY_M).
+    pub fn request_look(&mut self) {
+        self.look_due = true;
     }
 
     /// look360_m: the command of the full look, or None (no look under way, or it just ended: drive).
     ///
-    /// Starts once `look360_m` has been driven, only while driving: not during a turn in place toward a goal
-    /// (SPIN), a recovery turn, or with no frontier left (the LOOK / DONE look-around is already a turn).
+    /// Starts once `look360_m` has been driven (or asked for, [`Self::request_look`]), only while driving: not
+    /// during a turn in place toward a goal (SPIN), a recovery turn, or with no frontier left (the LOOK / DONE
+    /// look-around is already a turn), nor near a costly cell (LOOK_COSTLY_M).
     /// Direction: toward the current goal, so that the look ends facing a little past it. The angle turned is
     /// measured on the pose, not integrated from the command: the runtime caps w (controller.w_max) and the
     /// base lags. It ends after LOOK360_DEG, or after LOOK360_DEG / spin_w_min (s; the slowest rate the turn
     /// asks for) if the base does not follow. Turning in place is always allowed by the collision monitor
     /// (a request with v <= 0 keeps its w: the robot is a disk), so nothing else can stop it but the runtime
     /// (STOP builds a new navigator).
-    fn full_look(&mut self, t: f64, pose: Pose2) -> Option<(f64, f64)> {
+    fn full_look(&mut self, t: f64, pose: Pose2, grid: &OccupancyGrid) -> Option<(f64, f64)> {
         let p = &self.controller.params;
         if self.full_look.is_none() {
             let start = p.look360_m > 0.0
-                && self.driven >= p.look360_m
+                && (self.driven >= p.look360_m || self.look_due)
                 && self.controller.state == State::Drive
                 && self.goals.recover.is_none()
                 && !self.goals.planner.done()
-                && self.goals.planner.goal().is_none(); // going to a goal: no stops on the way
+                && self.goals.planner.goal().is_none() // going to a goal: no stops on the way
+                && !grid.costly_near([pose.x, pose.y], LOOK_COSTLY_M);
             if !start {
                 return None;
             }
+            self.look_due = false;
             let toward = self.controller.goal.map_or(0.0, |g| wrap_angle(g - pose.theta));
             self.begin_full_look(t, pose, toward, false);
         }
@@ -429,7 +447,7 @@ impl FrontierExplore {
             self.last_pose = Some(pose);
         }
         self.look_again(t, pose);
-        if let Some(cmd) = self.full_look(t, pose) {
+        if let Some(cmd) = self.full_look(t, pose, grid) {
             return cmd;
         }
         let c = &mut self.controller;
@@ -849,6 +867,25 @@ mod tests {
         assert!(fe.state() == State::Drive && fe.full_looks == 1);
         let cmds = drive(&mut fe, &g, 10.0, 0.2, -1.0, 21);
         assert!(cmds[..20].iter().all(|c| c.0 > 0.0) && fe.full_looks == 2);
+    }
+
+    #[test]
+    fn a_requested_look_waits_until_the_robot_is_off_the_costly_step() {
+        let mut g = room(0.8);
+        let mut fe = looking(5.0, 0.0); // the next distance look far away
+        drive(&mut fe, &g, 0.0, -0.8, 1.0, 3); // the grid has its origin, the robot drives
+        g.forbid(&[[-0.6, 0.0], [-0.55, 0.0]]); // a step bumped on, under the robot
+        fe.request_look();
+        // over the step and on: no look within LOOK_COSTLY_M of it, then one (x = -0.6 + 0.05 k)
+        let cmds = drive(&mut fe, &g, 1.0, -0.6, 1.0, 14);
+        let first = cmds.iter().position(|c| c.0 == 0.0).expect("a look");
+        let x = -0.6 + 0.05 * first as f64;
+        assert!(x - -0.55 > LOOK_COSTLY_M - 0.05 && fe.full_looks == 1, "{x} {cmds:?}");
+        assert_eq!(fe.state(), State::Look);
+        // a distance look is not due near the step either: back over it, no look
+        let mut fe = looking(0.1, 0.0);
+        let cmds = drive(&mut fe, &g, 0.0, -0.5, -1.0, 4); // x -0.5 .. -0.65, all within 0.4 m
+        assert!(cmds.iter().all(|c| c.0 != 0.0) && fe.full_looks == 0, "{cmds:?}");
     }
 
     #[test]

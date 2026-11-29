@@ -315,6 +315,12 @@ impl PyNavigator {
         self.inner.full_looks()
     }
 
+    /// Ask for a full look as soon as one may start (off a costly step; only with ExploreParams.look360_m > 0):
+    /// after a bump on a step, its views fix the placement and its submap closes loops.
+    fn request_look(&mut self) {
+        self.inner.request_look();
+    }
+
     /// Go to (x, y) (fixed frame) and turn to heading theta (rad) instead of exploring ("explore" behaviour):
     /// planned on the whole grid, unknown cells traversable, the grid's prior walls (set_prior) a cost where
     /// not seen free; at the goal the robot turns to theta, then the output is finished (as when there is no path).
