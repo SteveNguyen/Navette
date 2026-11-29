@@ -111,6 +111,22 @@ def test_start_takes_the_latest_correction_and_ignores_older_chunks():
     assert live.pose(4.0, (1.0, 0.0, 0.0)) == pytest.approx((1.0, 1.0, 0.0))
 
 
+def test_a_start_that_keeps_the_map_keeps_the_correction_its_keyframes_hold():
+    """start(keep=True) (runtime.loop.keep_live_map gave the new navigator the old grid): the held correction,
+    per frame, stays the one of the keyframes, and a new loop closure is still taken once."""
+    sh = Shadow()
+    live = SlamLive(sh, log=lambda m: None)
+    C1 = Correction(0, 1, [0.0, 1.0], [(0.0, 0.0, 0.0), (0.5, 0.0, 0.1)])
+    sh.correction = C1
+    live.poll(SimpleNamespace(grid=None))       # applied: the held correction is C1, per frame
+    assert live.held is C1
+    live.start(keep=True)
+    assert live.held is C1 and live.applied == (0, 1)
+    sh.correction = Correction(0, 2, [0.0, 1.0], [(0.0, 0.0, 0.0), (0.6, 0.0, 0.1)])
+    live.poll(SimpleNamespace(grid=None))
+    assert live.applied == (0, 2)
+
+
 def wall_distance(pts, walls):
     """Distance of each point (N, 2) to the nearest wall segment (M, 4)."""
     a, b = walls[None, :, :2], walls[None, :, 2:]

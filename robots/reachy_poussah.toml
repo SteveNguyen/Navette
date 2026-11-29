@@ -181,8 +181,9 @@ look_deg = 380.0
 view_deg = 30.0       # deg between its views (~13 views)
 # The navigator's pose and map follow the loop closures of the current stretch (navette.runtime.slam_live): its map
 # is rebuilt (in a thread) after each one. Off: the navigator keeps the odometry's drift (office run 2026-11-24:
-# 1.6 m / 33 deg after 33 min). --slam-live turns it on for one run.
-live = false
+# 1.6 m / 33 deg after 33 min). On (with --slam) since robot 1, 2026-11-29: off, loop closures of +6 deg left the
+# navigator's map rotated against the saved map, a goto's plan crossed walls and the corridor was unreachable.
+live = true
 # Relocalisation: "votes" = ORB, the robot put at the matched image's place; "geo" = XFeat matches against the map
 # images' 3D points, one metric pose per view (navette.slam.georeloc, PnP; a morning map queried in the afternoon,
 # offline 2026-11-26: 27 of 52 looks placed, none wrong, median 0.3 m; "votes" 8, none wrong). "geo" needs XFeat

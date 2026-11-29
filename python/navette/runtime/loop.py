@@ -313,21 +313,38 @@ class Goto:
     """The goto mode of one START: the page's goal (map frame) given to the navigator in its odometry frame
     through the current chunk's placement T (map <- odom; refined as the run goes, SlamShadow), and the saved
     map's walls as the grid's prior (moved again when T moves GOTO_PRIOR_M / GOTO_PRIOR_DEG). Without a placement
-    once the START's relocalisation is over: why (the runtime stops)."""
+    once the START's relocalisation is over: why (the runtime stops).
 
-    def __init__(self, goal, slam, log, out_dir=None):
+    held: [slam] live, a function giving the loop correction the navigator's poses hold (SlamLive.held, nav =
+    held o odom); None: the navigator is in the odometry frame. T is map <- odom, so map <- nav = T o held^-1.
+    Robot 1, 2026-11-29: without the live map, after loop closures of +6 deg the navigator's map was rotated
+    against the saved map's walls and the goal: the plan crossed walls, the corridor's goal was unreachable."""
+
+    def __init__(self, goal, slam, log, out_dir=None, held=None):
         self.goal, self.slam, self.log, self.out_dir = np.asarray(goal, float), slam, log, out_dir
+        self.held = held
         self.prior_T, self.state, self.n_unreachable = None, "", 0
+
+    def map_from_nav(self):
+        """map <- the navigator's frame (x, y, theta), or None before the chunk is placed."""
+        from navette.slam.metrics import compose, inverse
+
+        T = self.slam.chunk.T
+        if T is None:
+            return None
+        T = np.asarray(T, float)
+        if self.held is None:
+            return T
+        return compose(T[None], inverse(np.asarray(self.held(), float)[None]))[0]
 
     def update(self, nav, relocalising, pose=None):
         """Before a navigator step (pose: the one given to it, for unreachable()). Returns None, or the reason
         to stop."""
         from navette.slam.metrics import compose, inverse
 
-        T = self.slam.chunk.T
+        T = self.map_from_nav()
         if T is None:
             return None if relocalising else "goto: the robot's place in the saved map is unknown"
-        T = np.asarray(T, float)
         Tinv = inverse(T[None])
         g = compose(Tinv, self.goal[None])[0]
         nav.set_goal(float(g[0]), float(g[1]), float(g[2]))
@@ -379,7 +396,7 @@ class Goto:
         None (no path or no placement)."""
         from navette.slam.metrics import compose
 
-        path, T = getattr(nav, "path", None), self.slam.chunk.T
+        path, T = getattr(nav, "path", None), self.map_from_nav()
         if path is None or len(path) == 0 or T is None:
             return None
         p = np.asarray(path, float)[:, :2]
@@ -406,6 +423,18 @@ def keep_map(prev, nav, log):
         new.drive(np.ascontiguousarray((driven + 0.5) * old.res + [old.x0, old.y0], dtype=float))
     log(f"START: keeps this session's map ({int((np.abs(old.log_odds) > old.thr).sum())} cells known, "
         f"{len(blocked)} costly)")
+
+
+def keep_live_map(prev, nav, log):
+    """keep_map with [slam] live: the new navigator's grid takes the previous one's whole content (map, keyframes,
+    costly and driven cells; OccupancyGrid.swap), so the next loop closure rebuilds what the earlier STARTs saw
+    too (keep_map's copy forgets the keyframes). The previous navigator is not used again."""
+    old, new = getattr(prev, "grid", None), getattr(nav, "grid", None)
+    if old is None or new is None or old.x0 is None:
+        return
+    new.swap(old)
+    log(f"START: keeps this session's map ({int((np.abs(new.log_odds) > new.thr).sum())} cells known, "
+        f"{len(new.keyframes)} keyframes, {int(np.asarray(new.forbidden).sum())} costly)")
 
 
 def default_up_filter(g):
@@ -565,8 +594,11 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
             if not usable_camera_pose(cam_h, cam_heading):
                 status.message = f"camera pose not usable (height {cam_h:.3f} m)"
                 continue
+            # START (below): the new navigator keeps the map in the same SLAM chunk (goto, explore), else empty
+            keep = ctrl.run != nav_run and status.behaviour in ("goto", "explore") and slam is not None and \
+                slam.chunk is nav_chunk
             if live is not None and ctrl.run != nav_run:
-                live.start()  # START (below): the new navigator's map is empty
+                live.start(keep=keep)
             # [slam] live: the SLAM-corrected pose (the odometry moved by the current loop-closure correction)
             x, y, th = loc.pose() if live is None else live.pose(t, loc.pose())
             pose = (x, y, th + cam_heading)  # heading: the base's + the camera's in the base frame
@@ -576,8 +608,8 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
                 # same odometry frame (not carried, nor stuck, since: the same SLAM chunk): what was seen still holds.
                 # Explore too (robot 1, 2026-11-29: each START began with an empty map, re-explored the kitchen it
                 # started in and never got to the living room)
-                if mode in ("goto", "explore") and live is None and slam is not None and slam.chunk is nav_chunk:
-                    keep_map(prev, nav, log)
+                if keep:
+                    (keep_map if live is None else keep_live_map)(prev, nav, log)
                 nav_chunk = slam.chunk if slam is not None else None
                 glance_pending = glance is not None  # the map is empty: look at the blind zone before moving
                 # turn in place and relocalise first: always in the relocalise mode (then stop), when the pose is
@@ -589,7 +621,8 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
 
                     nav = reloc_look = RelocLook(nav, slam, cfg, lambda: ctrl.state == ctl.DRIVING, log,
                                                  then_stop=mode == "relocalise")
-                goto = Goto(status.goal, slam, log, out_dir) if mode == "goto" else None
+                goto = Goto(status.goal, slam, log, out_dir,
+                            held=None if live is None else (lambda: live.held.T[-1])) if mode == "goto" else None
                 status.goal_path = None
             if glance_pending:
                 # hold until the base is ready (STARTING -> DRIVING: a stand-up moves the camera a lot), then glance

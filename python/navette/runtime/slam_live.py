@@ -72,9 +72,13 @@ class SlamLive:
         self.status = "SLAM live"
         self.start()
 
-    def start(self):
+    def start(self, keep=False):
         """START: a new navigator, an empty map. Its poses begin with the current chunk's latest correction (no
-        jump against the shadow's poses)."""
+        jump against the shadow's poses). keep: the new navigator takes the previous one's grid (same chunk,
+        runtime.loop.keep_live_map): its keyframes hold the current correction, which is kept, and so is a rebuild
+        under way (poll swaps it into the grid that holds them then)."""
+        if keep:
+            return
         c = self.shadow.correction
         self.chunk, self.t_start = len(self.shadow.chunks) - 1, self.last_t
         same = c is not None and c.chunk == self.chunk

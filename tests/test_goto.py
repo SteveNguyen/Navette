@@ -168,6 +168,53 @@ def test_the_goal_path_for_the_page_is_in_the_map_frame():
     assert goto.path_map(SimpleNamespace(path=odom)) is None
 
 
+def test_with_the_live_map_the_goal_and_path_go_through_the_held_correction():
+    """[slam] live: the navigator's frame is held o odom (a loop closure turned it 6 deg); T is map <- odom.
+    The goal given to the navigator and the path drawn on the page use map <- nav = T o held^-1: the same map
+    point as in odometry, moved by held. Robot 1, 2026-11-29: the live map rotated against the goal and walls."""
+    from navette.runtime import loop
+
+    held = np.array([0.2, -0.1, math.radians(6.0)])  # nav <- odom
+    goals = []
+    nav = SimpleNamespace(set_goal=lambda *g: goals.append(g), grid=None, goal_state="")
+    slam = SimpleNamespace(chunk=SimpleNamespace(T=tuple(T)))
+    goal = np.array([3.0, 1.0, 0.5])
+    loop.Goto(goal, slam, lambda m: None, held=lambda: held).update(nav, False)
+    in_odom = compose(inverse(T[None]), goal[None])[0]
+    assert np.allclose(goals[0], compose(held[None], in_odom[None])[0], atol=1e-9)
+    path_nav = np.array([[0.0, 0.0], [1.0, 0.5]])
+    goto = loop.Goto(goal, slam, lambda m: None, held=lambda: held)
+    got = np.array(goto.path_map(SimpleNamespace(path=path_nav)))
+    want = compose(np.broadcast_to(T, (2, 3)), compose(np.broadcast_to(inverse(held[None]), (2, 3)),
+                                                       np.c_[path_nav, [0, 0]]))[:, :2]
+    assert np.allclose(got, want, atol=1e-3)
+
+
+def test_a_start_with_the_live_map_keeps_the_keyframes_for_the_next_rebuild():
+    """keep_live_map: the new navigator's grid takes the old one's keyframes too (keep_map's copy forgets them),
+    so a loop closure after the START rebuilds what the earlier STARTs saw."""
+    from navette import config
+    from navette.runtime import loop
+
+    from test_closed_loop import ROBOT_TOML
+
+    cfg = config.load(ROBOT_TOML)
+    old = loop.new_navigator(cfg, "explore", cfg.behaviour.forward_v, True)
+    new = loop.new_navigator(cfg, "explore", cfg.behaviour.forward_v, True)
+    scan = Scan(**sim2d.scan_arrays(np.array([], int), np.array([]), 0.2, 2.5, 0.05))
+    for k in range(3):
+        old.grid.update(float(k), (0.3 * k, 0.0, 0.0), scan, force=True)
+    old.grid.forbid(np.array([[0.3, 0.0]]))
+    lo = np.array(old.grid.log_odds)
+    logs = []
+    loop.keep_live_map(old, new, logs.append)
+    assert len(new.grid.keyframes) == 3 and np.array_equal(new.grid.log_odds, lo)
+    assert new.grid.forbidden.sum() == 1 and "3 keyframes" in logs[0]
+    new.grid.set_keyframe_poses([(x, y + 0.5, th) for x, y, th in new.grid.keyframes])
+    new.grid.replay()  # what the old navigator saw follows the correction
+    assert not np.array_equal(new.grid.log_odds, lo)
+
+
 def test_an_unreachable_goal_says_why_and_saves_the_grid(tmp_path):
     """Robot 1, 2026-11-28: every goal unreachable, from wherever the robot stood, and not reproduced offline: at
     'unreachable' the obstacles near the robot and the goal are logged and the grid saved in the run folder."""

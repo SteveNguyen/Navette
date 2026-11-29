@@ -56,6 +56,9 @@ pub const MAX_CELLS: usize = 4096;
 pub const PRIOR_NONE: u8 = 0;
 pub const PRIOR_SEEN: u8 = 1;
 pub const PRIOR_WALL: u8 = 2;
+/// [`OccupancyGrid::replay`]: consecutive keyframes farther apart (m) are not joined by a driven line (keyframes
+/// come every key_m driven at most; a larger gap is not a drive).
+const DRIVEN_GAP_M: f64 = 1.0;
 
 /// Grid parameters. The defaults are the ones tuned on Reachy Mini.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -403,12 +406,34 @@ impl OccupancyGrid {
         true
     }
 
-    /// Rebuild the grid from the keyframes (after their poses were corrected).
+    /// Rebuild the grid from the keyframes (after their poses were corrected). The driven cells are drawn again
+    /// along the corrected keyframe path: kept where they were, a loop closure that moved the map would leave
+    /// them across its walls, passable ([`Self::driven`]). Consecutive keyframes farther apart than
+    /// DRIVEN_GAP_M are not joined (only their own cells). Costly and prior cells stay as they are.
     pub fn replay(&mut self) {
         self.l.fill(0.0);
         for i in 0..self.keyframes.len() {
             self.integrate(i);
         }
+        self.driven.fill(false);
+        let path: Vec<Point2> = self.keyframes.iter().map(|k| [k.pose.x, k.pose.y]).collect();
+        let step = self.params.res / 2.0;
+        let mut pts = Vec::new();
+        for (i, &b) in path.iter().enumerate() {
+            pts.push(b);
+            let Some(&a) = i.checked_sub(1).map(|j| &path[j]) else {
+                continue;
+            };
+            let d = (b[0] - a[0]).hypot(b[1] - a[1]);
+            if d <= DRIVEN_GAP_M {
+                let n = (d / step).ceil() as usize;
+                for s in 1..n {
+                    let f = s as f64 / n as f64;
+                    pts.push([a[0] + f * (b[0] - a[0]), a[1] + f * (b[1] - a[1])]);
+                }
+            }
+        }
+        self.drive(&pts);
     }
 
     /// Add keyframe `i` to the grid. Each cell it observes is updated once: with its highest weight, and an
@@ -934,6 +959,29 @@ mod tests {
         g.keyframes_mut()[0].pose.y = 1.0;
         g.replay();
         assert!(l_at(&g, 1.02, 1.0) > 0.0 && l_at(&g, 1.02, 0.0) <= 0.0);
+    }
+
+    #[test]
+    fn replay_draws_the_driven_path_at_the_corrected_poses() {
+        let mut g = grid();
+        let driven_at = |g: &OccupancyGrid, x: f64, y: f64| {
+            let [i, j] = g.cell([x, y]);
+            g.driven()[i as usize * g.n() + j as usize]
+        };
+        update(&mut g, 0.0, HERE, &open());
+        update(&mut g, 1.0, Pose2::new(0.4, 0.0, 0.0), &open());
+        assert!(driven_at(&g, 0.0, 0.0) && driven_at(&g, 0.4, 0.0));
+        // a loop closure moves the path 0.5 m to the left: the driven cells follow it, the old ones are cleared
+        for k in g.keyframes_mut() {
+            k.pose.y += 0.5;
+        }
+        g.replay();
+        assert!(!driven_at(&g, 0.0, 0.0) && !driven_at(&g, 0.4, 0.0));
+        assert!(driven_at(&g, 0.0, 0.5) && driven_at(&g, 0.2, 0.5) && driven_at(&g, 0.4, 0.5)); // joined
+        // keyframes more than DRIVEN_GAP_M apart are not joined
+        update(&mut g, 2.0, Pose2::new(1.9, 0.5, 0.0), &open());
+        g.replay();
+        assert!(driven_at(&g, 1.9, 0.5) && !driven_at(&g, 1.2, 0.5));
     }
 
     #[test]
