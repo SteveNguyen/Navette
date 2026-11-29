@@ -1,6 +1,7 @@
 """Wheels turning, robot still (navette.runtime.stuck_check): robot 1, 2026-11-29, the wheels spun 15 m against an
 obstacle and the odometry drew it into the map."""
 import numpy as np
+import pytest
 
 from navette.runtime import stuck_check as sc
 from navette.runtime.stuck_check import StuckCheck, small_gray
@@ -47,6 +48,20 @@ def test_no_check_while_the_wheels_hardly_turn_or_the_base_does_not_drive():
     assert run(StuckCheck(), 60, 0.05, False, rng, floor) == []
     # not driving (stopped, standing up, carried): never
     assert run(StuckCheck(), 60, 0.3, False, rng, floor, driving=False) == []
+
+
+def test_a_commanded_turn_that_does_not_happen_fires_after_turn_s():
+    """Robot 1, 2026-11-29: leaning against a step, -0.5 rad/s commanded for 110 s, the gyro at 0."""
+    check = StuckCheck()
+    ts = np.arange(0.0, 10.0, 0.02)
+    # a normal turn: the gyro follows within ~0.3 s
+    assert not any(check.update_turn(t, -0.5, -0.5 * min(t / 0.3, 1.0), True) for t in ts)
+    fired = [20.0 + t for t in ts if check.update_turn(20.0 + t, -0.5, 0.01, True)]
+    assert fired and fired[0] == pytest.approx(20.0 + sc.TURN_S, abs=0.03)
+    assert all(b - a >= sc.COOLDOWN_S for a, b in zip(fired, fired[1:]))
+    # a slow turn, or not driving: never
+    assert not any(StuckCheck().update_turn(t, 0.2, 0.0, True) for t in ts)
+    assert not any(StuckCheck().update_turn(t, -0.5, 0.0, False) for t in ts)
 
 
 def test_small_gray_takes_a_bgr_frame():

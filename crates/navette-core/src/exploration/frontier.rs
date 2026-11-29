@@ -43,6 +43,10 @@ pub const NO_PRED: u32 = u32::MAX;
 /// while one remains.
 const SAME_TARGET_M: f64 = 0.3;
 
+/// near_timeout_s counts only while the target is within this of the robot's heading (deg): about the camera's
+/// half field of view, so the camera looks at it.
+const NEAR_FACING_DEG: f64 = 35.0;
+
 /// Planner parameters. The defaults are the ones tuned on Reachy Mini.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FrontierParams {
@@ -619,6 +623,11 @@ impl FrontierPlanner {
         &self.frontier
     }
 
+    /// Targets given up from near (near_timeout_s): explored for good.
+    pub fn given_up(&self) -> &[Point2] {
+        &self.given_up
+    }
+
     /// Give the current target up for `ban_s`: it was not reached, or the robot got blocked on the way.
     /// A viewpoint (look again) is not banned but given up for good ([`Self::looked_again`]).
     pub fn ban(&mut self, t: f64) {
@@ -745,15 +754,23 @@ impl FrontierPlanner {
                 }
                 _ => (self.target_since, self.near_since) = (t, None),
             }
-            // near it and still a frontier after near_timeout_s: the camera cannot see it from here (the timer
-            // starts with this plan for a new target, so only a kept one is banned)
-            if p.near_m > 0.0 && distance([pose.x, pose.y], centres[k]) < p.near_m {
+            // near it, facing it, and still a frontier after near_timeout_s: the camera cannot see it from here
+            // (the timer starts with this plan for a new target, so only a kept one is given up). Facing: robot
+            // 1, 2026-11-29, timed from "near" alone, targets were given up while the robot was still turning to
+            // them (a 140 deg turn takes ~6 s): it spun from one nearby target to the next and declared the
+            // exploration done in a room it had not seen.
+            let q = centres[k];
+            let facing = wrap_angle((q[1] - pose.y).atan2(q[0] - pose.x) - pose.theta).abs()
+                < NEAR_FACING_DEG.to_radians();
+            if p.near_m > 0.0 && facing && distance([pose.x, pose.y], q) < p.near_m {
                 let since = *self.near_since.get_or_insert(t);
                 if t - since > p.near_timeout_s {
-                    self.given_up.push(centres[k]);
+                    self.given_up.push(q);
                     (self.target, self.path) = (None, None);
                     continue;
                 }
+            } else {
+                self.near_since = None; // not near, or not facing it (turning to it): the clock starts again
             }
             break k;
         };
@@ -1241,6 +1258,25 @@ mod tests {
         p.plan(10.0, by_door, &g, &[], 0.0);
         p.plan(10.5, by_door, &g, &[], 0.0);
         assert!(p.done() && p.target().is_none());
+    }
+
+    #[test]
+    fn a_near_target_is_not_given_up_while_the_robot_does_not_face_it() {
+        // Robot 1, 2026-11-29: timed from "near" alone, targets were given up while the robot turned to them
+        let g = two_openings();
+        let mut p = FrontierPlanner::new(FrontierParams {
+            near_m: 1.0,
+            near_timeout_s: 3.0,
+            ..Default::default()
+        })
+        .unwrap();
+        // both openings within near_m, neither in front (the robot faces down the corridor, -x): whichever is
+        // the target, it is not given up however long the robot stays (it would be turning to it)
+        let away = Pose2::new(0.8, 0.0, std::f64::consts::PI);
+        for t in [0.0, 5.0, 10.0, 20.0, 40.0] {
+            p.plan(t, away, &g, &[], 0.0);
+        }
+        assert!(p.given_up().is_empty() && !p.done() && p.target().is_some());
     }
 
     #[test]

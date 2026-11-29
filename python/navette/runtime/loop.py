@@ -628,10 +628,14 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
                 log(f"pitch {pitch_check.excess:+.1f} deg above normal while driving (a step the base cannot "
                     f"climb?): {n} cells ahead costly")
             # wheels turning, view still (runtime.stuck_check): stop, warn, and end the SLAM chunk here
-            if stuck_check.update(t, odom.v if odom is not None else 0.0, small_gray(frame.image),
-                                  odometry and ctrl.state == ctl.DRIVING):
-                why = "STUCK: the wheels turn but the robot does not move (an obstacle the camera missed?)"
-                log(f"{why}: image change {stuck_check.change:.1f}")
+            driving = odometry and ctrl.state == ctl.DRIVING
+            spin = stuck_check.update(t, odom.v if odom is not None else 0.0, small_gray(frame.image), driving)
+            turn = not spin and stuck_check.update_turn(t, ctrl.sent[1], odom.w if odom is not None else 0.0,
+                                                        driving)
+            if spin or turn:
+                why = ("STUCK: the wheels turn but the robot does not move (an obstacle the camera missed?)" if spin
+                       else "STUCK: the robot cannot turn (pressed against an obstacle or a step?)")
+                log(why + (f": image change {stuck_check.change:.1f}" if spin else ""))
                 ctrl.stop(why)
                 ctrl.notice = why
                 if slam is not None:

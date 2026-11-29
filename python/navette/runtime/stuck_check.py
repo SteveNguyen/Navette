@@ -24,6 +24,9 @@ THR = 4.0         # image change below this: the view did not move
 N, N_OF = 6, 5    # stuck when N_OF of the last N checks are below THR
 SIZE = (32, 24)   # the grey image compared (w, h)
 COOLDOWN_S = 3.0  # at most one firing per COOLDOWN_S
+TURN_CMD = 0.3    # update_turn: a turn commanded at least this fast (rad/s) ...
+TURN_MEAS = 0.05  # ... with the gyro under this (rad/s) ...
+TURN_S = 3.0      # ... for this long: stuck
 
 
 def small_gray(image):
@@ -45,6 +48,7 @@ class StuckCheck:
         self.t_prev = None
         self.last_fire = -math.inf
         self.change = None      # the last check's image change
+        self.turn_since = None  # update_turn: since when a commanded turn has not happened
 
     def update(self, t, wheel_v, image_small, driving):
         """One step: t (s), the wheels' speed (m/s, the odometry's v), this frame's small_gray (or None),
@@ -70,5 +74,21 @@ class StuckCheck:
         if len(self.checks) == N and sum(self.checks) >= N_OF and t - self.last_fire >= COOLDOWN_S:
             self.last_fire = t
             self.checks.clear()
+            return True
+        return False
+
+    def update_turn(self, t, w_cmd, w_meas, driving):
+        """A turn that does not happen: commanded |w_cmd| >= TURN_CMD (rad/s, the command sent) while the measured
+        yaw rate (w_meas, the gyro's) stays under TURN_MEAS for TURN_S. Robot 1, 2026-11-29: the base leant 7.6 deg
+        forward against a step, the explorer commanded -0.5 rad/s for 110 s, wheels and gyro at 0 (the wheel-spin
+        check needs the wheels to turn). A turn in place starts at once on this base (no lean first, unlike a
+        drive), so this does not fire on a normal start. True when it fires."""
+        turning = driving and abs(w_cmd) >= TURN_CMD
+        if not turning or abs(w_meas) >= TURN_MEAS:
+            self.turn_since = None
+            return False
+        self.turn_since = t if self.turn_since is None else self.turn_since
+        if t - self.turn_since >= TURN_S and t - self.last_fire >= COOLDOWN_S:
+            self.last_fire, self.turn_since = t, None
             return True
         return False
