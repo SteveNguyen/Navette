@@ -306,6 +306,11 @@ class MapCheck:
         return out, keep_img, sum(bad)
 
 
+# Trimming at save. OFF: robot 1, 2026-11-29, it wrecked the home map twice in a day: sessions whose placement
+# drifted (half their submaps disagreeing with the map) still had a few submaps that passed MapCheck, and those
+# removed most of the map (62 old submaps by 3 new ones, 105 by 8). To come back with strict conditions (a long,
+# consistent session: >= 15 submaps, < 10% disagreeing; never more than ~20% of the map per save).
+TRIM = False
 TRIM_WALL_M = 0.4     # trim(): a wall point of an old submap is confirmed within this of the new walls
 TRIM_FRAC = 0.7       # ... and the old submap goes when this fraction of its wall points are
 TRIM_DRES = 0.025     # distance grid resolution (m)
@@ -954,7 +959,8 @@ class SlamShadow:
                     self.log(f"slam: {n_bad} of the {n_all} submaps of chunk {k} disagree with the saved map "
                              f"(drift?): not merged, with their images")
             merged.append((k, m, kept_img))
-        if home is not None and merged:  # the saved map's submaps this run's cover go (trim); its images stay
+        # the saved map's submaps this run's cover go (trim; its images stay), when TRIM is on
+        if TRIM and home is not None and merged:
             home = self._trimmed(home, [(k, m) for k, m, _ in merged])
         for k, m, kept_img in merged:
             n0 = len(home.places) if home is not None and home.places is not None else 0

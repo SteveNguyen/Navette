@@ -52,6 +52,18 @@ LIVE_COLS = ["ctrl", "run", "v_prev", "imu", "lat_ms", "wait_ms", "head_ms", "im
 ATT_COLS = ["roll_deg", "up_x", "up_y", "up_z"]
 # robot runs: the mode of the step's START (chosen on the page: MODES), after everything else for the same reason
 MODE_COLS = ["mode"]
+# the planner's choice at the step: its target (frontier or goal, fixed frame; empty: none) and how many frontier
+# cells it saw, after everything else. Robot 1, 2026-11-29: the explorer turned in place again and again and
+# nothing recorded what it was turning to
+TARGET_COLS = ["target_x", "target_y", "n_frontier"]
+
+
+def target_row(nav):
+    """The TARGET_COLS of a steps.csv row from the navigator (a test double may have no planner)."""
+    target = getattr(nav, "target", None)
+    frontier = getattr(nav, "frontier", None)
+    tx, ty = ("", "") if target is None else (f"{target[0]:.3f}", f"{target[1]:.3f}")
+    return [tx, ty, "" if frontier is None else str(len(frontier))]
 # The modes a START can run (the page's choice): explore (relocalise first when the pose is unsure, then explore),
 # relocalise (turn in place, relocalise, stop: needs [slam]), goto (relocalise first when the pose is unsure, then
 # go to the page's goal on the saved map: needs [slam]), teleop (the operator drives through the collision
@@ -215,9 +227,12 @@ LIVE_MAX_KEYFRAMES = 12000
 # 2026-11-29 (replay of run 20261129-100210): nearest first, the open living-room door (a 1.8 m frontier, path
 # 1.7-4.2 m) lost every time to the kitchen's slivers just ahead.
 FRONTIER_GAIN_K = 2.0
-# A target still a frontier NEAR_TIMEOUT_S after the robot came within blind_m + NEAR_EXTRA_M is banned: the camera
-# cannot see it from there (same replay: one held the robot 30 s, turning back and forth).
-NEAR_EXTRA_M = 0.5
+# A target still a frontier NEAR_TIMEOUT_S after the robot came within NEAR_M and faced it is given up (the camera
+# cannot see it from there; same replay: one held the robot 30 s, turning back and forth). OFF (NEAR_M 0): robot 1,
+# 2026-11-29 afternoon, it gave nearby targets up one after the other (a door leaf, under furniture, a doorstep),
+# the robot turning in place to each in turn, in and out of a room; to come back with the planner's target logged
+# (TARGET_COLS) to see why such targets stay frontiers.
+NEAR_M = 0.0
 NEAR_TIMEOUT_S = 5.0
 
 
@@ -252,8 +267,7 @@ def navigator_params(cfg):
     return {"safety": navette.SafetyParams(**cfg.safety_params()),
             "grid": grid,
             "frontier": navette.FrontierParams(clear=radius + margin, blind=cfg.camera.blind_m, gain_k=FRONTIER_GAIN_K,
-                                               near_m=cfg.camera.blind_m + NEAR_EXTRA_M,
-                                               near_timeout_s=NEAR_TIMEOUT_S),
+                                               near_m=NEAR_M, near_timeout_s=NEAR_TIMEOUT_S),
             "explore": navette.ExploreParams(v_set=v_set, moving_v=moving_v, rotate_in_place=True, **switches)}
 
 
@@ -469,7 +483,7 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
         steps_f = open(os.path.join(out_dir, "steps.csv"), "w", newline="", buffering=1)
         files.append(steps_f)
         steps_w = csv.writer(steps_f)
-        steps_w.writerow(STEP_COLS + LIVE_COLS + ATT_COLS + MODE_COLS)
+        steps_w.writerow(STEP_COLS + LIVE_COLS + ATT_COLS + MODE_COLS + TARGET_COLS)
         up = LiveUp(make_up_filter, cfg.perception.up_g_s, cfg.perception.imu_max_age_s)
         loc = OdometryLocalization(cfg.perception.pose_at_capture)
         # odometry moves the pose only with a base that drives: not without a base, nor in a dry run (the robot
@@ -598,7 +612,7 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
                     steps_w.writerow(step_row(t - t0, frame.index, pose, cam_h, pitch_down_deg(up_c), hold,
                                               ((c1 - c0) * 1e3, (c2 - c1) * 1e3, (time.perf_counter() - c2) * 1e3))
                                      + [ctrl.state, nav_run, "0.0000", imu.name, ""] + ms_tail + [""]
-                                     + attitude_row(up_c) + [mode])
+                                     + attitude_row(up_c) + [mode] + target_row(nav))
                 ctrl.set_nav(hold, t, nav_run)
                 status.nav_state = "GLANCE"
                 continue
@@ -658,7 +672,7 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
             steps_w.writerow(step_row(t - t0, frame.index, pose, cam_h, pitch, out,
                                       ((c1 - c0) * 1e3, (c2 - c1) * 1e3, (c3 - c2) * 1e3))
                              + [ctrl.state, nav_run, f"{v_prev:.4f}", imu.name, f"{lat_ms:.1f}"] + ms_tail
-                             + [f"{preview_ms:.1f}"] + attitude_row(up_c) + [mode])
+                             + [f"{preview_ms:.1f}"] + attitude_row(up_c) + [mode] + target_row(nav))
             if slam is not None:  # with the camera's attitude: up, and its offset from the base (forward, left)
                 slam.step(t, loc.pose(), scan, cam_h, cam_heading, _gray(frame.image),
                           ctrl.state == ctl.DRIVING and out.state != "RELOC", up_c=up_c,

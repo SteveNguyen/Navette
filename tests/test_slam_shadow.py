@@ -242,10 +242,28 @@ def test_every_matching_attempt_is_recorded_and_accepted_loops_are_logged(tmp_pa
             assert float(r["dx"]) == pytest.approx(m.pose[0] - m.guess[0], abs=1e-3)
 
 
-def test_each_run_trims_the_map_the_previous_one_kept(tmp_path, seq):
+def test_saves_do_not_trim_while_trim_is_off(tmp_path, seq):
+    """TRIM off (robot 1, 2026-11-29: it wrecked the map twice): a second run over the same place adds its
+    submaps and removes none."""
+    assert not slam_shadow.TRIM
+    cfg = slam_cfg(tmp_path)
+    path = str(tmp_path / "maps" / "flat.npz")
+    n = []
+    for run in ("run1", "run2", "run3"):
+        s = SlamShadow(cfg, "flat", run, log=lambda m: None)
+        if s.saved is not None:
+            s.chunk.T, s.chunk.confirmed = (0.0, 0.0, 0.0), True
+        feed(s, seq)
+        s.request_checkpoint()
+        n.append(mapstore.load(path).sub_runs.count("run1"))
+    assert n[0] == n[1] == n[2] > 0
+
+
+def test_each_run_trims_the_map_the_previous_one_kept(tmp_path, seq, monkeypatch):
     """Three runs over the same place (T = 0): the second keeps the first's submaps (the previous run is
     protected), the third drops them (its walls confirm them) and keeps the second's. The file as it was before
-    the first trimming is copied once to <home>.before-trim.npz."""
+    the first trimming is copied once to <home>.before-trim.npz. (TRIM on for this test.)"""
+    monkeypatch.setattr(slam_shadow, "TRIM", True)
     cfg = slam_cfg(tmp_path)
     path, backup = str(tmp_path / "maps" / "flat.npz"), str(tmp_path / "maps" / "flat.before-trim.npz")
     counts, logs = [], []
