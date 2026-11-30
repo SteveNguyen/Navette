@@ -73,7 +73,7 @@ REST_WHEEL_RAD_S = 0.5  # START from Stopped: both wheels slower than this
 REST_MIN_DEG, REST_ABOVE_DEG = 10.0, 1.0
 # Base events outside a session are history, but some say the base is not well (2026-11-22: imu_fault twice, the
 # accelerometer read ~0 g, the tilt swung around -45 deg and START was refused with no visible reason on the
-# page): the last one, other than state / owner / stop, is shown on the page (BaseStatus.notice) for NOTICE_S.
+# page): the last one, other than state / owner / stop / sit, is shown on the page (BaseStatus.notice) for NOTICE_S.
 NOTICE_S = 60.0
 
 
@@ -313,7 +313,8 @@ class PoussahBase:
             self.log(f"[event] {e.ev} st={e.st} {e.details} (session {'open' if self._session else 'closed'})")
             if e.ev == "stop":
                 self._sitting_down = True
-            if not self._session and e.ev not in ("state", "owner", "stop"):
+            # sit: the base sits on its rest by itself after every stop, once the session has closed (routine)
+            if not self._session and e.ev not in ("state", "owner", "stop", "sit"):
                 self._notice = (f"base event {e.ev} {e.details or ''}".strip(), self.clock())
             out.append(e)
         return out

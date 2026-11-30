@@ -335,6 +335,16 @@ def test_own_stand_up_events_are_no_notice():
     assert r.ctrl.snapshot()["base"]["notice"] == ""
 
 
+def test_sit_after_a_stop_is_no_notice():
+    """Beta base 2026-11-30: after every STOP the session closes, then the base sits on its rest by itself; its
+    sit events (slow_down, lean) came outside the session and showed in red on the page as if a fault."""
+    r = Rig(st=0)
+    r.feed("[event] t=1 ev=sit st=2 dir=back phase=slow_down")
+    r.feed("[event] t=2 ev=sit st=2 dir=back phase=lean")
+    r.step(st=0)
+    assert r.ctrl.snapshot()["base"]["notice"] == ""
+
+
 @pytest.mark.parametrize("hello, why", [
     (None, "no [hello]"),
     (HELLO.replace("setup=7", "setup=6"), "setup=6"),     # not calibrated
