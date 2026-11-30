@@ -159,3 +159,7 @@ It writes `target/wheels/navette-0.1.0-cp310-abi3-manylinux2014_aarch64.manylinu
 ## Licence
 
 Apache-2.0, see [LICENSE](LICENSE).
+
+---
+
+Made with [Claude](https://claude.com/claude-code).
