@@ -427,6 +427,10 @@ class SlamShadow:
             self._worker.start()
             if self.saved is not None:  # a goto's prior, ready before its START (1.4 s on the CM4, 124 submaps)
                 self._submit(self.prior_points)
+        if self.saved is not None:
+            # the page's grey map (and so its goal button, view_frame) at launch: idle frames never reach the
+            # redraw in _step, so a goto on a saved map otherwise needed a drive first (beta base, 2026-11-30)
+            self._submit(self._update_view)
         log(f"slam: {self.status}")
 
     @property

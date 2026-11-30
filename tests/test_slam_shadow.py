@@ -707,6 +707,18 @@ def test_the_page_picture_shows_the_stretch_on_the_saved_map(tmp_path, seq, monk
     assert (orange & near_grey).sum() > 0.7 * orange.sum()
 
 
+def test_the_saved_map_is_drawn_at_launch(tmp_path, seq):
+    """Beta base 2026-11-30: a run launched on a saved map showed no grey map and no goal button (view_frame)
+    until its first drive: idle frames never reach the redraw. Now drawn once when the saved map is loaded."""
+    cfg = slam_cfg(tmp_path)
+    a = SlamShadow(cfg, "flat", "run1", log=lambda m: None)
+    feed(a, seq, 0, 200)
+    a.save()
+    b = SlamShadow(cfg, "flat", "run2", log=lambda m: None)   # no frame fed: launched, idle
+    assert b.view_jpg is not None and b.view_frame is not None
+    assert SlamShadow(cfg, "other", "run3", log=lambda m: None).view_jpg is None   # new map: nothing to show yet
+
+
 def test_saved_images_follow_the_loop_corrections(tmp_path, seq):
     """2026-11-24: the keyframe images were saved at their odometry poses while the submaps were loop-corrected
     (a 33 min run: up to 1.6 m apart). Each image is moved by the front end's correction at its frame."""
