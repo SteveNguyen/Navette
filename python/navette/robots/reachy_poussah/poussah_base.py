@@ -70,7 +70,9 @@ DISARM_REPEAT_S = 1.0   # E1 again if the runaway goes on (a lost line)
 REST_WHEEL_RAD_S = 0.5  # START from Stopped: both wheels slower than this
 # START from Stopped: on its back rest, tilt in [REST_MIN_DEG, back + REST_ABOVE_DEG]. [hello] back is the back
 # fall limit, not the rest (no rest value on the link: ~14 deg with the Mini, other loads differ; firmware notes).
-REST_MIN_DEG, REST_ABOVE_DEG = 10.0, 1.0
+# REST_ABOVE_DEG 2.5, was 1: the beta base's back is its rest itself (14.96) and sat it read up to 16.4 deg
+# (2026-11-30, START refused); the bound only has to catch a faulty IMU (-45 deg), the stops prevent more tilt.
+REST_MIN_DEG, REST_ABOVE_DEG = 10.0, 2.5
 # Base events outside a session are history, but some say the base is not well (2026-11-22: imu_fault twice, the
 # accelerometer read ~0 g, the tilt swung around -45 deg and START was refused with no visible reason on the
 # page): the last one, other than state / owner / stop / sit, is shown on the page (BaseStatus.notice) for NOTICE_S.

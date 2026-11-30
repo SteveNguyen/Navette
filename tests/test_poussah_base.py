@@ -867,8 +867,8 @@ HELLO_BACK = HELLO + " back=15.92 front=-15.92"
     (-90.0, 0.0, "not on a rest"),   # flat on its front (the ready bit was seen set there)
     (5.0, 0.0, "not on a rest"),
     (-5.0, 0.0, "not on a rest"),
-    (17.5, 0.0, "not on a rest"),    # past back + 1
-    (-17.5, 0.0, "not on a rest"),   # past front - 1
+    (19.0, 0.0, "not on a rest"),    # past back + 2.5
+    (-19.0, 0.0, "not on a rest"),   # past front - 2.5
     (14.0, 2.0, "wheels are turning"),
     (-13.0, 2.0, "wheels are turning"),
 ])
@@ -887,6 +887,14 @@ def test_start_refused_unless_still_on_a_rest(tilt, wl, why):
 def test_start_from_the_back_rest_stands_up():
     r = Rig(st=0, hello=HELLO_BACK)
     r.step(st=0, tilt=14.2)
+    assert r.ctrl.start()[0] and r.sent() == ["nv0,0,1", "S0"]
+
+
+def test_start_from_the_beta_back_rest_above_its_back_limit():
+    """Beta base 2026-11-30: [hello] back=14.96 is its rest itself; sat on it the tilt read 14.8 to 16.4 deg, and
+    START was refused at 16.4 ("not on a rest") with the old 1 deg margin."""
+    r = Rig(st=0, hello=HELLO + " back=14.96 front=-14.96")
+    r.step(st=0, tilt=16.4)
     assert r.ctrl.start()[0] and r.sent() == ["nv0,0,1", "S0"]
 
 
