@@ -5,6 +5,8 @@ Start (base switched on, sitting on its back rest, the Mini on it):
 
     ~/navette/run_nav.sh             explore in the "home" map
     ~/navette/run_nav.sh my_home     another map (a new name starts a new map)
+    RECORD=all ~/navette/run_nav.sh  save every camera frame (~1.4 GB/h, to replay the run); by default
+                                     only keyframes are saved (~0.1 GB/h)
 
 Then open http://reachy-mini.local:8090 on a phone or laptop and press START.
 Nothing moves before START. STOP on the page stops the robot.

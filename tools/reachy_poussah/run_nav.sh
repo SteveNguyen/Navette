@@ -8,7 +8,10 @@
 # Then open http://reachy-mini.local:8090 on a phone or laptop: nothing moves until you press START there.
 # STOP on the page stops the robot; Ctrl-C here ends the run (the map is saved on exit).
 # Each run is recorded in ~/navette/runs/<date-time>/; the console output also goes to ~/navette/run.log.
+# Frames: by default only keyframes (0.5 m / 20 deg apart, ~0.1 GB/h: the disk is small); every frame (~1.4 GB/h,
+# needed to replay the run) with:   RECORD=all ~/navette/run_nav.sh
 HOME_MAP="${1:-home}"
+RECORD="${RECORD:-keyframes}"
 NAV=/home/pollen/navette
 PY="env PYTHONPATH=$NAV/pylib /venvs/apps_venv/bin/python"
 TOML=$NAV/robot/reachy_poussah.toml
@@ -46,5 +49,5 @@ fi
 
 IP=$(hostname -I | awk '{print $1}')
 echo "Navette: home map '$HOME_MAP'. Status page: http://$IP:8090 (press START there)."
-$PY -u -m navette.runtime --robot "$TOML" --out "$NAV/runs" --behaviour explore --slam --home "$HOME_MAP" 2>&1 \
+$PY -u -m navette.runtime --robot "$TOML" --out "$NAV/runs" --behaviour explore --slam --home "$HOME_MAP" --record "$RECORD" 2>&1 \
     | tee "$NAV/run.log"
