@@ -312,6 +312,7 @@ def fake_config(**perception):
     cfg = config.load(ROBOT_TOML)
     cfg = cfg.replace("camera", body_z=0.35)  # the fake camera's height
     cfg = cfg.replace("page", timeout_s=0.0)  # no page in these tests
+    cfg = cfg.replace("controller", min_free_gb=0.0)  # whatever this machine's disk (its own tests turn it on)
     return cfg.replace("perception", up_g_s=0.2, **perception)
 
 
@@ -436,6 +437,37 @@ def test_loop_pauses_frame_saving_after_a_long_idle_and_resumes_at_start(tmp_pat
     r.end()
     assert [m for m in r.logs if m.startswith("frames:")] == [
         "frames: not saved (idle for > 0.3 s)", "frames: saved again (was idle > 0.3 s)"]
+
+
+def test_loop_ends_after_idle_exit_s_idle_and_not_while_driving(tmp_path):
+    """[controller] idle_exit_s: a run left IDLE ends by itself (its logs grow even IDLE); a drive resets it."""
+    world = FakeWorld(wall_x=50.0)
+    r = Run(tmp_path, world, cfg=fake_config().replace("controller", idle_exit_s=0.6))
+    r.ctrl.start()
+    r.wait(lambda: world.v > 0, "driving")
+    time.sleep(1.0)  # driving longer than idle_exit_s: no exit
+    assert r.thread.is_alive()
+    r.ctrl.stop()
+    r.thread.join(5)
+    assert not r.thread.is_alive()
+    assert "exit: IDLE for more than 0.6 s ([controller] idle_exit_s)" in r.logs
+    assert json.load(open(tmp_path / "meta.json"))["steps"] > 0  # the finally ran (meta written at the end)
+
+
+def test_loop_low_disk_stops_the_robot_then_ends(tmp_path, monkeypatch):
+    """[controller] min_free_gb: below it, a drive is stopped (reason on the page), then the run ends."""
+    free = [5.0]
+    monkeypatch.setattr(loop, "disk_free_gb", lambda path: free[0])
+    monkeypatch.setattr(loop, "DISK_CHECK_S", 0.1)
+    world = FakeWorld(wall_x=50.0)
+    r = Run(tmp_path, world, cfg=fake_config().replace("controller", min_free_gb=1.0))
+    r.ctrl.start()
+    r.wait(lambda: world.v > 0, "driving")
+    free[0] = 0.5
+    r.thread.join(5)
+    assert not r.thread.is_alive() and world.v == 0.0
+    assert any(m.startswith("disk almost full (0.50 GB free)") for m in r.logs)
+    assert "exit: 0.50 GB free on the disk ([controller] min_free_gb 1)" in r.logs
 
 
 def test_loop_stale_imu_stops_stepping_and_the_watchdog_halts(tmp_path):

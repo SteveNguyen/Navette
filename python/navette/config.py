@@ -108,6 +108,8 @@ class ControllerCfg:
     w_max: float            # rad/s
     cmd_hz: float           # command rate; must stay well above 1 / (the base's dead-man time)
     start_timeout_s: float  # s, halt if the base is not DRIVING this long after START
+    idle_exit_s: float      # s IDLE (no START since launch or since the last stop) after which the run ends; 0 = never
+    min_free_gb: float      # GB free on the run folder's disk below which the run stops the robot and ends; 0 = off
 
 
 @dataclass(frozen=True)

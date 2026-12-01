@@ -21,6 +21,7 @@ import csv
 import json
 import math
 import os
+import shutil
 import threading
 import time
 import dataclasses
@@ -76,6 +77,12 @@ STOP_WAIT_S = 4.0  # at exit: time given to the command thread to finish the sto
 # from the next START. Robot 1, 2026-11-27: the Wi-Fi was lost, Navette stayed IDLE for an hour and its frames
 # filled the disk. A short stop keeps its frames (the replay stays continuous).
 IDLE_SAVE_S = 30.0
+DISK_CHECK_S = 10.0  # s between two checks of the free disk space ([controller] min_free_gb)
+
+
+def disk_free_gb(path):
+    """Free space (GB) on the disk holding path."""
+    return shutil.disk_usage(path).free / 1e9
 
 
 @dataclass
@@ -545,7 +552,9 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
         preview = _preview_or_none(log)
         t0, t_prev, t_preview, preview_ms, w0 = None, None, 0.0, 0.0, None
         mount_checked = False
-        idle_since = None  # frame time the controller became IDLE (IDLE_SAVE_S)
+        idle_since = None  # frame time the controller became IDLE (IDLE_SAVE_S, [controller] idle_exit_s)
+        t_disk = None  # frame time of the last free-space check
+        cc = cfg.controller
         pitch_check = PitchCheck()
         stuck_check = StuckCheck()
         status.message = "ready" + (" (DRY RUN)" if dry_run else "")
@@ -579,6 +588,22 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
             if pause != getattr(camera, "pause_saving", pause):  # a camera without it: nothing to do
                 camera.pause_saving = pause
                 log(f"frames: {'not saved (idle for' if pause else 'saved again (was idle'} > {IDLE_SAVE_S:g} s)")
+            # the run ends (finally: robot stopped, map saved; the process exits) when IDLE for too long or the disk
+            # is almost full: its logs grow ~75 MB/h even IDLE (robot 1, 2026-12-01: 16 h IDLE filled the disk)
+            if cc.idle_exit_s > 0 and idle_since is not None and t - idle_since > cc.idle_exit_s:
+                log(f"exit: IDLE for more than {cc.idle_exit_s:g} s ([controller] idle_exit_s)")
+                break
+            if cc.min_free_gb > 0 and (t_disk is None or t - t_disk > DISK_CHECK_S):
+                t_disk = t
+                free = disk_free_gb(out_dir)
+                if free < cc.min_free_gb:
+                    if ctrl.state == ctl.IDLE:
+                        log(f"exit: {free:.2f} GB free on the disk ([controller] min_free_gb {cc.min_free_gb:g})")
+                        break
+                    why = f"disk almost full ({free:.2f} GB free): stopping, the run then ends"
+                    log(why)
+                    ctrl.stop(why)
+                    ctrl.notice = why
             w2 = time.perf_counter()
             samples = imu.read()
             up.add(samples)
