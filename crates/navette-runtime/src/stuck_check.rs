@@ -25,8 +25,10 @@ pub const TURN_S: f64 = 3.0;
 /// A small grey image (float32, SIZE), row-major.
 pub type SmallGray = Vec<f32>;
 
-/// OpenCV's BGR -> grey for 8-bit pictures (cv2.cvtColor COLOR_BGR2GRAY): fixed point, 14 bits,
-/// Y = (B * 1868 + G * 9617 + R * 4899 + 8192) >> 14.
+/// OpenCV's BGR -> grey for 8-bit pictures (cv2.cvtColor COLOR_BGR2GRAY): fixed point, 15 bits,
+/// Y = (B * 3735 + G * 19235 + R * 9798 + 16384) >> 15. These are the coefficients of the OpenCV the Python
+/// runs with (opencv-python 5.1.0 in uv.lock: found to match it bit for bit on random pictures). OpenCV 4
+/// used 14 bits (1868, 9617, 4899): about 0.3 % of the pixels one grey level apart.
 pub fn bgr_to_gray(image: &Image) -> Vec<u8> {
     if image.channels == 1 {
         return image.data.clone();
@@ -34,7 +36,7 @@ pub fn bgr_to_gray(image: &Image) -> Vec<u8> {
     image
         .data
         .chunks_exact(image.channels)
-        .map(|p| ((p[0] as u32 * 1868 + p[1] as u32 * 9617 + p[2] as u32 * 4899 + (1 << 13)) >> 14) as u8)
+        .map(|p| ((p[0] as u32 * 3735 + p[1] as u32 * 19235 + p[2] as u32 * 9798 + (1 << 14)) >> 15) as u8)
         .collect()
 }
 
@@ -42,6 +44,26 @@ pub fn bgr_to_gray(image: &Image) -> Vec<u8> {
 /// area-weighted mean of the input pixels it covers, rounded to the nearest integer (OpenCV's general area
 /// resize, which its integer-ratio fast path gives too up to its own rounding: within one grey level).
 pub fn resize_area(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
+    if sw.is_multiple_of(dw) && sh.is_multiple_of(dh) {
+        // OpenCV's integer-ratio path (resizeAreaFast_): the block's integer sum times 1.f / area, in float
+        // (f32), rounded half to even (saturate_cast). The general path below is a grey level off on a few
+        // pixels of the 640x240 / 640x480 pictures (checked against opencv-python 5.1).
+        let (kx, ky) = (sw / dw, sh / dh);
+        let scale = 1.0f32 / (kx * ky) as f32;
+        let mut out = Vec::with_capacity(dw * dh);
+        for oy in 0..dh {
+            for ox in 0..dw {
+                let mut sum = 0u32;
+                for r in oy * ky..(oy + 1) * ky {
+                    for c in ox * kx..(ox + 1) * kx {
+                        sum += src[r * sw + c] as u32;
+                    }
+                }
+                out.push((sum as f32 * scale).round_ties_even().clamp(0.0, 255.0) as u8);
+            }
+        }
+        return out;
+    }
     let (sx, sy) = (sw as f64 / dw as f64, sh as f64 / dh as f64);
     // per output index, the (input index, weight) pairs along one axis
     let tab = |n_out: usize, scale: f64, n_in: usize| -> Vec<Vec<(usize, f64)>> {

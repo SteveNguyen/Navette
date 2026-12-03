@@ -102,12 +102,23 @@ fn repr(x: f64) -> String {
     }
 }
 
+/// A float shown as Python's f-strings show it (`str(x)`: 10.0, not Rust's 10), for the messages.
+struct Py(f64);
+
+impl std::fmt::Display for Py {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&repr(self.0))
+    }
+}
+
 /// t is a time.monotonic()-like stamp of something that already happened, not long ago.
 fn on_clock(t: f64, now: f64, what: &str) -> Check {
     ensure!(t.is_finite(), "{what}: time {} is not a finite float", repr(t));
     ensure!(
         now - 2.0 < t && t <= now + 1e-6,
-        "{what}: time {t} is not on the loop's clock (now {now}): {:+.3} s",
+        "{what}: time {} is not on the loop's clock (now {}): {:+.3} s",
+        Py(t),
+        Py(now),
         now - t
     );
     Ok(())
@@ -178,7 +189,7 @@ pub fn check_camera(camera: &mut dyn Camera, p: &CameraCheck, tb: &Timebase) -> 
             tb.now() < t_end,
             "only {} frames in {} s",
             frames.len(),
-            p.timeout_s
+            Py(p.timeout_s)
         );
         let Some(mut frame) = camera.read().map_err(|e| format!("read(): {e}"))? else {
             tb.sleep(0.005);
@@ -267,8 +278,9 @@ pub fn check_imu(imu: &mut dyn Imu, up_c: Option<[f64; 3]>, duration_s: f64, tb:
     }
     ensure!(
         samples.len() >= 5,
-        "{} IMU samples in {duration_s} s",
-        samples.len()
+        "{} IMU samples in {} s",
+        samples.len(),
+        Py(duration_s)
     );
     ensure!(
         samples.windows(2).all(|p| p[1].t - p[0].t > 0.0),
@@ -332,7 +344,7 @@ fn odometry(base: &dyn Base, tb: &Timebase, last: Option<&Odometry>) -> Result<O
     ensure!(o.values().iter().all(|x| x.is_finite()), "odometry(): {o:?}");
     on_clock(o.t, tb.now(), "Odometry.t")?;
     if let Some(l) = last {
-        ensure!(o.t >= l.t, "Odometry.t went back: {} -> {}", l.t, o.t);
+        ensure!(o.t >= l.t, "Odometry.t went back: {} -> {}", Py(l.t), Py(o.t));
     }
     Ok(o)
 }
@@ -425,6 +437,9 @@ impl Default for BaseCheck {
 /// the base fail), a new session reports FAULT with a reason.
 pub fn check_base(base: &dyn Base, p: &BaseCheck, inject_fault: Option<&dyn Fn()>, tb: &Timebase) -> Check {
     let (v, w, drive_s, deadman_s, stop_s) = (p.v, p.w, p.drive_s, p.deadman_s, p.stop_s);
+    // the same values as Python shows them in the messages
+    let (vs, ws, ds, dms, ss) = (Py(v), Py(w), Py(drive_s), Py(deadman_s), Py(stop_s));
+    let (window, still_rad) = (Py(STILL_WINDOW_S), Py(STILL_RAD));
     let status = || base.status().map_err(|e| base_err("status()", e));
     let st = status()?;
     ensure!(
@@ -460,7 +475,7 @@ pub fn check_base(base: &dyn Base, p: &BaseCheck, inject_fault: Option<&dyn Fn()
     );
     ensure!(
         0.2 * v * drive_s < fwd && fwd < 1.5 * v * drive_s,
-        "command(v={v}) for {drive_s} s moved {fwd:.3} m (expected about {:.2} m: units are m, m/s)",
+        "command(v={vs}) for {ds} s moved {fwd:.3} m (expected about {:.2} m: units are m, m/s)",
         v * drive_s
     );
     ensure!(
@@ -484,7 +499,7 @@ pub fn check_base(base: &dyn Base, p: &BaseCheck, inject_fault: Option<&dyn Fn()
     );
     ensure!(
         0.2 * w * drive_s < turn && turn < 1.5 * w * drive_s,
-        "command(w={w}) for {drive_s} s turned {turn:.3} rad (expected about {:.2}: units are rad, rad/s)",
+        "command(w={ws}) for {ds} s turned {turn:.3} rad (expected about {:.2}: units are rad, rad/s)",
         w * drive_s
     );
     ensure!(
@@ -506,8 +521,8 @@ pub fn check_base(base: &dyn Base, p: &BaseCheck, inject_fault: Option<&dyn Fn()
     let (df, dth) = spread(&o4, &watched);
     ensure!(
         df < sm && dth < STILL_RAD,
-        "dead-man: the base still moves {deadman_s} s after the last command ({:.1} cm, {dth:.3} rad over the \
-         next {STILL_WINDOW_S} s; allowed {:.1} cm, {STILL_RAD} rad)",
+        "dead-man: the base still moves {dms} s after the last command ({:.1} cm, {dth:.3} rad over the \
+         next {window} s; allowed {:.1} cm, {still_rad} rad)",
         df * 100.0,
         sm * 100.0
     );
@@ -538,7 +553,7 @@ pub fn check_base(base: &dyn Base, p: &BaseCheck, inject_fault: Option<&dyn Fn()
     let o6 = odometry(base, tb, last.as_ref())?;
     ensure!(
         o6.v > 0.2 * v,
-        "command(v={v}) after the dead-man did not move the base (v {:+.3} m/s)",
+        "command(v={vs}) after the dead-man did not move the base (v {:+.3} m/s)",
         o6.v
     );
     base.stop().map_err(|e| base_err("stop()", e))?;
@@ -551,8 +566,8 @@ pub fn check_base(base: &dyn Base, p: &BaseCheck, inject_fault: Option<&dyn Fn()
     let (df, dth) = spread(&o6, &after);
     ensure!(
         df < sm && dth < STILL_RAD,
-        "stop() did not brake: the base still moves {stop_s} s after it ({:.1} cm, {dth:.3} rad over the next \
-         {STILL_WINDOW_S} s); closing the session is not enough, the base must be told to stop",
+        "stop() did not brake: the base still moves {ss} s after it ({:.1} cm, {dth:.3} rad over the next \
+         {window} s); closing the session is not enough, the base must be told to stop",
         df * 100.0
     );
     let rolled = samples
@@ -561,7 +576,7 @@ pub fn check_base(base: &dyn Base, p: &BaseCheck, inject_fault: Option<&dyn Fn()
         .fold(f64::NEG_INFINITY, f64::max);
     ensure!(
         rolled <= v * stop_s + sm + 0.01,
-        "stop() at {v} m/s: the base rolled {rolled:.3} m (more than v * stop_s)"
+        "stop() at {vs} m/s: the base rolled {rolled:.3} m (more than v * stop_s)"
     );
     let o7 = samples.last().ok_or("no odometry watched after stop()")?.1;
 
@@ -613,7 +628,11 @@ fn start(base: &dyn Base, timeout_s: f64, tb: &Timebase) -> Check {
         match base.start() {
             Ok(()) => break,
             Err(e @ BaseError::Refused { .. }) => {
-                ensure!(tb.now() < t_end, "start() still refused {timeout_s} s on: {e}");
+                ensure!(
+                    tb.now() < t_end,
+                    "start() still refused {} s on: {e}",
+                    Py(timeout_s)
+                );
                 tb.sleep(PERIOD_S);
             }
             Err(e) => return Err(base_err("start()", e)),
@@ -630,25 +649,27 @@ fn start(base: &dyn Base, timeout_s: f64, tb: &Timebase) -> Check {
             st.state.as_str(),
             st.fault
         );
-        ensure!(tb.now() < t_end, "not DRIVING {timeout_s} s after start()");
+        ensure!(tb.now() < t_end, "not DRIVING {} s after start()", Py(timeout_s));
         base.command(0.0, 0.0).map_err(|e| base_err("command()", e))?;
         tb.sleep(PERIOD_S);
     }
 }
 
-/// Camera and IMU checks; with drive = true (**ROBOT MOTION**) the base's as well.
+/// Camera and IMU checks; with drive = true (**ROBOT MOTION**) the base's as well. `base`, `inject_fault`:
+/// check_base's (Python passes them as **base_kw).
 pub fn check_robot(
     robot: &mut Robot,
     up_c: Option<[f64; 3]>,
     drive: bool,
     base: &BaseCheck,
+    inject_fault: Option<&dyn Fn()>,
     tb: &Timebase,
 ) -> Check {
     check_camera(robot.camera.as_mut(), &CameraCheck::default(), tb)?;
     check_imu(robot.imu.as_mut(), up_c, 0.5, tb)?;
     if drive {
         if let Some(b) = &robot.base {
-            check_base(b.as_ref(), base, None, tb)?;
+            check_base(b.as_ref(), base, inject_fault, tb)?;
         }
     }
     Ok(())

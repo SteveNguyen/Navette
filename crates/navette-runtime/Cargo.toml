@@ -10,3 +10,7 @@ navette-core = { path = "../navette-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 toml = { version = "0.8", features = ["preserve_order"] }
+
+[dev-dependencies]
+# tests/config.rs: the Python test edits the TOML and matches messages with regular expressions
+regex = "1"
