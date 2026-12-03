@@ -1,9 +1,10 @@
 //! Port of tests/test_pitch_check.py: a step the base cannot climb (pitch_check): the pitch check and the
 //! blocked strip. Noise: tests/common's Rng (numpy's default_rng streams are not reproduced).
 //!
-//! Not here: test_a_step_the_base_cannot_climb_is_marked_costly_within_a_moment, a closed loop on
-//! tests/sim2d.py (the doorway room with a step); it goes with the sim2d port (tests/closed_loop.rs).
+//! test_a_step_the_base_cannot_climb_is_marked_costly_within_a_moment runs the closed loop on tests/common's
+//! sim2d (numpy's noise stream; noise 0 here anyway): the same run as the Python's.
 
+mod common;
 mod helpers;
 
 use helpers::{approx, approx_abs, Rng};
@@ -86,4 +87,116 @@ fn test_the_blocked_strip_is_just_ahead_of_the_footprint() {
     );
     let side_max = side.iter().map(|s| s.abs()).fold(f64::NEG_INFINITY, f64::max);
     assert!(approx_abs(side_max, r + pc::ZONE_MARGIN_M, 0.025), "{side_max}");
+}
+
+/// The doorway room, its threshold a step the base cannot climb: driving forward with its front on it
+/// (x + radius > X0 in the doorway), the robot does not advance and pitches up 10 deg (stuck); it may still
+/// turn or back off. (Python: StepSim, a Sim subclass.)
+struct StepSim {
+    sim: common::sim2d::Sim,
+    stuck: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+impl StepSim {
+    const X0: f64 = 3.95;
+}
+
+impl common::sim2d::World for StepSim {
+    fn sim(&self) -> &common::sim2d::Sim {
+        &self.sim
+    }
+    fn sim_mut(&mut self) -> &mut common::sim2d::Sim {
+        &mut self.sim
+    }
+    fn step(&mut self, v_cmd: f64, w_cmd: f64, dt: f64) -> f64 {
+        let before = self.sim.pose;
+        let acc = self.sim.step(v_cmd, w_cmd, dt);
+        let [x, y, th] = self.sim.pose;
+        let on_step = 0.2 < y && y < 1.0 && x + self.sim.radius * th.cos() > Self::X0 && x < 4.1;
+        let pushing = self.sim.v > 0.01 && th.cos() > 0.3; // driving forward, toward the step
+        self.stuck.set(on_step && pushing);
+        if self.stuck.get() {
+            self.sim.pose[0] = before[0]; // pushing at the step: no progress
+            self.sim.pose[1] = before[1];
+        }
+        acc
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct DoorwayStats {
+    stuck: usize,
+    fired: usize,
+    stuck_after: usize,
+    collided: bool,
+    finished: bool,
+}
+
+fn explore_doorway(check_on: bool, steps: usize) -> DoorwayStats {
+    use common::sim2d::{self, StepOut};
+    use navette_core::geometry::Pose2;
+    use navette_runtime::controller::cap_speed;
+    use navette_runtime::nav_loop::new_navigator;
+
+    let mut cfg = navette_runtime::config::load(helpers::robot_toml()).expect("robot config");
+    cfg.explore.look360_m = 0.0;
+    cfg.explore.look_again_m = 0.0;
+    let mut nav = new_navigator(&cfg, "explore", cfg.behaviour.forward_v, true).expect("navigator");
+    let (walls, pose) = sim2d::room("doorway");
+    let stuck = std::rc::Rc::new(std::cell::Cell::new(false));
+    let mut world = StepSim {
+        sim: sim2d::Sim::new(walls, pose, 1, 0.0),
+        stuck: stuck.clone(),
+    };
+    let mut check = PitchCheck::new();
+    let mut stats = DoorwayStats::default();
+    let mut step =
+        |t: f64, dt: f64, pose: [f64; 3], scan: &navette_core::scan::Scan, cam_h, a, v, w, v_prev| {
+            stats.stuck += stuck.get() as usize;
+            stats.stuck_after += (stuck.get() && stats.fired > 0) as usize;
+            let pitch = 19.0 + if stuck.get() { 10.0 } else { 0.0 };
+            if check_on && check.update(t, pitch, true) {
+                stats.fired += 1;
+                nav.grid_mut().forbid(&zone_ahead(
+                    pose[0],
+                    pose[1],
+                    pose[2],
+                    cfg.footprint.radius,
+                    pc::ZONE_RES,
+                ));
+            }
+            let out = nav.step(
+                t,
+                dt,
+                Pose2::new(pose[0], pose[1], pose[2]),
+                scan,
+                cam_h,
+                a,
+                v,
+                w,
+                v_prev,
+            );
+            let (v, w) = cap_speed(out.v, out.w, cfg.controller.v_max, cfg.controller.w_max);
+            StepOut {
+                v,
+                w,
+                finished: out.finished,
+                blind_stop: out.blind_stop,
+            }
+        };
+    let (_, summary) = sim2d::run(&mut world, &mut step, None, steps, sim2d::DT, 3, 0);
+    stats.collided = summary.collided;
+    stats.finished = summary.finished_at.is_some();
+    stats
+}
+
+/// The check fires within ~0.5 s of pushing at the step and marks the strip ahead costly. A cost, not a wall:
+/// here the doorway is the only way on, so the explorer goes on trying it. See the Python docstring.
+#[test]
+fn test_a_step_the_base_cannot_climb_is_marked_costly_within_a_moment() {
+    let (off, on) = (explore_doorway(false, 1500), explore_doorway(true, 1500));
+    println!("\noff {off:?}\non  {on:?}");
+    assert!(off.stuck as f64 * DT > 5.0); // the control: the step is reached and pushed at
+    assert!(on.fired >= 1 && !on.collided);
+    assert!(((on.stuck - on.stuck_after) as f64) * DT < 1.0); // fired within HOLD_S of pushing (+ the lag)
 }
