@@ -31,13 +31,15 @@ def pose_matrix(pose, qmat):
     return T
 
 
-def zone_points(frame, beams, T_trunk_tof):
-    """(n, 3) trunk-frame points of a tof.frame's zones, and (n,) which are valid measurements."""
+def zone_points(frame, beams, T_trunk_tof, axial=False):
+    """(n, 3) trunk-frame points of a tof.frame's zones, and (n,) which are valid measurements. axial: the range
+    is the distance along the sensor's axis (x), not along each zone's beam (the duck's code and microduck_vslam
+    take it along the beam; the DVT's wall tests, 2026-12-04, look axial)."""
     d = np.asarray(frame["distance_mm"], float) * 1e-3
     status = np.asarray(frame["status"])
     beams = np.asarray(beams, float)
     ok = np.isin(status, VALID_STATUS) & (d > 0)
-    p = beams * d[:, None]
+    p = beams * (d / beams[:, 0] if axial else d)[:, None]
     return p @ T_trunk_tof[:3, :3].T + T_trunk_tof[:3, 3], ok
 
 

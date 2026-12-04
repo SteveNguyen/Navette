@@ -68,6 +68,8 @@ def main():
     ap.add_argument("robot", help="robots/microduck.toml")
     ap.add_argument("--tof-socket", default="/tmp/duck-tof.sock")
     ap.add_argument("--seconds", type=float, default=20.0)
+    ap.add_argument("--range", choices=["slant", "axial"], default="slant",
+                    help="a zone's distance: along its beam (the duck's code) or along the sensor's axis")
     ap.add_argument("--csv", help="every zone of every paired frame (keep it out of git: it is your room)")
     a = ap.parse_args()
     cfg = config.load(a.robot)
@@ -112,7 +114,7 @@ def main():
             T_cam = tof.pose_matrix(s["frames"]["camera"], qmat)
             cam_h, _ = camera_pose(frame.T_base_cam, up_c, cfg.camera.body_z)
             scan = fs.scan(camera.segment(frame), up_c, cam_h)
-            pts, ok = tof.zone_points(tf, beams, T_tof)
+            pts, ok = tof.zone_points(tf, beams, T_tof, axial=a.range == "axial")
             height, r, bearing = tof.level_from_camera(pts, T_cam, up_c, cam_h)
             hf, pairs, fz = tof.compare(scan, height, r, bearing, ok)
             h_2s.append(hf)

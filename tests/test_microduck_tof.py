@@ -103,3 +103,15 @@ def test_sectors_follow_free_space():
     scan = fs.scan(np.ones((H, W), bool), np.array([0, -1.0, 0]), 0.24)
     for k in range(0, len(scan.bearing_deg), 7):
         assert tof.sector(scan.bearing_deg[k], scan.bearing_deg) == k
+
+
+def test_an_axial_range_read_as_slant_is_short_off_axis_and_the_switch_reads_it_right():
+    T_cam, T_tof, rays, mask, b, frame = world()
+    axial = dict(frame, distance_mm=np.round(np.array(frame["distance_mm"]) * b[:, 0]).astype(int).tolist())
+    p_true, _ = tof.zone_points(frame, b, T_tof)
+    p_slant, _ = tof.zone_points(axial, b, T_tof)
+    p_axial, _ = tof.zone_points(axial, b, T_tof, axial=True)
+    off = tof.off_axis_deg(b)
+    err = np.linalg.norm(p_slant - p_true, axis=1)
+    assert err[off > 20].mean() > 3 * err[off < 12].mean(), "short off the axis"
+    assert np.abs(p_axial - p_true).max() < 0.003
