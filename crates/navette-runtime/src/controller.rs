@@ -431,10 +431,7 @@ impl Controller {
         let active = matches!(g.state, CtrlState::Starting | CtrlState::Driving);
         let page_timeout_s = g.page_timeout_s.unwrap_or(self.page_timeout_s);
         if active && page_timeout_s > 0.0 && now - g.t_page > page_timeout_s {
-            return self.halt(
-                g,
-                &format!("phone page silent for {page_timeout_s:.0} s (WiFi?)"),
-            );
+            return self.halt(g, &format!("phone page silent for {page_timeout_s:.0} s (WiFi?)"));
         }
         if active {
             if let Some(st) = &st {

@@ -12,7 +12,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use pyo3::prelude::*;
-use pyo3::types::PyCFunction;
 
 use navette_runtime::clock::{self, Clock};
 
@@ -81,12 +80,6 @@ pub fn py_clock(obj: &Bound<'_, PyAny>) -> PyResult<Clock> {
             }
         })
     }))
-}
-
-/// A Rust clock as a Python callable (Controller.clock).
-pub fn clock_to_py(py: Python<'_>, c: Clock) -> PyResult<Py<PyAny>> {
-    let f = PyCFunction::new_closure(py, None, None, move |_args, _kw| -> PyResult<f64> { Ok(c()) })?;
-    Ok(f.into_any().unbind())
 }
 
 /// A Python `log(message)` as a Rust one; an exception goes to `errs` (or is reported as unraisable).

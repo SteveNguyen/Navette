@@ -109,15 +109,16 @@ fn replay<'py>(
         })
     };
     let r = py.detach(move || {
-        let make_nav: ReplayNavigator = Box::new(move |b: &str, forward_v: f64, odometry: bool| -> Box<dyn Nav> {
-            Python::attach(|py| match mn.call1(py, (b, forward_v, odometry)) {
-                Ok(n) => nav_from_py(n.bind(py), nerrs.clone()),
-                Err(e) => {
-                    nerrs.set(e);
-                    Box::new(ObjNav::new(&py.None().into_bound(py), nerrs.clone()))
-                }
-            })
-        });
+        let make_nav: ReplayNavigator =
+            Box::new(move |b: &str, forward_v: f64, odometry: bool| -> Box<dyn Nav> {
+                Python::attach(|py| match mn.call1(py, (b, forward_v, odometry)) {
+                    Ok(n) => nav_from_py(n.bind(py), nerrs.clone()),
+                    Err(e) => {
+                        nerrs.set(e);
+                        Box::new(ObjNav::new(&py.None().into_bound(py), nerrs.clone()))
+                    }
+                })
+            });
         rr::replay_with(
             &mut robot_r,
             &rcfg,
@@ -139,7 +140,10 @@ fn replay<'py>(
         for (k, c) in row.into_iter().enumerate() {
             if k == 1 {
                 // the frame index: an int, as Python's step_row
-                l.append(c.parse::<i64>().map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?)?;
+                l.append(
+                    c.parse::<i64>()
+                        .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?,
+                )?;
             } else {
                 l.append(c)?;
             }

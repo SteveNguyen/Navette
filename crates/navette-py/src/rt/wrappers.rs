@@ -16,7 +16,7 @@ use std::any::Any;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray2, PyUntypedArrayMethods};
+use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray2};
 use pyo3::exceptions::{PyEOFError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyCFunction, PyDict, PyTuple};
@@ -40,13 +40,16 @@ use crate::navigator::PyNavigator;
 use crate::occupancy_grid::PyOccupancyGrid;
 use crate::scan::PyScan;
 
+/// The Python object of the last frame read, and its index.
+pub type LastFrame = Arc<Mutex<Option<(i64, Py<PyAny>)>>>;
+
 /// What the wrappers of one run share.
 #[derive(Clone, Default)]
 pub struct Ctx {
     pub errs: ErrSlot,
     /// The Python object of the last frame read (segment, save, the preview and the SLAM's grey image take
     /// it, with what the adapter attached to it)
-    pub last_frame: Arc<Mutex<Option<(i64, Py<PyAny>)>>>,
+    pub last_frame: LastFrame,
     /// The caller's threading.Event: set, the camera reads no more frames and the loop ends
     pub stop_event: Option<Arc<Py<PyAny>>>,
     pub stop: Arc<AtomicBool>,
@@ -245,13 +248,15 @@ impl PyImu {
 
 impl Imu for PyImu {
     fn name(&self) -> String {
-        Python::attach(|py| match self.obj.bind(py).getattr("name").and_then(|n| n.str()) {
-            Ok(s) => s.to_string(),
-            Err(e) => {
-                self.errs.set(e);
-                String::new()
-            }
-        })
+        Python::attach(
+            |py| match self.obj.bind(py).getattr("name").and_then(|n| n.str()) {
+                Ok(s) => s.to_string(),
+                Err(e) => {
+                    self.errs.set(e);
+                    String::new()
+                }
+            },
+        )
     }
 
     fn read(&mut self) -> Vec<ImuSample> {
@@ -328,7 +333,11 @@ impl PyBase {
         }
     }
 
-    fn call(&self, name: &str, args: impl for<'py> FnOnce(Python<'py>) -> PyResult<Bound<'py, PyTuple>>) -> Result<Py<PyAny>, BaseError> {
+    fn call(
+        &self,
+        name: &str,
+        args: impl for<'py> FnOnce(Python<'py>) -> PyResult<Bound<'py, PyTuple>>,
+    ) -> Result<Py<PyAny>, BaseError> {
         Python::attach(|py| {
             let a = args(py).map_err(|e| self.err(py, e))?;
             self.obj
@@ -420,15 +429,15 @@ impl PyHead {
 
 impl Head for PyHead {
     fn move_s(&self) -> f64 {
-        Python::attach(|py| {
-            match self.obj.bind(py).getattr("move_s").and_then(|v| v.extract()) {
+        Python::attach(
+            |py| match self.obj.bind(py).getattr("move_s").and_then(|v| v.extract()) {
                 Ok(v) => v,
                 Err(e) => {
                     self.errs.set(e);
                     0.0
                 }
-            }
-        })
+            },
+        )
     }
     fn look_down(&mut self) {
         self.call0("look_down");
@@ -503,7 +512,10 @@ pub fn json_from_py(o: &Bound<'_, PyAny>) -> PyResult<serde_json::Value> {
     let py = o.py();
     let kw = PyDict::new(py);
     kw.set_item("default", py.import("builtins")?.getattr("str")?)?;
-    let s: String = py.import("json")?.call_method("dumps", (o,), Some(&kw))?.extract()?;
+    let s: String = py
+        .import("json")?
+        .call_method("dumps", (o,), Some(&kw))?
+        .extract()?;
     serde_json::from_str(&s).map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
@@ -632,7 +644,7 @@ impl Nav for CoreNav {
         self.with(|n| Nav::set_goal(n, x, y, theta))
     }
     fn goal_state(&self) -> String {
-        self.read(|n| Nav::goal_state(n))
+        self.read(Nav::goal_state)
     }
     fn has_request_look(&self) -> bool {
         true
@@ -659,13 +671,13 @@ impl Nav for CoreNav {
         })
     }
     fn target(&self) -> Option<Point2> {
-        self.read(|n| Nav::target(n))
+        self.read(Nav::target)
     }
     fn frontier_vec(&self) -> Option<Vec<Point2>> {
-        self.read(|n| Nav::frontier_vec(n))
+        self.read(Nav::frontier_vec)
     }
     fn path_vec(&self) -> Option<Vec<Point2>> {
-        self.read(|n| Nav::path_vec(n))
+        self.read(Nav::path_vec)
     }
     fn as_any(&self) -> &dyn Any {
         self
@@ -686,7 +698,11 @@ impl ObjNav {
         }
     }
 
-    fn call(&self, name: &str, args: impl for<'py> FnOnce(Python<'py>) -> PyResult<Bound<'py, PyTuple>>) -> Option<Py<PyAny>> {
+    fn call(
+        &self,
+        name: &str,
+        args: impl for<'py> FnOnce(Python<'py>) -> PyResult<Bound<'py, PyTuple>>,
+    ) -> Option<Py<PyAny>> {
         Python::attach(|py| {
             let r = args(py).and_then(|a| self.obj.bind(py).call_method1(name, a));
             match r {
@@ -936,6 +952,9 @@ pub fn make_filter_from_py(
 
 // ---------------------------------------------------------------------------------------------- SLAM
 
+/// A bytes object and its copy.
+type JpgCache = (Py<PyAny>, Arc<Vec<u8>>);
+
 /// A Python SLAM shadow (navette.runtime.slam_shadow.SlamShadow) behind the Rust `Slam` trait. The
 /// integrator swaps a Rust shadow in by giving the loop that one instead (see DIFFERENCES.md).
 pub struct PySlam {
@@ -944,7 +963,7 @@ pub struct PySlam {
     log: Py<PyAny>,
     ctx: Ctx,
     /// view_jpg: the last bytes object seen and its copy (the worker redraws it now and then)
-    jpg: Mutex<Option<(Py<PyAny>, Arc<Vec<u8>>)>>,
+    jpg: Mutex<Option<JpgCache>>,
 }
 
 impl PySlam {

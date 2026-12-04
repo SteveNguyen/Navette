@@ -124,8 +124,18 @@ section!(PySlam, Slam, "Slam", [enabled: bool, maps_dir: String, vocab: String, 
 
 /// The section names, in the Config's field order (adapter between glance and slam).
 const SECTIONS: [&str; 12] = [
-    "robot", "footprint", "safety", "perception", "camera", "explore", "behaviour", "teleop", "controller",
-    "page", "glance", "slam",
+    "robot",
+    "footprint",
+    "safety",
+    "perception",
+    "camera",
+    "explore",
+    "behaviour",
+    "teleop",
+    "controller",
+    "page",
+    "glance",
+    "slam",
 ];
 
 /// A robot config (`load`). Sections as attributes; `adapter`: the adapter's own table, a dict.
@@ -149,7 +159,11 @@ fn py_to_table(d: &Bound<'_, PyDict>) -> PyResult<toml::Table> {
     let py = d.py();
     let s: String = py
         .import("json")?
-        .call_method("dumps", (d,), Some(&[("default", py.import("builtins")?.getattr("str")?)].into_py_dict(py)?))?
+        .call_method(
+            "dumps",
+            (d,),
+            Some(&[("default", py.import("builtins")?.getattr("str")?)].into_py_dict(py)?),
+        )?
         .extract()?;
     let v: serde_json::Value = serde_json::from_str(&s).map_err(|e| PyValueError::new_err(e.to_string()))?;
     let mut t = toml::Table::new();
@@ -189,17 +203,15 @@ impl PyConfig {
             "explore" => PyExplore(c.explore.clone()).into_pyobject(py)?.into_any(),
             "behaviour" => PyBehaviour(c.behaviour.clone()).into_pyobject(py)?.into_any(),
             "teleop" => PyTeleop(c.teleop.clone()).into_pyobject(py)?.into_any(),
-            "controller" => PyControllerCfg(c.controller.clone()).into_pyobject(py)?.into_any(),
+            "controller" => PyControllerCfg(c.controller.clone())
+                .into_pyobject(py)?
+                .into_any(),
             "page" => PyPage(c.page.clone()).into_pyobject(py)?.into_any(),
             "glance" => PyGlance(c.glance.clone()).into_pyobject(py)?.into_any(),
             "slam" => PySlam(c.slam.clone()).into_pyobject(py)?.into_any(),
             "adapter" => self.adapter.bind(py).clone().into_any(),
             "path" => c.path.as_str().into_pyobject(py)?.into_any(),
-            _ => {
-                return Err(PyTypeError::new_err(format!(
-                    "Config has no section {name:?}"
-                )))
-            }
+            _ => return Err(PyTypeError::new_err(format!("Config has no section {name:?}"))),
         })
     }
 
@@ -235,7 +247,7 @@ impl PyConfig {
                         page, glance, adapter, slam=None))]
     #[allow(clippy::too_many_arguments)]
     fn py_new(
-        py: Python<'_>,
+        _py: Python<'_>,
         path: String,
         robot: Bound<'_, PyRobotCfg>,
         footprint: Bound<'_, PyFootprint>,
@@ -386,7 +398,9 @@ impl PyConfig {
     fn as_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let c = self.to_rust(py)?;
         let d = json_to_py(py, &c.as_dict())?;
-        let copy = py.import("copy")?.call_method1("deepcopy", (self.adapter.bind(py),))?;
+        let copy = py
+            .import("copy")?
+            .call_method1("deepcopy", (self.adapter.bind(py),))?;
         d.set_item("adapter", copy)?;
         // the field order of Python's dataclass: adapter before slam
         let slam = d.call_method1("pop", ("slam",))?;
@@ -439,7 +453,11 @@ fn load(py: Python<'_>, path: &Bound<'_, PyAny>) -> PyResult<PyConfig> {
     let tomllib = py.import("tomllib")?;
     tomllib.call_method1("load", (py.import("io")?.call_method1("BytesIO", (&data,))?,))?;
     let text: String = data.call_method1("decode", ("utf-8",))?.extract()?;
-    let shown: String = py.import("os")?.call_method1("fspath", (path,))?.str()?.extract()?;
+    let shown: String = py
+        .import("os")?
+        .call_method1("fspath", (path,))?
+        .str()?
+        .extract()?;
     let cfg = rc::parse(&text, &shown).map_err(config_err)?;
     PyConfig::new(py, cfg)
 }

@@ -10,7 +10,9 @@ use pyo3::prelude::*;
 use pyo3::types::{PyList, PyTuple};
 
 use navette_runtime::interfaces::{Base, BaseError, Camera, Imu};
-use navette_runtime::testing::fakes::{self as rf, CameraOptions, FakeBase, FakeCamera, FakeImu, FakeWorld, ManualClock};
+use navette_runtime::testing::fakes::{
+    self as rf, CameraOptions, FakeBase, FakeCamera, FakeImu, FakeWorld, ManualClock,
+};
 
 use super::interfaces::{classes, mat4, odometry_to_py, PyBaseStatus, PyFrame};
 use super::wrappers::py_rows;
@@ -58,7 +60,12 @@ fn box_(py: Python<'_>, x0: f64, y0: f64, x1: f64, y1: f64) -> PyResult<Bound<'_
 /// (h*w, 3) viewing rays (z = 1) of an ideal lens with focal length f_px (mask pixels) centred on the mask.
 #[pyfunction]
 #[pyo3(signature = (mask_shape, f_px, dv=0.0))]
-fn pinhole_rays(py: Python<'_>, mask_shape: (usize, usize), f_px: f64, dv: f64) -> PyResult<Bound<'_, PyArray2<f64>>> {
+fn pinhole_rays(
+    py: Python<'_>,
+    mask_shape: (usize, usize),
+    f_px: f64,
+    dv: f64,
+) -> PyResult<Bound<'_, PyArray2<f64>>> {
     crate::convert::rows_to_py(py, &rf::pinhole_rays(mask_shape, f_px, dv))
 }
 
@@ -128,7 +135,13 @@ impl PyFakeWorld {
         self.inner.clearance()
     }
     /// Distance from (x, y) to the nearest wall segment along each world-frame direction (rad); inf if none.
-    fn wall_ranges<'py>(&self, py: Python<'py>, x: f64, y: f64, angles: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    fn wall_ranges<'py>(
+        &self,
+        py: Python<'py>,
+        x: f64,
+        y: f64,
+        angles: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
         let a: Vec<f64> = py
             .import("numpy")?
             .call_method1("asarray", (angles, "float64"))?
@@ -213,7 +226,9 @@ impl PyFakeWorld {
     fn walls<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyArray2<f64>>>> {
         match self.inner.get().walls {
             None => Ok(None),
-            Some(w) => Ok(Some(PyArray1::from_slice(py, w.as_flattened()).reshape([w.len(), 4])?)),
+            Some(w) => Ok(Some(
+                PyArray1::from_slice(py, w.as_flattened()).reshape([w.len(), 4])?,
+            )),
         }
     }
     #[setter]
@@ -466,9 +481,14 @@ impl PyFakeCamera {
             },
         );
         let rays = crate::convert::rows_to_py(py, inner.rays())?.into_any().unbind();
-        let rays_low = crate::convert::rows_to_py(py, inner.rays_low())?.into_any().unbind();
+        let rays_low = crate::convert::rows_to_py(py, inner.rays_low())?
+            .into_any()
+            .unbind();
         let t = inner.t_base_cam();
-        let tb = PyArray1::from_slice(py, t.as_flattened()).reshape([4, 4])?.into_any().unbind();
+        let tb = PyArray1::from_slice(py, t.as_flattened())
+            .reshape([4, 4])?
+            .into_any()
+            .unbind();
         Ok(Self {
             inner,
             world: world.clone().unbind(),
@@ -562,7 +582,10 @@ impl PyFakeCamera {
         let Some(f) = f else {
             return Ok(py.None());
         };
-        let truth = self.inner.truth(f.index).unwrap_or((f64::NAN, f64::NAN, f64::NAN));
+        let truth = self
+            .inner
+            .truth(f.index)
+            .unwrap_or((f64::NAN, f64::NAN, f64::NAN));
         let t = PyArray1::from_slice(py, f.t_base_cam.as_flattened()).reshape([4, 4])?;
         let frame = Py::new(
             py,
@@ -579,7 +602,11 @@ impl PyFakeCamera {
         Ok(frame.into_any())
     }
 
-    fn segment<'py>(&self, py: Python<'py>, frame: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyArray2<bool>>> {
+    fn segment<'py>(
+        &self,
+        py: Python<'py>,
+        frame: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray2<bool>>> {
         self.sync_mount(py)?;
         let (x, y, th): (f64, f64, f64) = frame
             .getattr("truth")
@@ -660,7 +687,14 @@ impl PyFakeImu {
 // ---------------------------------------------------------------------------------------------- doubles
 
 /// A test double's navigator output.
-#[pyclass(name = "FakeNavOut", module = "navette.testing.fakes", get_all, set_all, subclass, dict)]
+#[pyclass(
+    name = "FakeNavOut",
+    module = "navette.testing.fakes",
+    get_all,
+    set_all,
+    subclass,
+    dict
+)]
 pub struct PyFakeNavOut {
     v: f64,
     w: f64,
@@ -785,7 +819,14 @@ impl PyFakeNavigator {
         ))
     }
 
-    fn observe(&self, py: Python<'_>, t: f64, pose: &Bound<'_, PyAny>, scan: &Bound<'_, PyAny>, cam_h: f64) -> PyResult<()> {
+    fn observe(
+        &self,
+        py: Python<'_>,
+        t: f64,
+        pose: &Bound<'_, PyAny>,
+        scan: &Bound<'_, PyAny>,
+        cam_h: f64,
+    ) -> PyResult<()> {
         self.observed.bind(py).append((t, pose, scan, cam_h))
     }
 
@@ -812,9 +853,18 @@ impl PyFakeUpFilter {
     fn new(g: f64, _args: &Bound<'_, PyTuple>, _kw: Option<&Bound<'_, pyo3::types::PyDict>>) -> Self {
         Self { g }
     }
-    fn update<'py>(&self, py: Python<'py>, t: f64, gyro: &Bound<'py, PyAny>, acc: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    fn update<'py>(
+        &self,
+        py: Python<'py>,
+        t: f64,
+        gyro: &Bound<'py, PyAny>,
+        acc: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
         let _ = (t, gyro);
-        let a: Vec<f64> = py.import("numpy")?.call_method1("asarray", (acc, "float64"))?.extract()?;
+        let a: Vec<f64> = py
+            .import("numpy")?
+            .call_method1("asarray", (acc, "float64"))?
+            .extract()?;
         let n = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
         Ok(PyArray1::from_vec(py, a.iter().map(|x| x / n).collect()))
     }

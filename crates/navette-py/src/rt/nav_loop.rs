@@ -26,8 +26,8 @@ use super::controller::PyController;
 use super::helpers::PyKeyframeSelector;
 use super::interfaces::{mat4, odometry_from_py};
 use super::wrappers::{
-    json_from_py, make_filter_from_py, nav_from_py, nav_out_from_py, nav_py_object, Ctx, ObjNav, PyBase, PyCamera,
-    PyHead, PyHooks, PyImu, PySlam,
+    json_from_py, make_filter_from_py, nav_from_py, nav_out_from_py, nav_py_object, Ctx, ObjNav, PyBase,
+    PyCamera, PyHead, PyHooks, PyImu, PySlam,
 };
 use super::{locked, py_clock, py_log, ErrSlot};
 
@@ -122,7 +122,7 @@ impl PyStatus {
 impl PyStatus {
     #[getter]
     fn hz(&self, py: Python<'_>) -> f64 {
-        self.with(py, |s| s.hz.clone())
+        self.with(py, |s| s.hz)
     }
     #[setter]
     fn set_hz(&self, py: Python<'_>, v: f64) {
@@ -130,7 +130,7 @@ impl PyStatus {
     }
     #[getter]
     fn frames(&self, py: Python<'_>) -> i64 {
-        self.with(py, |s| s.frames.clone())
+        self.with(py, |s| s.frames)
     }
     #[setter]
     fn set_frames(&self, py: Python<'_>, v: i64) {
@@ -146,7 +146,7 @@ impl PyStatus {
     }
     #[getter]
     fn cam_h(&self, py: Python<'_>) -> Option<f64> {
-        self.with(py, |s| s.cam_h.clone())
+        self.with(py, |s| s.cam_h)
     }
     #[setter]
     fn set_cam_h(&self, py: Python<'_>, v: Option<f64>) {
@@ -154,7 +154,7 @@ impl PyStatus {
     }
     #[getter]
     fn pitch(&self, py: Python<'_>) -> Option<f64> {
-        self.with(py, |s| s.pitch.clone())
+        self.with(py, |s| s.pitch)
     }
     #[setter]
     fn set_pitch(&self, py: Python<'_>, v: Option<f64>) {
@@ -186,7 +186,7 @@ impl PyStatus {
     }
     #[getter]
     fn v_req(&self, py: Python<'_>) -> f64 {
-        self.with(py, |s| s.v_req.clone())
+        self.with(py, |s| s.v_req)
     }
     #[setter]
     fn set_v_req(&self, py: Python<'_>, v: f64) {
@@ -194,7 +194,7 @@ impl PyStatus {
     }
     #[getter]
     fn w_req(&self, py: Python<'_>) -> f64 {
-        self.with(py, |s| s.w_req.clone())
+        self.with(py, |s| s.w_req)
     }
     #[setter]
     fn set_w_req(&self, py: Python<'_>, v: f64) {
@@ -202,7 +202,7 @@ impl PyStatus {
     }
     #[getter]
     fn v_ok(&self, py: Python<'_>) -> f64 {
-        self.with(py, |s| s.v_ok.clone())
+        self.with(py, |s| s.v_ok)
     }
     #[setter]
     fn set_v_ok(&self, py: Python<'_>, v: f64) {
@@ -210,7 +210,7 @@ impl PyStatus {
     }
     #[getter]
     fn w_ok(&self, py: Python<'_>) -> f64 {
-        self.with(py, |s| s.w_ok.clone())
+        self.with(py, |s| s.w_ok)
     }
     #[setter]
     fn set_w_ok(&self, py: Python<'_>, v: f64) {
@@ -463,9 +463,11 @@ impl PyGoto {
             py_log(log, Some(errs.clone()))
         };
         let out_dir = match out_dir {
-            Some(d) if !d.is_none() && d.is_truthy()? => {
-                Some(PathBuf::from(py.import("os")?.call_method1("fspath", (d,))?.extract::<String>()?))
-            }
+            Some(d) if !d.is_none() && d.is_truthy()? => Some(PathBuf::from(
+                py.import("os")?
+                    .call_method1("fspath", (d,))?
+                    .extract::<String>()?,
+            )),
             _ => None,
         };
         Ok(Self {
@@ -528,7 +530,13 @@ impl PyGoto {
     }
 
     /// Why no path: the obstacle cells near the robot and the goal, logged; the grid saved in out_dir.
-    fn unreachable(&mut self, py: Python<'_>, nav: &Bound<'_, PyAny>, pose: (f64, f64, f64), g: Vec<f64>) -> PyResult<()> {
+    fn unreachable(
+        &mut self,
+        _py: Python<'_>,
+        nav: &Bound<'_, PyAny>,
+        pose: (f64, f64, f64),
+        g: Vec<f64>,
+    ) -> PyResult<()> {
         let n = nav_from_py(nav, self.errs.clone());
         self.inner
             .unreachable(n.as_ref(), [pose.0, pose.1, pose.2], [g[0], g[1], g[2]]);
@@ -537,7 +545,12 @@ impl PyGoto {
 
     /// The navigator's current path in the map frame (list of [x, y], at most max_points), or None.
     #[pyo3(signature = (nav, max_points=100))]
-    fn path_map(&self, py: Python<'_>, nav: &Bound<'_, PyAny>, max_points: usize) -> PyResult<Option<Vec<[f64; 2]>>> {
+    fn path_map(
+        &self,
+        py: Python<'_>,
+        nav: &Bound<'_, PyAny>,
+        max_points: usize,
+    ) -> PyResult<Option<Vec<[f64; 2]>>> {
         let held = self.held_value(py)?;
         let s = self.slam(py);
         let n = nav_from_py(nav, self.errs.clone());
@@ -550,7 +563,12 @@ impl PyGoto {
 // ---------------------------------------------------------------------------------------------- functions
 
 fn arr3(o: &Bound<'_, PyAny>) -> PyResult<[f64; 3]> {
-    let v: Vec<f64> = o.py().import("numpy")?.call_method1("asarray", (o, "float64"))?.call_method0("ravel")?.extract()?;
+    let v: Vec<f64> = o
+        .py()
+        .import("numpy")?
+        .call_method1("asarray", (o, "float64"))?
+        .call_method0("ravel")?
+        .extract()?;
     if v.len() != 3 {
         return Err(PyValueError::new_err("expected 3 values"));
     }
@@ -612,7 +630,15 @@ fn step_row(
     ms: (f64, f64, f64),
 ) -> PyResult<Vec<String>> {
     let o = nav_out_from_py(out)?;
-    Ok(rl::step_row(t_rel, idx, [pose.0, pose.1, pose.2], cam_h, pitch, &o, ms))
+    Ok(rl::step_row(
+        t_rel,
+        idx,
+        [pose.0, pose.1, pose.2],
+        cam_h,
+        pitch,
+        &o,
+        ms,
+    ))
 }
 
 /// The TARGET_COLS of a steps.csv row from the navigator (a test double may have no planner).
@@ -630,7 +656,13 @@ fn navigator_params<'py>(py: Python<'py>, cfg: &Bound<'py, PyConfig>) -> PyResul
     let p = rl::navigator_params(&c);
     let nv = py.import("navette")?;
     let d = PyDict::new(py);
-    d.set_item("safety", nv.getattr("SafetyParams")?.call((), Some(&cfg.call_method0("safety_params")?.cast_into::<PyDict>()?))?)?;
+    d.set_item(
+        "safety",
+        nv.getattr("SafetyParams")?.call(
+            (),
+            Some(&cfg.call_method0("safety_params")?.cast_into::<PyDict>()?),
+        )?,
+    )?;
     let grid = PyDict::new(py);
     grid.set_item("robot_radius", p.grid.robot_radius)?;
     grid.set_item("size_m", p.grid.size_m)?;
@@ -684,7 +716,8 @@ fn new_navigator<'py>(
     kw.set_item("near_k", c.perception.near_k)?;
     kw.set_item("near_n", c.perception.near_n)?;
     kw.set_item("teleop_timeout_s", c.teleop.timeout_s)?;
-    nv.getattr("Navigator")?.call((p.get_item("safety")?.expect("set"),), Some(&kw))
+    nv.getattr("Navigator")?
+        .call((p.get_item("safety")?.expect("set"),), Some(&kw))
 }
 
 /// run()'s make_navigator: (odometry, behaviour) -> new_navigator. A bad parameter fails here.
@@ -697,19 +730,24 @@ fn default_navigator<'py>(
 ) -> PyResult<Bound<'py, PyCFunction>> {
     new_navigator(py, cfg, &behaviour, forward_v, true)?;
     let cfg = cfg.clone().unbind();
-    PyCFunction::new_closure(py, Some(c"make_navigator"), None, move |args, kw| -> PyResult<Py<PyAny>> {
-        let py = args.py();
-        let odometry: bool = args.get_item(0)?.is_truthy()?;
-        let b: String = if args.len() > 1 {
-            args.get_item(1)?.extract()?
-        } else {
-            match kw.and_then(|k| k.get_item("b").ok().flatten()) {
-                Some(b) => b.extract()?,
-                None => behaviour.clone(),
-            }
-        };
-        Ok(new_navigator(py, cfg.bind(py), &b, forward_v, odometry)?.unbind())
-    })
+    PyCFunction::new_closure(
+        py,
+        Some(c"make_navigator"),
+        None,
+        move |args, kw| -> PyResult<Py<PyAny>> {
+            let py = args.py();
+            let odometry: bool = args.get_item(0)?.is_truthy()?;
+            let b: String = if args.len() > 1 {
+                args.get_item(1)?.extract()?
+            } else {
+                match kw.and_then(|k| k.get_item("b").ok().flatten()) {
+                    Some(b) => b.extract()?,
+                    None => behaviour.clone(),
+                }
+            };
+            Ok(new_navigator(py, cfg.bind(py), &b, forward_v, odometry)?.unbind())
+        },
+    )
 }
 
 /// The modes the page offers in a run launched with behaviour (relocalise and goto only with a SLAM shadow).
@@ -762,7 +800,9 @@ fn free_space<'py>(py: Python<'py>, camera: &Bound<'py, PyAny>) -> PyResult<Boun
     // the Python object: built by the core binding from the same rays and shape (FreeSpace(rays, rays_low,
     // mask_shape), as loop.py)
     let np = py.import("numpy")?;
-    let f64s = |n: &str| -> PyResult<Bound<'py, PyAny>> { np.call_method1("asarray", (camera.getattr(n)?, "float64")) };
+    let f64s = |n: &str| -> PyResult<Bound<'py, PyAny>> {
+        np.call_method1("asarray", (camera.getattr(n)?, "float64"))
+    };
     let shape = PyTuple::new(py, [cam.mask_shape().0, cam.mask_shape().1])?;
     py.import("navette")?
         .getattr("FreeSpace")?
@@ -795,7 +835,10 @@ pub fn make_up_filter(
     errs: ErrSlot,
     made: Arc<Mutex<Option<Py<PyAny>>>>,
 ) -> PyResult<MakeFilter> {
-    let ours = py.import("navette._core")?.getattr("_rt")?.getattr("default_up_filter")?;
+    let ours = py
+        .import("navette._core")?
+        .getattr("_rt")?
+        .getattr("default_up_filter")?;
     if f.is(&ours) {
         return Ok(Box::new(ru::default_up_filter));
     }
@@ -803,7 +846,11 @@ pub fn make_up_filter(
 }
 
 /// The Python robot behind the Rust traits.
-pub fn robot_from_py(robot: &Bound<'_, PyAny>, ctx: &Ctx, replay: bool) -> PyResult<(Robot, Option<Arc<PyBase>>)> {
+pub fn robot_from_py(
+    robot: &Bound<'_, PyAny>,
+    ctx: &Ctx,
+    replay: bool,
+) -> PyResult<(Robot, Option<Arc<PyBase>>)> {
     let errs = ctx.errs.clone();
     let camera = PyCamera::new(&robot.getattr("camera")?, ctx.clone(), replay)?;
     let imu = PyImu::new(&robot.getattr("imu")?, errs.clone());
@@ -814,7 +861,9 @@ pub fn robot_from_py(robot: &Bound<'_, PyAny>, ctx: &Ctx, replay: bool) -> PyRes
         Some(Arc::new(PyBase::new(&base, errs.clone())))
     };
     let head = match robot.getattr_opt("head")? {
-        Some(h) if !h.is_none() => Some(Box::new(PyHead::new(&h, errs.clone())) as Box<dyn navette_runtime::interfaces::Head>),
+        Some(h) if !h.is_none() => {
+            Some(Box::new(PyHead::new(&h, errs.clone())) as Box<dyn navette_runtime::interfaces::Head>)
+        }
         _ => None,
     };
     let r = Robot {
@@ -878,7 +927,10 @@ fn run(
             }
         })
     });
-    let default_uf = py.import("navette._core")?.getattr("_rt")?.getattr("default_up_filter")?;
+    let default_uf = py
+        .import("navette._core")?
+        .getattr("_rt")?
+        .getattr("default_up_filter")?;
     let muf = make_up_filter.cloned().unwrap_or(default_uf);
     let make_uf = make_up_filter_fn(py, &muf, errs.clone())?;
 
@@ -954,7 +1006,7 @@ fn run(
     };
     let slam_shared = match slam {
         Some(s) if !s.is_none() => Some(Arc::new(Mutex::new(
-            Box::new(PySlam::new(s, &log_obj, ctx.clone())) as Box<dyn Slam>
+            Box::new(PySlam::new(s, &log_obj, ctx.clone())) as Box<dyn Slam>,
         ))),
         _ => None,
     };
@@ -969,45 +1021,67 @@ fn run(
     let on_view: Option<rl::OnView> = preview.map(|pm| {
         let ctx = ctx.clone();
         let pystatus = pystatus.clone();
-        Box::new(move |v: &rl::View, nav: &dyn Nav, scan: &navette_core::scan::Scan| {
-            Python::attach(|py| {
-                let r = (|| -> PyResult<()> {
-                    let Some((_, f)) = locked(&ctx.last_frame).as_ref().map(|(i, f)| (*i, f.clone_ref(py))) else {
-                        return Ok(());
-                    };
-                    let f = f.bind(py);
-                    let image = match f.getattr_opt("image")? {
-                        Some(i) if !i.is_none() => i,
-                        _ => return Ok(()),
-                    };
-                    let Some(ps) = locked(&pystatus).as_ref().map(|s| s.clone_ref(py)) else {
-                        return Ok(());
-                    };
-                    let under = f.getattr_opt("under")?.unwrap_or_else(|| py.None().into_bound(py));
-                    let floor = PyArray1::from_slice(py, &v.floor).reshape([v.mask_shape.0, v.mask_shape.1])?;
-                    let out = Py::new(py, PyLoopNavOut::from(&v.out))?;
-                    let navo = nav_py_object(py, nav).unwrap_or_else(|| py.None());
-                    let scan = Py::new(py, crate::scan::PyScan::from_core(py, scan))?;
-                    let pose = PyTuple::new(py, v.pose)?;
-                    let pm = pm.bind(py);
-                    let img = pm.call_method1(
-                        "view",
-                        (image, floor, under, out, v.cam_h, v.pitch, navo, pose, scan, v.text.as_str()),
-                    )?;
-                    let jpg = pm.call_method1("jpeg", (img,))?;
-                    if jpg.is_truthy()? {
-                        ps.bind(py).borrow().set_preview(jpg.unbind());
+        Box::new(
+            move |v: &rl::View, nav: &dyn Nav, scan: &navette_core::scan::Scan| {
+                Python::attach(|py| {
+                    let r = (|| -> PyResult<()> {
+                        let Some((_, f)) = locked(&ctx.last_frame)
+                            .as_ref()
+                            .map(|(i, f)| (*i, f.clone_ref(py)))
+                        else {
+                            return Ok(());
+                        };
+                        let f = f.bind(py);
+                        let image = match f.getattr_opt("image")? {
+                            Some(i) if !i.is_none() => i,
+                            _ => return Ok(()),
+                        };
+                        let Some(ps) = locked(&pystatus).as_ref().map(|s| s.clone_ref(py)) else {
+                            return Ok(());
+                        };
+                        let under = f
+                            .getattr_opt("under")?
+                            .unwrap_or_else(|| py.None().into_bound(py));
+                        let floor =
+                            PyArray1::from_slice(py, &v.floor).reshape([v.mask_shape.0, v.mask_shape.1])?;
+                        let out = Py::new(py, PyLoopNavOut::from(&v.out))?;
+                        let navo = nav_py_object(py, nav).unwrap_or_else(|| py.None());
+                        let scan = Py::new(py, crate::scan::PyScan::from_core(py, scan))?;
+                        let pose = PyTuple::new(py, v.pose)?;
+                        let pm = pm.bind(py);
+                        let img = pm.call_method1(
+                            "view",
+                            (
+                                image,
+                                floor,
+                                under,
+                                out,
+                                v.cam_h,
+                                v.pitch,
+                                navo,
+                                pose,
+                                scan,
+                                v.text.as_str(),
+                            ),
+                        )?;
+                        let jpg = pm.call_method1("jpeg", (img,))?;
+                        if jpg.is_truthy()? {
+                            ps.bind(py).borrow().set_preview(jpg.unbind());
+                        }
+                        Ok(())
+                    })();
+                    if let Err(e) = r {
+                        ctx.errs.set(e);
                     }
-                    Ok(())
-                })();
-                if let Err(e) = r {
-                    ctx.errs.set(e);
-                }
-            })
-        }) as rl::OnView
+                })
+            },
+        ) as rl::OnView
     });
     // the shim module's IDLE_SAVE_S, read now: a test monkeypatches it
-    let idle_save_s = match py.import("navette.runtime.loop").and_then(|m| m.getattr("IDLE_SAVE_S")) {
+    let idle_save_s = match py
+        .import("navette.runtime.loop")
+        .and_then(|m| m.getattr("IDLE_SAVE_S"))
+    {
         Ok(v) => v.extract::<f64>()?,
         Err(_) => rl::IDLE_SAVE_S,
     };

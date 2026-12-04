@@ -6,18 +6,17 @@
 //! or stop(), halts the controller (Rust handles it as tick() does) and is raised again here, where Python
 //! raised it without halting.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use navette_runtime::controller::{self as rc, Controller, ControllerParams, CtrlState};
+use navette_runtime::controller::{self as rc, Controller, ControllerParams};
 use navette_runtime::interfaces::Base;
 
 use super::nav_loop::nav_out_any;
 use super::wrappers::PyBase;
-use super::{clock_to_py, py_clock, py_log, ErrSlot};
+use super::{py_clock, py_log, ErrSlot};
 
 /// The controller of a run or of a test: the Rust controller, the Python base (if any) and its clock.
 #[pyclass(name = "Controller", module = "navette.runtime.controller", frozen)]
@@ -29,7 +28,12 @@ pub struct PyController {
 }
 
 impl PyController {
-    pub fn wrap(py: Python<'_>, inner: Arc<Controller>, base: Option<Arc<PyBase>>, base_obj: Py<PyAny>) -> PyResult<Self> {
+    pub fn wrap(
+        py: Python<'_>,
+        inner: Arc<Controller>,
+        base: Option<Arc<PyBase>>,
+        base_obj: Py<PyAny>,
+    ) -> PyResult<Self> {
         let clock = py.import("time")?.getattr("monotonic")?.unbind();
         Ok(Self {
             inner,
@@ -45,10 +49,6 @@ impl PyController {
             None => Ok(()),
         }
     }
-}
-
-pub fn state_str(s: CtrlState) -> &'static str {
-    s.as_str()
 }
 
 /// A snapshot as Python's dict.
@@ -112,8 +112,15 @@ impl PyController {
             let f = f.clone().unbind();
             Box::new(move |r: &rc::CommandRecord| {
                 Python::attach(|py| {
-                    let seq = r.seq.into_pyobject(py).map(|o| o.into_any().unbind()).unwrap_or_else(|_| py.None());
-                    if let Err(e) = f.call1(py, (r.t, r.state.as_str(), r.cmd, r.v, r.w, seq, r.reason.as_str())) {
+                    let seq = r
+                        .seq
+                        .into_pyobject(py)
+                        .map(|o| o.into_any().unbind())
+                        .unwrap_or_else(|_| py.None());
+                    if let Err(e) = f.call1(
+                        py,
+                        (r.t, r.state.as_str(), r.cmd, r.v, r.w, seq, r.reason.as_str()),
+                    ) {
                         e.write_unraisable(py, Some(f.bind(py)));
                     }
                 })
@@ -252,7 +259,13 @@ fn cap_speed(v: f64, w: f64, v_max: f64, w_max: f64) -> (f64, f64) {
 /// stop_event (a threading.Event) is set. Survives anything.
 #[pyfunction]
 #[pyo3(signature = (ctrl, stop_event, log=None, hz=20.0))]
-fn command_loop(py: Python<'_>, ctrl: &Bound<'_, PyAny>, stop_event: &Bound<'_, PyAny>, log: Option<&Bound<'_, PyAny>>, hz: f64) -> PyResult<()> {
+fn command_loop(
+    py: Python<'_>,
+    ctrl: &Bound<'_, PyAny>,
+    stop_event: &Bound<'_, PyAny>,
+    log: Option<&Bound<'_, PyAny>>,
+    hz: f64,
+) -> PyResult<()> {
     let period = 1.0 / hz;
     let mono = navette_runtime::clock::monotonic;
     let mut next_t = mono();
@@ -282,14 +295,6 @@ fn command_loop(py: Python<'_>, ctrl: &Bound<'_, PyAny>, stop_event: &Bound<'_, 
         }
     }
     Ok(())
-}
-
-/// A Rust clock for a Python caller (unused flag kept for symmetry).
-#[allow(dead_code)]
-fn _clock(py: Python<'_>) -> PyResult<Py<PyAny>> {
-    let stop = Arc::new(AtomicBool::new(false));
-    let _ = stop.load(Ordering::SeqCst);
-    clock_to_py(py, navette_runtime::clock::system())
 }
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {

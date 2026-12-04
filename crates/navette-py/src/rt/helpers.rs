@@ -35,7 +35,10 @@ fn mask_rays<'py>(
     py.import("builtins")?
         .call_method1("open", (calib_path,))?
         .call_method0("close")?;
-    let p: String = py.import("os")?.call_method1("fspath", (calib_path,))?.extract()?;
+    let p: String = py
+        .import("os")?
+        .call_method1("fspath", (calib_path,))?
+        .extract()?;
     let r = py
         .detach(|| rr::mask_rays(&p, w, h, dv))
         .map_err(|e| PyValueError::new_err(e.0))?;
@@ -198,7 +201,11 @@ pub struct PyGlance {
 }
 
 impl PyGlance {
-    fn with_head<R>(&mut self, py: Python<'_>, f: impl FnOnce(&mut rg::Glance, &mut PyHead) -> R) -> PyResult<R> {
+    fn with_head<R>(
+        &mut self,
+        py: Python<'_>,
+        f: impl FnOnce(&mut rg::Glance, &mut PyHead) -> R,
+    ) -> PyResult<R> {
         let errs = ErrSlot::default();
         let mut h = PyHead::new(self.head.bind(py), errs.clone());
         let r = f(&mut self.inner, &mut h);
@@ -248,7 +255,12 @@ impl PyGlance {
     }
 
     #[pyo3(signature = (t, pose=None))]
-    fn frame(&mut self, py: Python<'_>, t: f64, pose: Option<(f64, f64, f64)>) -> PyResult<Option<&'static str>> {
+    fn frame(
+        &mut self,
+        py: Python<'_>,
+        t: f64,
+        pose: Option<(f64, f64, f64)>,
+    ) -> PyResult<Option<&'static str>> {
         let r = self.with_head(py, |g, h| g.frame(h, t, pose.map(|p| [p.0, p.1, p.2])))?;
         Ok(r.map(|f| match f {
             rg::GlanceFrame::Move => "move",
@@ -398,7 +410,14 @@ impl PyPitchCheck {
 /// The strip just ahead of the footprint (cell centres, (N, 2)) that a firing PitchCheck makes costly.
 #[pyfunction]
 #[pyo3(signature = (x, y, heading, radius, res=rp::ZONE_RES))]
-fn zone_ahead(py: Python<'_>, x: f64, y: f64, heading: f64, radius: f64, res: f64) -> PyResult<Bound<'_, PyArray2<f64>>> {
+fn zone_ahead(
+    py: Python<'_>,
+    x: f64,
+    y: f64,
+    heading: f64,
+    radius: f64,
+    res: f64,
+) -> PyResult<Bound<'_, PyArray2<f64>>> {
     crate::convert::rows_to_py(py, &rp::zone_ahead(x, y, heading, radius, res))
 }
 
@@ -406,7 +425,10 @@ fn zone_ahead(py: Python<'_>, x: f64, y: f64, heading: f64, radius: f64, res: f6
 
 /// The SIZE grey image (float32) of a BGR frame, or None.
 #[pyfunction]
-fn small_gray<'py>(py: Python<'py>, image: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyArray2<f32>>>> {
+fn small_gray<'py>(
+    py: Python<'py>,
+    image: &Bound<'py, PyAny>,
+) -> PyResult<Option<Bound<'py, PyArray2<f32>>>> {
     let Some(img) = image_from_py(image)? else {
         return Ok(None);
     };
@@ -429,7 +451,13 @@ impl PyStuckCheck {
             inner: rs::StuckCheck::new(),
         }
     }
-    fn update(&mut self, t: f64, wheel_v: f64, image_small: &Bound<'_, PyAny>, driving: bool) -> PyResult<bool> {
+    fn update(
+        &mut self,
+        t: f64,
+        wheel_v: f64,
+        image_small: &Bound<'_, PyAny>,
+        driving: bool,
+    ) -> PyResult<bool> {
         let img = if image_small.is_none() {
             None
         } else {
@@ -481,7 +509,12 @@ impl PyLiveUp {
 impl PyLiveUp {
     #[new]
     #[pyo3(signature = (make_filter, g_window_s=1.0, max_age_s=0.1, g=None))]
-    fn new(make_filter: &Bound<'_, PyAny>, g_window_s: f64, max_age_s: f64, g: Option<f64>) -> PyResult<Self> {
+    fn new(
+        make_filter: &Bound<'_, PyAny>,
+        g_window_s: f64,
+        max_age_s: f64,
+        g: Option<f64>,
+    ) -> PyResult<Self> {
         let errs = ErrSlot::default();
         let made = Arc::new(Mutex::new(None));
         let mf = make_filter_from_py(make_filter, errs.clone(), made.clone());

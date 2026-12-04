@@ -79,7 +79,14 @@ pub fn classes(py: Python<'_>) -> &(Py<PyType>, Py<PyType>, Py<PyType>) {
 ///   under       optional second mask (mask_shape) drawn on the preview; segment() may set it
 ///   ms          optional per-stage times of read() for the run log, e.g. head, save
 /// Other attributes may be set (a fake camera's `truth`).
-#[pyclass(name = "Frame", module = "navette.interfaces", subclass, dict, get_all, set_all)]
+#[pyclass(
+    name = "Frame",
+    module = "navette.interfaces",
+    subclass,
+    dict,
+    get_all,
+    set_all
+)]
 pub struct PyFrame {
     pub t: f64,
     pub index: i64,
@@ -245,9 +252,9 @@ pub fn odometry_from_py(o: &Bound<'_, PyAny>) -> PyResult<Option<Odometry>> {
 pub fn mat4(o: &Bound<'_, PyAny>) -> PyResult<Mat4> {
     let np = o.py().import("numpy")?;
     let a = np.call_method1("asarray", (o, "float64"))?;
-    let a = a.cast_into::<PyArray2<f64>>().map_err(|_| {
-        PyValueError::new_err("T_base_cam must be a 4x4 array")
-    })?;
+    let a = a
+        .cast_into::<PyArray2<f64>>()
+        .map_err(|_| PyValueError::new_err("T_base_cam must be a 4x4 array"))?;
     let r = a.readonly();
     if r.shape() != [4, 4] {
         return Err(PyValueError::new_err(format!(
