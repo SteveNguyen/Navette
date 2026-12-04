@@ -8,20 +8,20 @@
 //! turn, a navigator wrapper) and the pose helpers `compose` / `inverse` / `wrap` (slam/metrics.py) that
 //! `loop.Goto` uses.
 
+pub mod metrics;
 pub mod data;
 pub mod frontend;
-pub mod georeloc;
-pub mod live;
+pub mod reloc;
+pub mod npz;
 pub mod mapstore;
 pub mod maptools;
-pub mod metrics;
-pub mod npz;
 pub mod places;
-pub mod reloc;
-pub mod reloc_worker;
-pub mod shadow;
-pub mod view;
 pub mod xfeat;
+pub mod georeloc;
+pub mod shadow;
+pub mod live;
+pub mod reloc_worker;
+pub mod view;
 
 use std::f64::consts::PI;
 use std::sync::{Arc, Mutex};
