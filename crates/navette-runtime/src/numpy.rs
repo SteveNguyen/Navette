@@ -168,7 +168,8 @@ pub fn npy_less<T: PartialOrd + Copy>(a: T, b: T) -> bool {
 /// robot, a Mac): numpy's introsort `aquicksort_` (npysort/quicksort.cpp) step by step, so that ties come out
 /// in numpy's order (it is not a stable sort). On an x86 numpy with AVX2 / AVX-512 the order of ties differs.
 pub fn argsort_quick<T: PartialOrd + Copy>(v: &[T]) -> Vec<usize> {
-    const SMALL_QUICKSORT: isize = 16;
+    // numpy 2.x: partitions above 16 elements (pr - pl > 15; checked against numpy 2.5 on ties)
+    const SMALL_QUICKSORT: isize = 15;
     let num = v.len();
     let mut tosort: Vec<usize> = (0..num).collect();
     if num < 2 {

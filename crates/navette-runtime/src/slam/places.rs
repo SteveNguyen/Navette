@@ -382,16 +382,10 @@ impl PlaceDB {
         for i in 0..other.len() {
             let [x, y, h] = other.poses[i];
             let lm = other.lms[i].as_ref().map(|lm| {
-                // np.c_ of float64 columns, stored back as float32 by add()
+                // numpy: float32 columns times Python floats (cast to float32, NEP 50): float32 arithmetic
+                let (t0, t1, c, s) = (t[0] as f32, t[1] as f32, c as f32, s as f32);
                 lm.iter()
-                    .map(|p| {
-                        let (px, py) = (p[0] as f64, p[1] as f64);
-                        [
-                            (t[0] + c * px - s * py) as f32,
-                            (t[1] + s * px + c * py) as f32,
-                            p[2],
-                        ]
-                    })
+                    .map(|p| [t0 + c * p[0] - s * p[1], t1 + s * p[0] + c * p[1], p[2]])
                     .collect()
             });
             self.add(Entry {
