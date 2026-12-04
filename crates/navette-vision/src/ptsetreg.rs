@@ -46,7 +46,7 @@ pub(crate) fn have_collinear_points(ptr: &[[f32; 2]]) -> bool {
         for k in 0..j {
             let dx2 = (ptr[k][0] - ptr[i][0]) as f64;
             let dy2 = (ptr[k][1] - ptr[i][1]) as f64;
-            if (dx2 * dy1 - dy2 * dx1).abs()
+            if dx2.mul_add(dy1, -(dy2 * dx1)).abs()
                 <= f32::EPSILON as f64 * (dx1.abs() + dy1.abs() + dx2.abs() + dy2.abs())
             {
                 return true;

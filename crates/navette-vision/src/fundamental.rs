@@ -12,7 +12,7 @@
 // same operations in the same order, NaN handled as OpenCV's comparisons handle it).
 #![allow(clippy::needless_range_loop, clippy::neg_cmp_op_on_partial_ord)]
 
-use crate::cvcore::{self, mul3, solve_cubic, transpose3};
+use crate::cvcore::{self, gemm3, solve_cubic, transpose3};
 use crate::ptsetreg::{have_collinear_points, run_lmeds, run_ransac, Callback};
 
 /// A 3 x 3 matrix, row-major.
@@ -36,9 +36,9 @@ fn run_7point(m1: &[[f32; 2]], m2: &[[f32; 2]]) -> Vec<M3> {
     let (mut scale1, mut scale2) = (0.0, 0.0);
     for i in 0..count {
         let (dx, dy) = (m1[i][0] as f64 - m1c[0], m1[i][1] as f64 - m1c[1]);
-        scale1 += (dx * dx + dy * dy).sqrt();
+        scale1 += dx.mul_add(dx, dy * dy).sqrt();
         let (dx, dy) = (m2[i][0] as f64 - m2c[0], m2[i][1] as f64 - m2c[1]);
-        scale2 += (dx * dx + dy * dy).sqrt();
+        scale2 += dx.mul_add(dx, dy * dy).sqrt();
     }
     scale1 *= t;
     scale2 *= t;
@@ -66,26 +66,24 @@ fn run_7point(m1: &[[f32; 2]], m2: &[[f32; 2]]) -> Vec<M3> {
         f1[i] -= f2[i];
     }
     let mut c = [0.0f64; 4];
-    let mut t0 = f2[4] * f2[8] - f2[5] * f2[7];
-    let mut t1 = f2[3] * f2[8] - f2[5] * f2[6];
-    let mut t2 = f2[3] * f2[7] - f2[4] * f2[6];
-    c[3] = f2[0] * t0 - f2[1] * t1 + f2[2] * t2;
-    c[2] = f1[0] * t0 - f1[1] * t1 + f1[2] * t2 - f1[3] * (f2[1] * f2[8] - f2[2] * f2[7])
-        + f1[4] * (f2[0] * f2[8] - f2[2] * f2[6])
-        - f1[5] * (f2[0] * f2[7] - f2[1] * f2[6])
-        + f1[6] * (f2[1] * f2[5] - f2[2] * f2[4])
-        - f1[7] * (f2[0] * f2[5] - f2[2] * f2[3])
-        + f1[8] * (f2[0] * f2[4] - f2[1] * f2[3]);
-    t0 = f1[4] * f1[8] - f1[5] * f1[7];
-    t1 = f1[3] * f1[8] - f1[5] * f1[6];
-    t2 = f1[3] * f1[7] - f1[4] * f1[6];
-    c[1] = f2[0] * t0 - f2[1] * t1 + f2[2] * t2 - f2[3] * (f1[1] * f1[8] - f1[2] * f1[7])
-        + f2[4] * (f1[0] * f1[8] - f1[2] * f1[6])
-        - f2[5] * (f1[0] * f1[7] - f1[1] * f1[6])
-        + f2[6] * (f1[1] * f1[5] - f1[2] * f1[4])
-        - f2[7] * (f1[0] * f1[5] - f1[2] * f1[3])
-        + f2[8] * (f1[0] * f1[4] - f1[1] * f1[3]);
-    c[0] = f1[0] * t0 - f1[1] * t1 + f1[2] * t2;
+    // (clang contracts each `a * b - c * d` and each product added to a running sum into a fused multiply-add)
+    let m2 = |p: &[f64], i: usize, j: usize, k: usize, l: usize| p[i].mul_add(p[j], -(p[k] * p[l]));
+    let det_like = |p: &[f64], t0: f64, t1: f64, t2: f64| p[2].mul_add(t2, p[0].mul_add(t0, -(p[1] * t1)));
+    let cross_terms = |p: &[f64], q: &[f64], t0: f64, t1: f64, t2: f64| {
+        let mut v = det_like(p, t0, t1, t2);
+        v = (-p[3]).mul_add(m2(q, 1, 8, 2, 7), v);
+        v = p[4].mul_add(m2(q, 0, 8, 2, 6), v);
+        v = (-p[5]).mul_add(m2(q, 0, 7, 1, 6), v);
+        v = p[6].mul_add(m2(q, 1, 5, 2, 4), v);
+        v = (-p[7]).mul_add(m2(q, 0, 5, 2, 3), v);
+        p[8].mul_add(m2(q, 0, 4, 1, 3), v)
+    };
+    let (t0, t1, t2) = (m2(&f2, 4, 8, 5, 7), m2(&f2, 3, 8, 5, 6), m2(&f2, 3, 7, 4, 6));
+    c[3] = det_like(&f2, t0, t1, t2);
+    c[2] = cross_terms(&f1, &f2, t0, t1, t2);
+    let (t0, t1, t2) = (m2(&f1, 4, 8, 5, 7), m2(&f1, 3, 8, 5, 6), m2(&f1, 3, 7, 4, 6));
+    c[1] = cross_terms(&f2, &f1, t0, t1, t2);
+    c[0] = det_like(&f1, t0, t1, t2);
 
     let (n, r) = solve_cubic(c);
     if !(1..=3).contains(&n) {
@@ -105,7 +103,7 @@ fn run_7point(m1: &[[f32; 2]], m2: &[[f32; 2]]) -> Vec<M3> {
     for &root in r.iter().take(n as usize) {
         let mut lambda = root;
         let mut mu = 1.0;
-        let s = f1[8] * root + f2[8];
+        let s = f1[8].mul_add(root, f2[8]);
         let mut f = [0.0f64; 9];
         if s.abs() > f64::EPSILON {
             mu = 1.0 / s;
@@ -115,10 +113,11 @@ fn run_7point(m1: &[[f32; 2]], m2: &[[f32; 2]]) -> Vec<M3> {
             f[8] = 0.0;
         }
         for i in 0..8 {
-            f[i] = f1[i] * lambda + f2[i] * mu;
+            f[i] = f1[i].mul_add(lambda, f2[i] * mu);
         }
         let fm: M3 = [[f[0], f[1], f[2]], [f[3], f[4], f[5]], [f[6], f[7], f[8]]];
-        let mut fm = mul3(&mul3(&transpose3(&t2m), &fm), &t1m);
+        // F = T2.t() * F * T1: Mat products
+        let mut fm = gemm3(&gemm3(&transpose3(&t2m), &fm), &t1m);
         if fm[2][2].abs() > f32::EPSILON as f64 {
             let k = 1.0 / fm[2][2];
             for row in fm.iter_mut() {
@@ -148,16 +147,16 @@ impl Callback for FmCallback {
             .zip(m2)
             .map(|(p1, p2)| {
                 let (x1, y1, x2, y2) = (p1[0] as f64, p1[1] as f64, p2[0] as f64, p2[1] as f64);
-                let mut a = f[0] * x1 + f[1] * y1 + f[2];
-                let mut b = f[3] * x1 + f[4] * y1 + f[5];
-                let mut c = f[6] * x1 + f[7] * y1 + f[8];
-                let s2 = 1.0 / (a * a + b * b);
-                let d2 = x2 * a + y2 * b + c;
-                a = f[0] * x2 + f[3] * y2 + f[6];
-                b = f[1] * x2 + f[4] * y2 + f[7];
-                c = f[2] * x2 + f[5] * y2 + f[8];
-                let s1 = 1.0 / (a * a + b * b);
-                let d1 = x1 * a + y1 * b + c;
+                let mut a = f[0].mul_add(x1, f[1] * y1) + f[2];
+                let mut b = f[3].mul_add(x1, f[4] * y1) + f[5];
+                let mut c = f[6].mul_add(x1, f[7] * y1) + f[8];
+                let s2 = 1.0 / a.mul_add(a, b * b);
+                let d2 = x2.mul_add(a, y2 * b) + c;
+                a = f[0].mul_add(x2, f[3] * y2) + f[6];
+                b = f[1].mul_add(x2, f[4] * y2) + f[7];
+                c = f[2].mul_add(x2, f[5] * y2) + f[8];
+                let s1 = 1.0 / a.mul_add(a, b * b);
+                let d1 = x1.mul_add(a, y1 * b) + c;
                 (d1 * d1 * s1).max(d2 * d2 * s2) as f32
             })
             .collect()
