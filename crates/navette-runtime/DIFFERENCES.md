@@ -88,10 +88,16 @@ landmarks (`build_landmarks`), `planar_pnp`.
 - **The XFeat network** runs through onnxruntime (`ort`) where the Python uses OpenCV's dnn: outputs agree
   to 6e-8 relative; the keypoints then differ only where two scores tie to float32 noise (overlap >= 0.994
   of the keypoints; the test asserts >= 0.98). Given the same network outputs, the post-processing is exact.
-- **Essential matrix** (`tilt_deg`, the snap's `planar_pose` tilt check): navette-vision's
-  `find_essential_usac` / `recover_pose` are not ported yet (a `todo!` on `re-vision-b`). The tests that need
-  them are `#[ignore]`d in `tests/slam_georeloc.rs` and skipped (or run with `tilt_max = 0`) in the
-  equivalence tests; `GeoParams::tilt_max = 0` avoids the call at run time.
+- **Essential matrix** (`tilt_deg`, the snap's tilt check): navette-vision's `find_essential_usac` /
+  `recover_pose` (see crates/navette-vision/DIFFERENCES.md); the equivalence tests run the tilt check through
+  both.
+
+**Test data.** The Rust tests (`tests/image_reloc/mod.rs`) draw their synthetic rooms, map images and looks
+with `numpy::Generator` in the Python tests' order (uniform and normal fused as numpy's arm64 build computes
+them, the ziggurat normal with numpy's tables), so the same seeds give the Python tests' scenarios: the room's
+points and descriptors and every keypoint were checked bit-equal. These scenarios depend on the room's layout:
+on another random room (the tests' earlier, non-numpy draws) the snap test fails for 5 of 20 seeds in the
+Python as in the Rust.
 
 **Platform.** numpy on x86-64 sorts with x86-simd-sort (AVX2 / AVX-512) and computes float32 `exp` with its
 own SIMD code (AVX2 / AVX-512F); the ties of `argsort(kind="quicksort")` and the last bit of XFeat's softmax may then differ

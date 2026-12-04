@@ -45,6 +45,18 @@ NO_TILT = {} if ESSENTIAL else {"tilt_max": 0.0}
 # --- numpy's generator and sorts: bit for bit
 
 
+@pytest.mark.parametrize("seed", [0, 3, 10, 2**40 + 3])
+def test_uniform_and_normal_streams(seed):
+    """uniform, standard_normal (the ziggurat, its tail included: ~0.1 % of 400k draws) and integers in turn."""
+    rng = np.random.default_rng(seed)
+    n = 400_000
+    want = rng.uniform(-0.3, 0.3, n), rng.standard_normal(n), rng.integers(0, 20, n)
+    got = R.rng_mixed(seed, n, -0.3, 0.3, 20)
+    for g, w in zip(got, want):
+        np.testing.assert_array_equal(np.array(g), w)
+    assert (np.abs(want[1]) > 3.6541528853610088).sum() > 50  # the tail was drawn
+
+
 @pytest.mark.parametrize("seed", [0, 1, 7, 12345, 2**40 + 3])
 def test_pcg64_streams(seed):
     assert R.rng_raw(seed, 50) == np.random.default_rng(seed).bit_generator.random_raw(50).tolist()
