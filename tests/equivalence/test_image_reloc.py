@@ -1,7 +1,8 @@
 """The image relocalisation's Rust port (navette-runtime slam::places, xfeat, georeloc; numpy's PCG64 in
-numpy.rs) side by side with the Python (navette.slam.places, xfeat, georeloc: the reference, unchanged), on
-SYNTHETIC data only: random descriptors and keypoints, projected synthetic rooms (tests/test_slam_georeloc.py's
-generators), rendered textures, a tiny synthetic ONNX model with XFeat's input / output names and shapes.
+numpy.rs) side by side with the Python (the old navette.slam.places, xfeat, georeloc, kept unchanged as the
+reference in tests/equivalence/legacy/navette_legacy), on SYNTHETIC data only: random descriptors and keypoints,
+projected synthetic rooms (tests/test_slam_georeloc.py's generators, loaded on the legacy classes), rendered
+textures, a tiny synthetic ONNX model with XFeat's input / output names and shapes.
 
 The Rust side is the hidden module navette._core._slam_image. The tolerances below are the measured sizes
 recorded in crates/navette-runtime/DIFFERENCES.md ("Image relocalisation"); exact where the port is exact.
@@ -17,10 +18,14 @@ import pytest
 cv2 = pytest.importorskip("cv2")
 
 from navette._core import _slam_image as R  # noqa: E402
-from navette.slam import georeloc, places, xfeat  # noqa: E402
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import test_slam_georeloc as G  # noqa: E402  (the georeloc tests' synthetic room, camera and map generators)
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "legacy"))  # navette_legacy, as_legacy
+import as_legacy  # noqa: E402
+from navette_legacy.slam import georeloc, places, xfeat  # noqa: E402
+
+# the georeloc tests' synthetic room, camera and map generators, built on the legacy classes (FloorCamera, PlaceDB)
+G = as_legacy.legacy_module(os.path.join(os.path.dirname(HERE), "test_slam_georeloc.py"), "_legacy_test_slam_georeloc")
 
 PanicException = BaseException  # a Rust panic (an unported OpenCV call) surfaces as pyo3's PanicException
 

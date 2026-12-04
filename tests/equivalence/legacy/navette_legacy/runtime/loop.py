@@ -329,7 +329,7 @@ class Goto:
 
     def map_from_nav(self):
         """map <- the navigator's frame (x, y, theta), or None before the chunk is placed."""
-        from navette.slam.metrics import compose, inverse
+        from navette_legacy.slam.metrics import compose, inverse
 
         T = self.slam.chunk.T
         if T is None:
@@ -345,7 +345,7 @@ class Goto:
     def update(self, nav, relocalising, pose=None):
         """Before a navigator step (pose: the one given to it, for unreachable()). Returns None, or the reason
         to stop."""
-        from navette.slam.metrics import compose, inverse
+        from navette_legacy.slam.metrics import compose, inverse
 
         T = self.map_from_nav()
         if T is None:
@@ -399,7 +399,7 @@ class Goto:
     def path_map(self, nav, max_points=100):
         """The navigator's current path in the map frame (list of [x, y], at most max_points, for the page), or
         None (no path or no placement)."""
-        from navette.slam.metrics import compose
+        from navette_legacy.slam.metrics import compose
 
         path, T = getattr(nav, "path", None), self.map_from_nav()
         if path is None or len(path) == 0 or T is None:
@@ -534,7 +534,7 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
         reloc_look, goto = None, None  # the current START's relocalisation turn (RelocLook) and goto (Goto)
         live = None
         if slam is not None and cfg.slam.live and odometry:  # the navigator follows the loop closures
-            from navette.runtime.slam_live import SlamLive
+            from navette_legacy.runtime.slam_live import SlamLive
 
             live = SlamLive(slam, log)
         glance, glance_pending = None, False
@@ -622,7 +622,7 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
                 # driving)
                 reloc_look = None
                 if slam is not None and (mode == "relocalise" or (mode != "teleop" and slam.needs_reloc())):
-                    from navette.runtime.slam_shadow import RelocLook
+                    from navette_legacy.runtime.slam_shadow import RelocLook
 
                     nav = reloc_look = RelocLook(nav, slam, cfg, lambda: ctrl.state == ctl.DRIVING, log,
                                                  then_stop=mode == "relocalise")

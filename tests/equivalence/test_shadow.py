@@ -1,12 +1,13 @@
-"""The SLAM shadow (python/navette/runtime/slam_shadow.py) against its Rust port (navette-runtime slam::shadow,
-bound hidden as navette._core._slam_shadow), side by side on synthetic data only: the sim_slam scenario, two
-runs on one home (the map made, relocalised in, merged), a handling, a failed look retried while driving, the
-floor-scan refinement, live corrections, the saved files.
+"""The SLAM shadow (the old python/navette/runtime/slam_shadow.py, kept as the reference in
+tests/equivalence/legacy/navette_legacy with the old navette.slam it uses) against its Rust port (navette-runtime
+slam::shadow, bound hidden as navette._core._slam_shadow), side by side on synthetic data only: the sim_slam
+scenario, two runs on one home (the map made, relocalised in, merged), a handling, a failed look retried while
+driving, the floor-scan refinement, live corrections, the saved files.
 
 Compared: statuses and log lines after every call (time-dependent numbers -- durations -- masked), the looks'
 results, the chunks' placements (T, confirmed, refinement, fixes) and keyframe frames, the published loop
 corrections, and every array of every .npz written (bit-equal), the map's meta. The image voting is replaced by
-its result on both sides (the Python test's monkeypatch of places.relocalise_views; the Rust shadow's hook), as
+its result on both sides (a monkeypatch of the legacy places.relocalise_views; the Rust shadow's hook), as
 in tests/test_slam_shadow.py. Known differences: crates/navette-runtime/DIFFERENCES.md, "SLAM shadow".
 """
 import json
@@ -20,17 +21,19 @@ import numpy as np
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # sim2d, sim_slam, test_runtime_loop
+sys.path.insert(0, str(Path(__file__).resolve().parent / "legacy"))  # navette_legacy
 
 pytest.importorskip("cv2")
 
 from sim_slam import scenario  # noqa: E402
 from test_runtime_loop import ROBOT_TOML  # noqa: E402
 
+import navette_legacy.config as lconfig  # noqa: E402
 from navette import config  # noqa: E402
 from navette._core import _slam_shadow  # noqa: E402
-from navette.runtime import slam_shadow  # noqa: E402
-from navette.slam import places  # noqa: E402
-from navette.slam.metrics import compose, inverse  # noqa: E402
+from navette_legacy.runtime import slam_shadow  # noqa: E402
+from navette_legacy.slam import places  # noqa: E402
+from navette_legacy.slam.metrics import compose, inverse  # noqa: E402
 
 _TIME = re.compile(r"\b\d+(\.\d+)? (s|ms)\b")
 
@@ -41,13 +44,14 @@ def norm(msg, root):
 
 
 class Pair:
-    """A Python and a Rust SlamShadow on the same home, each in its own directory (py/, rs/)."""
+    """A Python (legacy, with the legacy config) and a Rust SlamShadow (with navette.config) on the same home, each
+    in its own directory (py/, rs/)."""
 
     def __init__(self, tmp, run, votes=None, out=False, **kw):
         self.tmp, self.logs = tmp, {"py": [], "rs": []}
         self.sh = {}
-        for side, cls in (("py", slam_shadow.SlamShadow), ("rs", _slam_shadow.SlamShadow)):
-            cfg = config.load(ROBOT_TOML).replace("slam", enabled=True, maps_dir=str(tmp / side / "maps"))
+        for side, cls, cf in (("py", slam_shadow.SlamShadow, lconfig), ("rs", _slam_shadow.SlamShadow, config)):
+            cfg = cf.load(ROBOT_TOML).replace("slam", enabled=True, maps_dir=str(tmp / side / "maps"))
             out_dir = str(tmp / side / run) if out else None
             self.sh[side] = cls(cfg, "flat", run, log=self.logs[side].append, out_dir=out_dir, **kw)
         self.n_seen = 0

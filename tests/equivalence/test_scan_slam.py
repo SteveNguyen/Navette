@@ -1,7 +1,8 @@
 """Equivalence of the Rust port of the floor-scan SLAM (crates/navette-runtime/src/slam/{metrics, data, npz,
-frontend, reloc, mapstore, maptools}.rs) with the Python reference (python/navette/slam/{metrics, data,
-frontend, reloc, mapstore}.py, the map helpers of runtime/slam_shadow.py): both run on the same synthetic inputs
-(tests/sim_slam.py loops, several seeds) and are compared. Synthetic data only.
+frontend, reloc, mapstore, maptools}.rs) with the Python reference (the old python/navette/slam/{metrics,
+data, frontend, reloc, mapstore}.py and the map helpers of runtime/slam_shadow.py, kept as
+tests/equivalence/legacy/navette_legacy): both run on the same synthetic inputs (tests/sim_slam.py loops, several
+seeds, turned into the legacy Sequence) and are compared. Synthetic data only.
 
 The Rust side is reached through the hidden test bindings `navette._core._slam_scan`. Measured (numpy 2.5 with
 Accelerate, macOS arm64, CPython 3.12): everything is bit-exact, poses after loop closures included. The loop
@@ -22,13 +23,15 @@ import numpy as np
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # sim2d, sim_slam
+sys.path.insert(0, str(Path(__file__).resolve().parent / "legacy"))  # navette_legacy, as_legacy
 
 from sim_slam import scenario  # noqa: E402
 
-from navette.runtime import slam_shadow  # noqa: E402
-from navette.slam import mapstore, metrics, reloc  # noqa: E402
-from navette.slam.data import Sequence  # noqa: E402
-from navette.slam.frontend import SlamFrontEnd, SlamParams, Submap  # noqa: E402
+import as_legacy  # noqa: E402
+from navette_legacy.runtime import slam_shadow  # noqa: E402
+from navette_legacy.slam import mapstore, metrics, reloc  # noqa: E402
+from navette_legacy.slam.data import Sequence  # noqa: E402
+from navette_legacy.slam.frontend import SlamFrontEnd, SlamParams, Submap  # noqa: E402
 
 R = pytest.importorskip("navette._core")._slam_scan
 
@@ -39,7 +42,7 @@ ROBOT_TOML = Path(__file__).resolve().parents[2] / "robots" / "reachy_poussah.to
 
 @lru_cache(maxsize=None)
 def seq_of(seed, loops):
-    return scenario(seed=seed, loops=loops)
+    return as_legacy.sequence(scenario(seed=seed, loops=loops))
 
 
 def feed(fe, seq):
@@ -127,7 +130,7 @@ def test_plain_score_and_no_loops_are_the_same():
 
 
 def test_helpers_are_the_same():
-    from navette.slam.frontend import heading_span, odometry_sigmas
+    from navette_legacy.slam.frontend import heading_span, odometry_sigmas
 
     rng = np.random.default_rng(0)
     xy = rng.standard_normal((20000, 2)) * 10.0 ** rng.integers(-300, 300, (20000, 2))
@@ -267,8 +270,8 @@ def test_map_files_cross_load(tmp_path, seed, loops):
 def test_place_arrays_pass_through_and_compressed_maps_load(tmp_path):
     """A map with a place database (the places port's part): Rust loads it raw and saves it back; Python then
     loads the same database. A compressed map (before 2026-11-28) loads the same."""
-    from navette import config
-    from navette.slam import places
+    from navette_legacy import config
+    from navette_legacy.slam import places
 
     vocab = places.Vocabulary.load(config.load(ROBOT_TOML).slam.vocab)
     rng = np.random.default_rng(1)

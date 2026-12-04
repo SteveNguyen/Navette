@@ -122,7 +122,7 @@ def run_robot(args, stop_event, web_app=None, log=print, **adapter_kw):
     record = args.record
     slam = None
     if cfg.slam.enabled:
-        from navette.runtime.slam_shadow import SlamShadow
+        from navette_legacy.runtime.slam_shadow import SlamShadow
 
         slam = SlamShadow(cfg, args.home, os.path.basename(out_dir), log, threaded=True, out_dir=out_dir,
                           reloc_process=True)
