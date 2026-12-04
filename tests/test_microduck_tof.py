@@ -115,3 +115,18 @@ def test_an_axial_range_read_as_slant_is_short_off_axis_and_the_switch_reads_it_
     err = np.linalg.norm(p_slant - p_true, axis=1)
     assert err[off > 20].mean() > 3 * err[off < 12].mean(), "short off the axis"
     assert np.abs(p_axial - p_true).max() < 0.003
+
+
+def test_a_camera_pitched_further_down_shows_and_camera_pitch_deg_corrects_it():
+    from navette.robots.microduck.robot import camera_tilt
+
+    T_cam, T_tof, rays, mask, b, frame = world()
+    T_true = T_cam.copy()
+    T_true[:3, :3] = T_cam[:3, :3] @ camera_tilt(0.8)  # the module looks 0.8 deg further down than modelled
+    t, floor = hit(T_true[:3, 3], rays @ T_true[:3, :3].T)
+    mask = (floor & np.isfinite(t)).reshape(H, W)
+    cam_h = BODY_Z + CAM_POS[2]
+    _, pairs = check(T_cam, T_tof, rays, mask, b, frame, true_up(T_cam), cam_h)
+    assert np.median(pairs[:, 2] - pairs[:, 1]) > 0.04, "the camera puts the wall farther (~6 cm at 1 m)"
+    _, pairs = check(T_true, T_tof, rays, mask, b, frame, true_up(T_true), cam_h)
+    assert abs(np.median(pairs[:, 2] - pairs[:, 1])) < 0.03

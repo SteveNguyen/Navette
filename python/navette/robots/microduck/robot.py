@@ -61,8 +61,9 @@ def decode_mask(width, height, runs):
 class State:
     """robot.state as it arrives: the last HISTORY_S, and the duck's clock."""
 
-    def __init__(self, clock, lead_s):
+    def __init__(self, clock, lead_s, camera_pitch_deg=0.0):
         self.clock, self.lead_ns = clock, int(round(lead_s * 1e9))
+        self.tilt = camera_tilt(camera_pitch_deg)
         self.hist = collections.deque()
         self.lock = threading.Lock()
         self.arrived = None  # this process's time of the newest
@@ -97,19 +98,28 @@ class State:
         return self.arrived is None or self.clock.clock() - self.arrived > STATE_STALE_S
 
 
-def camera_pose(p):
-    """4x4 camera (OpenCV axes) in the trunk frame, from robot.state.frames.camera."""
+def camera_tilt(pitch_deg):
+    """The camera's rotation in its kinematic frame: pitch_deg > 0, it looks that much further down than the
+    kinematics say (the camera module tilted in the head, or its calibration's cy; [adapter] camera_pitch_deg)."""
+    a = math.radians(-pitch_deg)  # about the camera's x axis (right): + tilts the optical axis up (-y)
+    c, s = math.cos(a), math.sin(a)
+    return np.array([[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]])
+
+
+def camera_pose(p, tilt=None):
+    """4x4 camera (OpenCV axes) in the trunk frame, from robot.state.frames.camera (and the camera's tilt)."""
     c = p["frames"]["camera"]
     T = np.eye(4)
-    T[:3, :3] = qmat(c["quat"])
+    T[:3, :3] = qmat(c["quat"]) if tilt is None else qmat(c["quat"]) @ tilt
     T[:3, 3] = c["pos"]
     return T
 
 
-def imu_to_camera(p):
+def imu_to_camera(p, tilt=None):
     """Rotation taking the head IMU's sensor axes into the camera frame, from the kinematics of robot.state (both
-    are on the head: constant)."""
-    return qmat(p["frames"]["camera"]["quat"]).T @ qmat(p["frames"]["head_imu"]["quat"])
+    are on the head: constant), and the camera's tilt."""
+    R_cam = qmat(p["frames"]["camera"]["quat"]) if tilt is None else qmat(p["frames"]["camera"]["quat"]) @ tilt
+    return R_cam.T @ qmat(p["frames"]["head_imu"]["quat"])
 
 
 class DuckCamera:
@@ -151,7 +161,7 @@ class DuckCamera:
         if t is None or s is None:
             return None
         self.last_t_ns = p["t_ns"]
-        frame = Frame(t=t, index=self.index, T_base_cam=camera_pose(s), ms={"model": float(p.get("took_ms", 0.0))})
+        frame = Frame(t=t, index=self.index, T_base_cam=camera_pose(s, self.state.tilt), ms={"model": float(p.get("took_ms", 0.0))})
         frame._look = p  # segment() decodes it
         self.index += 1
         return frame
@@ -175,7 +185,7 @@ class DuckImu:
         t = self.clock.local(p["t_ns"])
         if s is None or t is None or not s["frames"].get("head_imu"):
             return
-        R = imu_to_camera(s)
+        R = imu_to_camera(s, self.state.tilt)
         gyro, acc = R @ np.asarray(p["gyro"], float), R @ np.asarray(p["accel"], float)
         if not (np.isfinite(gyro).all() and np.isfinite(acc).all()):
             return
@@ -390,7 +400,7 @@ def open_robot(cfg, out_dir, dry_run=False, use_base=True, log=print, record="al
     it, the head is left alone."""
     a = cfg.adapter
     clock = DuckClock()
-    state = State(clock, a["state_lead_s"])
+    state = State(clock, a["state_lead_s"], a.get("camera_pitch_deg", 0.0))
     feeds = []
     first = []
     robot_feed = Feed(a["robot_socket"], request("robot.subscribe", {"hz": None}), "robot.state", state.on_message,
@@ -434,7 +444,8 @@ def open_robot(cfg, out_dir, dry_run=False, use_base=True, log=print, record="al
         meta = {"script": "navette.robots.microduck", "intrinsics": camera.intrinsics,
                 "mask_shape": list(camera.mask_shape), "policy": p.get("policy"), "head": p.get("head"),
                 "clock_offset_s": clock.offset, "state_lead_s": a["state_lead_s"],
-                "R_cam_imu": imu_to_camera(p).tolist(), "T_base_cam": camera_pose(p).tolist()}
+                "camera_pitch_deg": a.get("camera_pitch_deg", 0.0),
+                "R_cam_imu": imu_to_camera(p, state.tilt).tolist(), "T_base_cam": camera_pose(p, state.tilt).tolist()}
         log(f"microduck: robot.state, floor ({camera.mask_shape[1]}x{camera.mask_shape[0]}) and head IMU flowing; "
             f"policy {p.get('policy')}")
         return Microduck(camera, imu, base, feeds, commands, meta, log, head)

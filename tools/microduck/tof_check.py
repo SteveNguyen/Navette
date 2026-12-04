@@ -4,13 +4,19 @@ or a box 0.5-1.5 m away, with some floor in front.
 
     ssh -N -o StreamLocalBindUnlink=yes -L /tmp/duck-robotd.sock:/run/robotd.sock \\
         -L /tmp/duck-mediad.sock:/run/mediad/media.sock -L /tmp/duck-tof.sock:/run/tofd/tof.sock microduck@<duck>
-    uv run python tools/microduck/tof_check.py robots/microduck.toml [--seconds 20] [--csv OUT.csv]
+    uv run python tools/microduck/tof_check.py robots/microduck.toml [--seconds 20] [--csv OUT.csv] [--fit]
 
 Every 2 s, and at the end:
   floor    the ToF zones on the floor: their height above it from the kinematics, the IMU's up and body_z
            (0 if the vertical chain is right; a constant offset: body_z or the mount; a slope with distance: pitch);
   obstacle the ToF zones on the wall or box: the camera's obstacle distance minus the ToF's, along the floor at the
            same bearing (0 if the reprojection is right; growing with distance: a pitch or height error).
+
+The ToF's ranges are along its axis (the chip converts them; DVT wall tests 2026-12-04, ST's answers), so
+--range axial is the default. The head IMU's up settles over the first ~10 s: those are left out (WARMUP_S).
+
+--fit: the camera pitch ([adapter] camera_pitch_deg) that brings the camera's obstacle distances onto the ToF's
+(median), for a duck facing a wall 0.8-1.5 m away (the error grows with distance: farther is more sensitive).
 """
 import argparse
 import collections
@@ -28,6 +34,8 @@ from navette.runtime.loop import camera_pose, default_up_filter, free_space
 from navette.runtime.up import LiveUp
 
 TOF_MAX_DT_S = 0.15  # a ToF frame paired with a camera frame this close in time
+WARMUP_S = 10.0  # the head IMU's up settles (~0.6 deg over the first 10 s, DVT): left out
+FIT_FRAMES = 40  # frames kept for --fit (spread over the run)
 OFF_AXIS_BINS = (0.0, 12.0, 20.0, 40.0)  # deg off the ToF's axis: centre, middle ring, outer ring and corners
 
 
@@ -68,8 +76,9 @@ def main():
     ap.add_argument("robot", help="robots/microduck.toml")
     ap.add_argument("--tof-socket", default="/tmp/duck-tof.sock")
     ap.add_argument("--seconds", type=float, default=20.0)
-    ap.add_argument("--range", choices=["slant", "axial"], default="slant",
-                    help="a zone's distance: along its beam (the duck's code) or along the sensor's axis")
+    ap.add_argument("--range", choices=["slant", "axial"], default="axial",
+                    help="a zone's distance: along the sensor's axis (the chip's) or along its beam")
+    ap.add_argument("--fit", action="store_true", help="estimate [adapter] camera_pitch_deg (face a wall)")
     ap.add_argument("--csv", help="every zone of every paired frame (keep it out of git: it is your room)")
     a = ap.parse_args()
     cfg = config.load(a.robot)
@@ -93,7 +102,10 @@ def main():
                          "cam_floor_m", "cam_h"])
     all_h, all_p, all_z, h_2s, p_2s, z_2s = [], [], [], [], [], []
     off = tof.off_axis_deg(beams)
-    t_end, t_say = time.monotonic() + a.seconds, time.monotonic() + 2.0
+    t_warm = time.monotonic() + WARMUP_S
+    t_end, t_say = t_warm + a.seconds, t_warm + 2.0
+    kept = []  # --fit: (mask, up_c, cam_h, T_cam, ToF points, valid)
+    log(f"the first {WARMUP_S:.0f} s left out: the head IMU's up settles")
     try:
         while time.monotonic() < t_end:
             frame = camera.read()
@@ -112,11 +124,17 @@ def main():
             s = state.at(tf["t_ns"])
             T_tof = tof.pose_matrix(s["frames"]["tof"], qmat)
             T_cam = tof.pose_matrix(s["frames"]["camera"], qmat)
+            T_cam[:3, :3] = T_cam[:3, :3] @ state.tilt  # [adapter] camera_pitch_deg, as the camera's frames have
             cam_h, _ = camera_pose(frame.T_base_cam, up_c, cfg.camera.body_z)
-            scan = fs.scan(camera.segment(frame), up_c, cam_h)
+            if time.monotonic() < t_warm:
+                continue
+            mask = camera.segment(frame)
+            scan = fs.scan(mask, up_c, cam_h)
             pts, ok = tof.zone_points(tf, beams, T_tof, axial=a.range == "axial")
             height, r, bearing = tof.level_from_camera(pts, T_cam, up_c, cam_h)
             hf, pairs, fz = tof.compare(scan, height, r, bearing, ok)
+            if a.fit:
+                kept.append((mask, up_c, cam_h, T_cam, pts, ok))
             h_2s.append(hf)
             p_2s.append(pairs)
             z_2s.append(fz)
@@ -143,6 +161,50 @@ def main():
         hs, ps, zs = np.concatenate(all_h), np.concatenate(all_p), np.concatenate(all_z)
         log("ALL: " + summary(hs, ps))
         print(by_off_axis(hs, zs, ps, off), flush=True)
+    if a.fit:
+        step = max(1, len(kept) // FIT_FRAMES)
+        d, med = fit_pitch(fs, kept[::step])
+        now = cfg.adapter.get("camera_pitch_deg", 0.0)
+        if d is None:
+            log(f"fit: {med}")
+        else:
+            log(f"fit: camera - ToF {med * 100:+.1f} cm with {d:+.2f} deg more pitch -> in {a.robot} [adapter]: "
+                f"camera_pitch_deg = {now + d:.2f}  (now {now:.2f}); run again to check")
+
+
+def fit_pitch(fs, kept, lo=-5.0, hi=5.0):
+    """The extra camera pitch (deg, + looks further down) that brings the median of camera - ToF to 0 over the
+    kept frames, by bisection (it falls as the pitch grows). (pitch, residual m), or (None, why)."""
+    from navette.robots.microduck.robot import camera_tilt
+
+    def median_diff(deg):
+        tilt = camera_tilt(deg)
+        diffs = []
+        for mask, up_c, cam_h, T_cam, pts, ok in kept:
+            T = T_cam.copy()
+            T[:3, :3] = T[:3, :3] @ tilt
+            up = tilt.T @ up_c  # the IMU's up in the tilted camera; the camera's height does not change
+            scan = fs.scan(mask, up, cam_h)
+            height, r, bearing = tof.level_from_camera(pts, T, up, cam_h)
+            _, pairs, _ = tof.compare(scan, height, r, bearing, ok)
+            diffs.append(pairs[:, 2] - pairs[:, 1])
+        d = np.concatenate(diffs) if diffs else np.array([])
+        return np.median(d) if len(d) else np.nan
+
+    if not kept:
+        return None, "no frame kept"
+    f_lo, f_hi = median_diff(lo), median_diff(hi)
+    if not (np.isfinite(f_lo) and np.isfinite(f_hi)) or f_lo * f_hi > 0:
+        return None, f"no pitch within {lo:+.0f}..{hi:+.0f} deg brings camera - ToF to 0 ({f_lo}, {f_hi})"
+    for _ in range(14):  # 10 deg / 2^14: under 0.001 deg
+        mid = (lo + hi) / 2
+        f_mid = median_diff(mid)
+        if f_mid * f_lo > 0:
+            lo, f_lo = mid, f_mid
+        else:
+            hi = mid
+    best = (lo + hi) / 2
+    return best, median_diff(best)
 
 
 if __name__ == "__main__":
