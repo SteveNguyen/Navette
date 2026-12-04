@@ -4,6 +4,7 @@
 //!
 //! Each function works on interleaved `cn`-channel rows; the `Gray` / `Bgr` wrappers fix `cn`.
 
+mod carotene;
 mod kleidicv;
 
 use crate::image::{Bgr, Gray};
@@ -294,8 +295,9 @@ fn area_generic(
     out
 }
 
-/// INTER_LINEAR (8-bit): the 2x2 average at exactly half size, KleidiCV's generic linear resize where it takes
-/// the call, else OpenCV's fixed-point bilinear (11-bit coefficients).
+/// INTER_LINEAR (8-bit), following the aarch64 HAL chain: the 2x2 average at exactly half size, KleidiCV's linear
+/// resize where it takes the call, else carotene's (one or four channels), else OpenCV's fixed-point bilinear
+/// (11-bit coefficients).
 pub fn linear(src: &[u8], sw: usize, sh: usize, cn: usize, dw: usize, dh: usize) -> Vec<u8> {
     check(src, sw, sh, cn, dw, dh);
     if sw == dw && sh == dh {
@@ -305,6 +307,9 @@ pub fn linear(src: &[u8], sw: usize, sh: usize, cn: usize, dw: usize, dh: usize)
         return quarter(src, sw, cn, dw, dh);
     }
     if let Some(out) = kleidicv::linear_u8(src, sw, sh, cn, dw, dh) {
+        return out;
+    }
+    if let Some(out) = carotene::linear_u8(src, sw, sh, cn, dw, dh) {
         return out;
     }
     let (_, _, fast, ix, iy) = area_fast_scale(sw, sh, dw, dh);
