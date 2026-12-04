@@ -16,3 +16,4 @@ pub mod morph;
 pub mod orb;
 pub(crate) mod ptsetreg;
 pub mod resize;
+pub mod text;

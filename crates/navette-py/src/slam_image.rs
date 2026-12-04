@@ -321,6 +321,16 @@ fn rng_raw(seed: u64, n: usize) -> Vec<u64> {
     (0..n).map(|_| g.next_u64()).collect()
 }
 
+/// np.random.default_rng(seed): uniform(lo, hi, n), standard_normal(n), then integers(0, k, n), interleaved
+/// as one stream (each call continues the generator).
+#[pyfunction]
+fn rng_mixed(seed: u64, n: usize, lo: f64, hi: f64, k: i64) -> (Vec<f64>, Vec<f64>, Vec<i64>) {
+    let mut g = rnp::Generator::new(seed as u128);
+    let u = (0..n).map(|_| g.uniform(lo, hi)).collect();
+    let z = (0..n).map(|_| g.standard_normal()).collect();
+    (u, z, g.integers(0, k, n))
+}
+
 /// np.argsort(v) (quicksort) of a float32 or float64 array.
 #[pyfunction]
 fn argsort(v: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
@@ -1058,6 +1068,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(rng_integers, m)?)?;
     m.add_function(wrap_pyfunction!(rng_choice, m)?)?;
     m.add_function(wrap_pyfunction!(rng_raw, m)?)?;
+    m.add_function(wrap_pyfunction!(rng_mixed, m)?)?;
     m.add_function(wrap_pyfunction!(argsort, m)?)?;
     m.add_function(wrap_pyfunction!(verify, m)?)?;
     m.add_function(wrap_pyfunction!(cluster_votes, m)?)?;

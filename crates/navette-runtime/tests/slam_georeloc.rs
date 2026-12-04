@@ -4,7 +4,8 @@
 
 mod image_reloc;
 
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 use image_reloc::*;
 use navette_runtime::slam::georeloc::{self, GeoParams, GeoSource, Ray};
@@ -117,15 +118,20 @@ fn no_place_when_the_map_never_saw_it() {
 
 type Room = (Vec<[f64; 3]>, Vec<navette_runtime::slam::places::XDesc>);
 
-/// Map images every 1.5 m (8 headings each), their landmarks built: once for the tests (debug builds are
-/// slow), the room's points and descriptors with it.
-fn lm_map() -> &'static (Ref, Room) {
-    static M: OnceLock<(Ref, Room)> = OnceLock::new();
-    M.get_or_init(|| {
+/// The Python test's `lm_map(pts, desc, rng)` of np.random.default_rng(seed): map images every 1.5 m (8 headings
+/// each), their landmarks built, and the generator after it (the Python tests go on drawing from it). Built once
+/// per seed (debug builds are slow); the room's points and descriptors with it.
+type LmMap = (Ref, Room, Rng);
+
+fn lm_map(seed: u64) -> &'static LmMap {
+    static M: OnceLock<Mutex<HashMap<u64, &'static LmMap>>> = OnceLock::new();
+    let mut maps = M.get_or_init(Default::default).lock().unwrap();
+    maps.entry(seed).or_insert_with(|| {
         let (pts, desc) = room(0, 3000, 1500);
-        let mut m = map_ref(&pts, &desc, &mut Rng::new(10), &grid_spots(), true);
+        let mut r = Rng::new(seed);
+        let mut m = map_ref(&pts, &desc, &mut r, &grid_spots(), true);
         georeloc::build_landmarks(&mut m, &camera(), &lm_params(), 640, None);
-        (m, (pts, desc))
+        Box::leak(Box::new((m, (pts, desc), r)))
     })
 }
 
@@ -158,7 +164,7 @@ fn percentile(v: &mut [f64], q: f64) -> f64 {
 
 #[test]
 fn landmarks_are_the_world_points() {
-    let (m, (pts, _)) = lm_map();
+    let (m, (pts, _), _) = lm_map(10);
     let mut err = Vec::new();
     for (lm, idx) in m.lms.iter().zip(&m.idx) {
         for (p, &i) in lm.as_ref().unwrap().iter().zip(idx) {
@@ -176,7 +182,7 @@ fn landmarks_are_the_world_points() {
 #[test]
 fn landmarks_only_build_the_new_images() {
     // with only=, the other images keep their landmarks and the new ones get the full build's
-    let (m0, _) = lm_map();
+    let (m0, _, _) = lm_map(10);
     let mut m = Ref {
         poses: m0.poses.clone(),
         xfs: m0.xfs.clone(),
@@ -258,8 +264,8 @@ fn with_att(views: Vec<View>) -> Vec<View> {
 
 #[test]
 fn pnp_relocalises_a_look_between_the_map_images() {
-    let mut r = Rng::new(12);
-    let (m, (pts, desc)) = lm_map();
+    let (m, (pts, desc), r) = lm_map(12);
+    let mut r = r.clone();
     let anchor = [3.7, 3.6, 0.4];
     let views = with_att(look(pts, desc, anchor, &mut r, 12));
     let cam = camera();
@@ -290,8 +296,8 @@ fn pnp_relocalises_a_look_between_the_map_images() {
 #[test]
 fn pnp_views_without_their_attitude_snap_instead() {
     // the same look as pnp_relocalises_a_look_between_the_map_images, without attitudes: the snap
-    let mut r = Rng::new(12);
-    let (m, (pts, desc)) = lm_map();
+    let (m, (pts, desc), r) = lm_map(12);
+    let mut r = r.clone();
     let anchor = [3.7, 3.6, 0.4];
     let views = with_att(look(pts, desc, anchor, &mut r, 12));
     let cam = camera();
@@ -309,8 +315,8 @@ fn pnp_views_without_their_attitude_snap_instead() {
 
 #[test]
 fn pnp_relocalises_while_driving_views_placed_by_odometry() {
-    let mut r = Rng::new(6);
-    let (m, (pts, desc)) = lm_map();
+    let (m, (pts, desc), r) = lm_map(6);
+    let mut r = r.clone();
     let anchor = [5.2, 4.1, 2.0];
     let views = with_att(drive_views(pts, desc, anchor, &mut r, 6));
     assert!(matches!(views[1].rel, Rel::Pose(_)));
