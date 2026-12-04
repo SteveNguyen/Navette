@@ -19,12 +19,9 @@ One line per behaviour that is not bit-exact, or is exact only under a stated co
 
 ## Geometry (vision-b)
 
-
 One line per difference: what, why, measured size. The measurements are on synthetic data only; the comparison
 tests print them (`uv run pytest -s tests/equivalence/test_vision_b.py`). Reference: opencv-python 5.1.0 on
 macOS arm64.
-
-## Geometry (vision-b)
 
 How the ports get bit-exact: the macOS arm64 wheel is built with clang's default `-ffp-contract=on`, so every
 `a * b + c` inside one C++ expression is a fused multiply-add. The ports write those as `mul_add`, expression by
