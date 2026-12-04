@@ -583,7 +583,12 @@ impl PlaceDB {
                         None => lms.extend(std::iter::repeat_n(f32::NAN, 3 * x.len())),
                     }
                 }
-                out.push(("place_xlms".into(), NpyArray::new(vec![nx, 3], NpyData::F32(lms))));
+                // np.vstack of the rows as they are (an image's landmarks of another length than its
+                // keypoints -- a caller's bug -- are written as Python wrote them, not refused)
+                out.push((
+                    "place_xlms".into(),
+                    NpyArray::new(vec![lms.len() / 3, 3], NpyData::F32(lms)),
+                ));
             }
         }
         if self.atts.iter().any(Option::is_some) {
@@ -655,12 +660,10 @@ impl PlaceDB {
                         .collect(),
                 });
                 if let Some(xl) = &xlms {
-                    if (xstart..xstart + xn).any(|r| xl[3 * r].is_finite()) {
-                        lm = Some(
-                            (xstart..xstart + xn)
-                                .map(|r| [xl[3 * r], xl[3 * r + 1], xl[3 * r + 2]])
-                                .collect(),
-                        );
+                    // numpy's slice xlms[xstart:xstart + xn]: short (or empty) past the array's end
+                    let rows = xstart.min(xl.len() / 3)..(xstart + xn).min(xl.len() / 3);
+                    if rows.clone().any(|r| xl[3 * r].is_finite()) {
+                        lm = Some(rows.map(|r| [xl[3 * r], xl[3 * r + 1], xl[3 * r + 2]]).collect());
                     }
                 }
                 xstart += xn;

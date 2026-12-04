@@ -10,7 +10,7 @@ use std::sync::{Arc, OnceLock};
 use image_reloc::*;
 use navette_runtime::slam::places::{
     cluster_votes, floor_relpose, orb_features, relocalise_views, train_vocabulary, verify, Desc, Entry,
-    FloorCamera, Kp, PlaceDB, PlaceParams, Rel, View, Vocabulary, Vote, VoteSource, N_FEATURES,
+    FloorCamera, Kp, PlaceDB, PlaceParams, Rel, View, Vocabulary, Vote, VoteSource, XFeatures, N_FEATURES,
 };
 use navette_runtime::slam::{compose, inverse, Pose3};
 
@@ -142,6 +142,30 @@ fn place_db_arrays_round_trip() {
     assert_eq!(db2.poses, db.poses);
     assert_eq!(db2.descs, db.descs);
     assert_eq!(db2.hists, db.hists);
+}
+
+/// Landmarks of another length than their image's XFeat keypoints (a caller's bug): written as numpy's vstack
+/// wrote them (no panic) and read back as numpy's slices read them.
+#[test]
+fn place_db_arrays_keep_mismatched_landmarks_as_python() {
+    let mut db = PlaceDB::new(vocab());
+    let xf = |n: usize| XFeatures {
+        kps: vec![[1.0, 2.0]; n],
+        descs: vec![[0i8; 64]; n],
+    };
+    for (n, lm) in [(3, vec![[1.0f32, 2.0, 0.5]]), (2, vec![[3.0, 4.0, 0.5]; 2])] {
+        let (kp, d) = feats(0);
+        let mut e = Entry::new([0.0; 3], kp, d);
+        e.xf = Some(xf(n));
+        e.lm = Some(lm);
+        db.add(e);
+    }
+    let a: std::collections::BTreeMap<_, _> = db.arrays().into_iter().collect();
+    assert_eq!(a["place_xlms"].shape, vec![3, 3]); // 1 + 2 rows, not the 5 keypoints
+    let db2 = PlaceDB::from_arrays(vocab(), &a).unwrap();
+    // image 0: rows 0..3 of 3: its row and image 1's first two (numpy's slice); image 1: rows 3..5, none
+    assert_eq!(db2.lms[0].as_ref().map(Vec::len), Some(3));
+    assert_eq!(db2.lms[1], None);
 }
 
 /// Pixels of world points (x fwd, y left, z up) in a camera at (x, y, yaw) and height h, pitched down.
