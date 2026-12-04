@@ -22,7 +22,9 @@ reachy-poussah = ["opencv-python>=4.8", "onnxruntime", "bleak", "pyserial", "fas
 
 [dependency-groups]
 # fastapi and httpx: the status page's tests (tests/test_runtime_page.py) run by default.
-dev = ["pytest", "maturin>=1.9,<2", "opencv-python>=4.8", "fastapi", "httpx"]
+dev = ["pytest", "maturin>=1.9,<2", "opencv-python>=4.8", "fastapi", "httpx",
+       # the image relocalisation's equivalence tests (tests/equivalence/test_image_reloc.py): XFeat on onnxruntime
+       "onnxruntime>=1.23.2", "onnx>=1.23.2"]
 
 [tool.maturin]
 manifest-path = "crates/navette-py/Cargo.toml"
