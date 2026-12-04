@@ -80,21 +80,21 @@ landmarks (`build_landmarks`), `planar_pnp`.
   cases before refinement (the SVD sign above).
 - **`lstsq`** (`refine_planar`) is nalgebra's SVD with numpy's rcond (eps * max(m, n) * s_max), not LAPACK's
   gelsd: refined poses agree to 1e-9.
-- **`level_points`**: `R @ v` in a different order (numpy: BLAS; here fma-free left to right): 2.6e-14
+- **`level_points`**: the rows times the levelling rotation in another order than numpy's BLAS: 2.6e-14
   relative.
 - **`floor_relpose`**: navette-vision's homography (a port of OpenCV's RANSAC + Levenberg-Marquardt) agrees
   with cv2's to 5.9e-9 in the relative pose.
 - **`relocalise_pnp`**: poses agree to 1.1e-11, no decision differed.
 - **The XFeat network** runs through onnxruntime (`ort`) where the Python uses OpenCV's dnn: outputs agree
   to 6e-8 relative; the keypoints then differ only where two scores tie to float32 noise (overlap >= 0.994
-  of the keypoints, descriptors of shared keypoints equal).
+  of the keypoints; the test asserts >= 0.98). Given the same network outputs, the post-processing is exact.
 - **Essential matrix** (`tilt_deg`, the snap's `planar_pose` tilt check): navette-vision's
   `find_essential_usac` / `recover_pose` are not ported yet (a `todo!` on `re-vision-b`). The tests that need
   them are `#[ignore]`d in `tests/slam_georeloc.rs` and skipped (or run with `tilt_max = 0`) in the
   equivalence tests; `GeoParams::tilt_max = 0` avoids the call at run time.
 
 **Platform.** numpy on x86-64 sorts with x86-simd-sort (AVX2 / AVX-512) and computes float32 `exp` with its
-own SIMD code; the ties of `argsort(kind="quicksort")` and the last bit of XFeat's softmax may then differ
+own SIMD code (AVX2 / AVX-512F); the ties of `argsort(kind="quicksort")` and the last bit of XFeat's softmax may then differ
 from this port, which reproduces numpy's scalar arm64 path. The robot (arm64, numpy on OpenBLAS) uses the
 scalar sort and libm's `expf`; its BLAS order differs from Accelerate's (see above), which only moves the
 float32 cosines by ulps.
