@@ -26,6 +26,7 @@ mod scan_matcher;
 mod slamrt;
 mod state_estimation;
 mod velocity_smoother;
+mod vision_b;
 
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -48,5 +49,9 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let slm = PyModule::new(m.py(), "_slam")?;
     slamrt::register(&slm)?;
     m.add_submodule(&slm)?;
+    // hidden: navette-vision's geometry estimators, for the equivalence tests against cv2
+    let vbm = PyModule::new(m.py(), "_vision_b")?;
+    vision_b::register(&vbm)?;
+    m.add_submodule(&vbm)?;
     Ok(())
 }
