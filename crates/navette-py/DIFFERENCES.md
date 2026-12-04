@@ -20,6 +20,7 @@ SLAM's algorithms (`slam/*`) are bound: see "The SLAM bindings".
 | `Config::as_dict` | always had `"survey"` | left out while `[survey]` is off: meta.json's config is Python's |
 | `Goto` unreachable goal | no file | writes `goto_unreachable_<n>.npz` (obst, free, forbidden, log_odds, x0, y0, res, pose, goal) as Python |
 | `Controller.page_timeout_s` | fixed at construction | `set_page_timeout_s` / `page_timeout()` (additive): Python sets the attribute on a running controller (test_poussah_base) |
+| `PlaceDB::arrays` / `from_arrays`, landmarks of another length than the image's XFeat keypoints | panicked (`NpyArray::new`) / indexed past the end | `place_xlms` is the rows as they are (numpy's vstack), read back with numpy's slice semantics |
 
 Additive API only (navd builds on this crate): `Nav::{with_grid, with_grid_mut, frontier_vec, path_vec}` (the loop
 reads the map through them, so a navigator behind a lock can lend it), `nav_loop::{grid_map, grid_map_mut,
@@ -117,7 +118,8 @@ General
 - The dataclasses (Keyframe, Sequence, SlamParams, Submap, Match, RelocParams, RelocResult, SavedMap,
   PlaceParams, PlaceResult, FloorCamera, GeoParams) are bound classes with a dataclass's surface (fields as
   attributes, positional / keyword constructor with the defaults, `__eq__` field by field with numpy arrays
-  compared exactly, `__repr__`, `__dict__`); `dataclasses.fields / replace / asdict` do not take them.
+  compared exactly, `__repr__`, `__dict__`, copy / deepcopy / pickle); `dataclasses.fields / replace / asdict`
+  do not take them.
 - A parameter argument (`p=`) takes the bound class or any object with its fields as attributes; a database
   argument takes a PlaceDB or any object with the Python's duck-typed surface (read once per call: changes the
   callbacks make to it during the call are not seen).

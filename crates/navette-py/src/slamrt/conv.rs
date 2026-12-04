@@ -291,6 +291,17 @@ macro_rules! dataclass {
                 Ok(format!("{}({})", $pyname, parts.join(", ")))
             }
 
+            /// copy / deepcopy / pickle: the class called with the fields (as a dataclass's).
+            fn __reduce__<'py>(
+                slf: &pyo3::Bound<'py, Self>,
+            ) -> pyo3::PyResult<(pyo3::Bound<'py, pyo3::types::PyType>, pyo3::Bound<'py, pyo3::types::PyTuple>)> {
+                use pyo3::IntoPyObjectExt;
+                let py = slf.py();
+                let me = slf.borrow();
+                let vals: Vec<pyo3::Bound<'py, pyo3::PyAny>> = vec![$( (&me.$f).into_bound_py_any(py)? ),*];
+                Ok((slf.get_type(), pyo3::types::PyTuple::new(py, vals)?))
+            }
+
             #[getter(__dict__)]
             fn dataclass_dict<'py>(
                 &self,

@@ -82,6 +82,13 @@ fn places_of(py: Python<'_>, o: &Bound<'_, PyAny>) -> PyResult<Option<Places>> {
 fn map_of(py: Python<'_>, m: &Bound<'_, PyAny>) -> PyResult<ms::SavedMap<Places>> {
     let submaps = submaps_of(&m.getattr("submaps")?)?;
     let poses: Vec<Pose3> = rows_any(&m.getattr("poses")?)?;
+    if poses.len() != submaps.len() {
+        return Err(err(format!(
+            "a map of {} submaps with {} poses",
+            submaps.len(),
+            poses.len()
+        )));
+    }
     let places = places_of(py, &m.getattr("places")?)?;
     let meta = json_of(&m.getattr("meta")?)?;
     let mut out = ms::SavedMap::new(submaps, poses, places, meta);
