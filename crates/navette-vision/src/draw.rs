@@ -37,12 +37,11 @@ pub fn put_text(
     thickness: i32,
     lt: LineType,
 ) {
-    let _ = (img, text, org, scale, color, thickness, lt);
-    todo!()
+    let _ = lt; // OpenCV 5 ignores the line type for text
+    crate::text::put_text(img, text, org, scale, color, thickness)
 }
 pub fn get_text_size(text: &str, scale: f64, thickness: i32) -> ((i32, i32), i32) {
-    let _ = (text, scale, thickness);
-    todo!()
+    crate::text::get_text_size(text, scale, thickness)
 }
 pub fn add_weighted_u8(a: &[u8], alpha: f64, b: &[u8], beta: f64, gamma: f64) -> Vec<u8> {
     let _ = (a, alpha, b, beta, gamma);

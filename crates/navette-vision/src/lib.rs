@@ -14,3 +14,4 @@ pub mod matcher;
 pub mod morph;
 pub mod orb;
 pub mod resize;
+pub mod text;
