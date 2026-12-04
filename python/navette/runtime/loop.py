@@ -35,7 +35,8 @@ from navette.runtime.glance import Glance
 from navette.runtime.localization import OdometryLocalization
 from navette.runtime.pitch_check import PitchCheck, zone_ahead
 from navette.runtime.stuck_check import StuckCheck, small_gray
-from navette.runtime.survey import HOLD as SURVEY_HOLD, LOOK as SURVEY_LOOK, Still, Survey, still_now
+from navette.runtime.survey import HOLD as SURVEY_HOLD, LOOK as SURVEY_LOOK, TURN as SURVEY_TURN, Still, Survey, \
+    still_now
 from navette.runtime.up import LiveUp
 
 # steps.csv columns shared by the robot run and the replay (step_row)
@@ -671,28 +672,33 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
                     if survey.failed:
                         log("survey: head not back ahead after its move back")
                         survey.failed = False
+                    while survey.notes:
+                        log(survey.notes.pop(0))
                 if g is None and sv is None and survey_pending:
                     sv = SURVEY_HOLD
-            if sv is not None:  # surveying: hold still; frames of a still base into the map only
+            if sv is not None:  # surveying: hold still (or turn); frames of a still base into the map only
                 paused += dt_frame
                 t0 = t if t0 is None else t0
-                if sv == SURVEY_LOOK:
+                sv_out = survey_hold if sv != SURVEY_TURN else NavOut(0.0, survey.w, 0.0, survey.w, "SURVEY", False)
+                if sv in (SURVEY_LOOK, SURVEY_TURN):  # the turn's frames: on the page, not in the map
                     c0 = time.perf_counter()
                     floor = camera.segment(frame)
                     c1 = time.perf_counter()
                     scan = fs.scan(floor, up_c, cam_h)
                     c2 = time.perf_counter()
-                    nav.observe(t - paused, pose, scan, cam_h)
+                    if sv == SURVEY_LOOK:
+                        nav.observe(t - paused, pose, scan, cam_h)
                     if preview is not None and t - t_preview > cfg.page.preview_s:  # the sweep on the page too
                         t_preview = t
                         status.preview = preview.jpeg(preview.view(
-                            frame.image, floor, frame.under, survey_hold, cam_h, pitch_down_deg(up_c), nav, pose,
-                            scan, "SURVEY" + (" DRY" if dry_run else ""))) or status.preview
-                    steps_w.writerow(step_row(t - t0, frame.index, pose, cam_h, pitch_down_deg(up_c), survey_hold,
+                            frame.image, floor, frame.under, sv_out, cam_h, pitch_down_deg(up_c), nav, pose,
+                            scan, "SURVEY" + (" turn" if sv == SURVEY_TURN else "") + (" DRY" if dry_run else ""))) \
+                            or status.preview
+                    steps_w.writerow(step_row(t - t0, frame.index, pose, cam_h, pitch_down_deg(up_c), sv_out,
                                               ((c1 - c0) * 1e3, (c2 - c1) * 1e3, (time.perf_counter() - c2) * 1e3))
-                                     + [ctrl.state, nav_run, "0.0000", imu.name, ""] + ms_tail + [""]
+                                     + [ctrl.state, nav_run, f"{ctrl.sent[0]:.4f}", imu.name, ""] + ms_tail + [""]
                                      + attitude_row(up_c) + [mode] + target_row(nav))
-                ctrl.set_nav(survey_hold, t, nav_run)
+                ctrl.set_nav(sv_out, t, nav_run)
                 status.nav_state = "SURVEY"
                 continue
             if g is not None:  # glancing: hold still; settled head-down frames go into the map only

@@ -154,7 +154,8 @@ class Survey:
     and nothing changes. For a robot whose camera shakes while it moves (a legged robot): its frames go into the
     map only once the base has been still for still_s; every every_m driven or every_deg turned (and at each
     START, unless teleop) it stops, maps straight ahead for settle_s, then sweeps the head to yaw_deg left and
-    right at yaw_rate_dps (if the adapter's Head has look_yaw), every frame into the map."""
+    right at yaw_rate_dps (if the adapter's Head has look_yaw), every frame into the map; then, with turn_deg,
+    turns in place that much and looks again."""
     enabled: bool
     still_s: float       # s the base must have been still (no command sent, odometry under still_v, still_w)
     still_v: float       # m/s: odometry speed that counts as still
@@ -164,9 +165,11 @@ class Survey:
     yaw_deg: float       # deg of head yaw each side (0: straight ahead only)
     yaw_rate_dps: float  # deg/s of the head sweep
     settle_s: float      # s mapped straight ahead before the sweep, and waited after the head's move back
+    turn_deg: float      # deg turned in place (left) between two looks (0: one look, no turn)
+    turn_w: float        # rad/s of that turn, at most (it slows down over its last 30 deg)
 
 
-SURVEY_OFF = Survey(False, 0.0, 0.02, 0.05, 0.0, 0.0, 0.0, 20.0, 0.0)
+SURVEY_OFF = Survey(False, 0.0, 0.02, 0.05, 0.0, 0.0, 0.0, 20.0, 0.0, 0.0, 0.5)
 SLAM_OFF = Slam(False, "~/navette/maps", "", 0.4, 380.0, 30.0, False, "votes", "", 320)
 RELOC_METHODS = ("votes", "geo")
 
@@ -214,7 +217,7 @@ _NUMBER = {"float": (int, float), "int": (int,), "str": (str,)}
 # nothing), and the page port is a port.
 _OPTIONAL = {"slam": Slam, "survey": Survey}  # tables that may be absent (then: their *_OFF default)
 _POSITIVE = {"safety": ("v_max", "decel", "step", "n_speeds"), "slam": ("look_w", "look_deg", "view_deg"),
-             "survey": ("still_v", "still_w", "yaw_rate_dps"),
+             "survey": ("still_v", "still_w", "yaw_rate_dps", "turn_w"),
              "perception": ("stale_s", "imu_max_age_s", "near_k", "near_n", "map_size_m"),
              "camera": ("body_z",), "explore": ("spin_w_min",), "teleop": ("timeout_s",),
              "controller": ("v_max", "w_max", "cmd_hz", "start_timeout_s"),

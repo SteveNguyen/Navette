@@ -10,7 +10,7 @@ import pytest
 
 from navette import config
 from navette.runtime import controller as ctl
-from navette.runtime.survey import HOLD, LOOK, Still, Survey, still_now, sweep_yaw
+from navette.runtime.survey import HOLD, LOOK, TURN, Still, Survey, still_now, sweep_yaw
 from navette.testing.fakes import FakeWorld
 from test_end_to_end import ROOM, Live, fake_config, read
 
@@ -137,7 +137,7 @@ def test_the_table_is_optional_and_checked(tmp_path):
     assert ref.survey == config.SURVEY_OFF and not ref.survey.enabled
     text = open(ref.path).read()
     table = "\n[survey]\nenabled = true\nstill_s = 1.0\nstill_v = 0.02\nstill_w = 0.05\nevery_m = 0.5\n" \
-            "every_deg = 60.0\nyaw_deg = 30.0\nyaw_rate_dps = {rate}\nsettle_s = 0.5\n"
+            "every_deg = 60.0\nyaw_deg = 30.0\nyaw_rate_dps = {rate}\nsettle_s = 0.5\nturn_deg = 0.0\nturn_w = 0.5\n"
     p = tmp_path / "r.toml"
     p.write_text(text + table.format(rate=20.0))
     assert config.load(p).survey == ON
@@ -203,3 +203,56 @@ def test_the_survey_is_off_without_the_table(tmp_path):
     r.wait(r.moving, "the first motion")
     steps = r.end()
     assert head.yaws == [] and "SURVEY" not in {s["state"] for s in steps}
+
+
+def test_a_half_turn_between_two_sweeps_looks_all_around():
+    """Sweep, turn 180 deg in place (the base's heading from the pose it is given), wait to be still, sweep."""
+    head = TurnHead()
+    s = Survey(replace(ON, turn_deg=180.0, turn_w=0.6), head)
+    s.begin(0.0)
+    t, th, still_since, log = 0.0, 0.0, 0.0, []
+    while True:
+        f = s.frame(t, t - still_since >= 1.0, (0.0, 0.0, math.remainder(th, 2 * math.pi)))
+        if f is None:
+            break
+        log.append((f, th))
+        if f == TURN:
+            assert 0.3 - 1e-9 <= s.w <= 0.6
+            th += s.w * 0.1
+            still_since = t + 0.1  # moving: still again only 1 s after the last turning frame
+        t += 0.1
+        assert t < 60, "never ends"
+    kinds = [f for f, _ in log]
+    first_turn, last_turn = kinds.index(TURN), len(kinds) - 1 - kinds[::-1].index(TURN)
+    assert LOOK in kinds[:first_turn] and LOOK in kinds[last_turn:], "a look each side of the turn"
+    assert all(k == TURN for k in kinds[first_turn:last_turn + 1])
+    assert math.degrees(th) == pytest.approx(180, abs=6), "turned by half, left"
+    looks_after = [th for f, th in log[last_turn:] if f == LOOK]
+    assert looks_after and all(abs(math.degrees(x) - 180) < 6 for x in looks_after), "the second look from there"
+    assert head.calls == ["back", "back"] and s.notes == [] and not s.active
+    assert max(head.yaws) > math.radians(25) and min(head.yaws) < -math.radians(25)
+
+
+def test_a_turn_that_does_not_happen_times_out_and_looks_from_there():
+    s = Survey(replace(ON, turn_deg=180.0, turn_w=0.6), TurnHead())
+    s.begin(0.0)
+    frames = run_survey(s, t_max=60.0)  # the pose never turns (a dry run)
+    assert TURN in [f for _, f in frames] and frames[-1][1] == LOOK
+    assert len(s.notes) == 1 and "turned 0 of 180" in s.notes[0]
+
+
+def test_explore_turns_by_half_between_its_two_sweeps(tmp_path):
+    cfg = fake_config().replace("survey", **{k: getattr(ON, k) for k in vars(ON)}).replace(
+        "survey", every_m=0.0, every_deg=0.0, still_s=0.5, turn_deg=180.0, turn_w=0.6)
+    head = TurnHead()
+    world = FakeWorld(walls=ROOM)
+    r = Live(tmp_path, world, cfg, patch=lambda robot: setattr(robot, "head", head))
+    r.start()
+    r.wait(lambda: head.calls == ["back"], "the first sweep")
+    r.wait(lambda: len(head.calls) == 2, "the second sweep", timeout_s=30.0)
+    world.advance()
+    th = math.degrees(world.theta)
+    assert abs(abs(math.remainder(th, 360)) - 180) < 15, th
+    assert world.x == pytest.approx(0, abs=0.02) and world.y == pytest.approx(0, abs=0.02), "in place"
+    steps = r.end()
+    assert {s["state"] for s in steps if s["ctrl"] == "DRIVING"} >= {"SURVEY"}
