@@ -462,7 +462,8 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTeleop>()?;
     m.add_class::<PyControllerCfg>()?;
     m.add_class::<PyPage>()?;
-    m.add_class::<PyGlance>()?;
+    // "Glance" is runtime.glance's class in this flat module
+    m.add("config_Glance", py.get_type::<PyGlance>())?;
     m.add_class::<PySlam>()?;
     m.add_class::<PyConfig>()?;
     m.add("SLAM_OFF", PySlam(rc::slam_off()))?;

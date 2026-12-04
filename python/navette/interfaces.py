@@ -17,54 +17,14 @@ Threads: the perception thread calls Camera.read / segment, Imu.read and Base.od
 button), but the controller serialises start / stop / status / command / park under one lock: a driver only
 has to make odometry() safe against the others.
 """
-import math
-from dataclasses import dataclass, field
-from typing import Callable, NamedTuple, Protocol
+from typing import Callable, Protocol
 
 import numpy as np
 
-# Base states (BaseStatus.state)
-STOPPED = "STOPPED"    # no drive session: command() is ignored
-STARTING = "STARTING"  # start() was called, the base is getting ready (a balancing base stands up)
-DRIVING = "DRIVING"    # the base applies command()
-FAULT = "FAULT"        # the base cannot drive, or should not: BaseStatus.fault says why
-
-
-class BaseError(RuntimeError):
-    """A base call failed (link down, write error): the command did not reach the base. The controller
-    answers with stop() and goes idle; the base's own dead-man stops it if stop() cannot reach it either."""
-
-
-class StartRefused(BaseError):
-    """Base.start() refused before doing anything (not ready, not calibrated...): nothing was sent, nothing
-    is to be undone. The message is shown to the user. transient: a state that passes by itself in a moment (the
-    base still settling on its rest, wheels still turning): the controller then retries for a short while
-    before refusing."""
-
-    def __init__(self, message, transient=False):
-        super().__init__(message)
-        self.transient = transient
-
-
-@dataclass
-class Frame:
-    """One camera frame, as returned by Camera.read()."""
-    t: float                 # capture time (not arrival: the adapter subtracts its camera's lag)
-    index: int               # frame number, increasing; the name of the frame in the adapter's own log
-    T_base_cam: np.ndarray   # 4x4 pose of the camera frame in the base frame at capture (fixed mount: constant)
-    image: np.ndarray | None = None  # BGR uint8 picture for the status page preview, if the adapter has one
-    under: np.ndarray | None = None  # optional second mask (mask_shape) drawn on the preview; segment() may set it
-    ms: dict = field(default_factory=dict)  # optional per-stage times of read() for the run log, e.g. head, save
-
-
-MAX_CAMERA_YAW_DEG = 10.0  # camera mounting limit (Camera): yaw of the optical axis off the base's +x
-
-
-def camera_mount(T_base_cam):
-    """(yaw of the optical axis off the base's +x, deg; horizontal distance of the camera from the base
-    frame's origin, m) of a Frame.T_base_cam: the two quantities the Camera contract limits."""
-    T = np.asarray(T_base_cam, float)
-    return math.degrees(math.atan2(T[1, 2], T[0, 2])), float(math.hypot(T[0, 3], T[1, 3]))
+# The data types and constants are the Rust runtime's (navette._core._rt, crates/navette-runtime
+# src/interfaces.rs); the Protocols below are the contract's documentation, for type checkers.
+from navette._core._rt import (DRIVING, FAULT, MAX_CAMERA_YAW_DEG, STARTING, STOPPED,  # noqa: F401
+                               BaseError, BaseStatus, Frame, Odometry, StartRefused, camera_mount)
 
 
 class Camera(Protocol):
@@ -118,25 +78,6 @@ class Imu(Protocol):
         ready; the runtime ignores non-finite samples, but cannot tell a zero from free fall). Never blocks; an empty list if nothing new. A source that stops delivering
         just returns empty lists: the runtime stops stepping when the newest sample is too old
         (perception.imu_max_age_s), and the stale-perception watchdog then halts the base."""
-
-
-class Odometry(NamedTuple):
-    """Base.odometry(): pose in the odom frame and measured velocity."""
-    t: float      # time the measurement was received
-    x: float      # m
-    y: float      # m
-    theta: float  # rad, counter-clockwise
-    v: float      # m/s, measured (not the commanded value), > 0 forward
-    w: float      # rad/s, measured, > 0 counter-clockwise
-
-
-@dataclass(frozen=True)
-class BaseStatus:
-    state: str                 # STOPPED, STARTING, DRIVING or FAULT
-    fault: str = ""            # why, when FAULT (shown to the user and kept as the halt reason)
-    low_battery: bool = False  # shown on the status page
-    notice: str = ""           # shown on the status page, any state: e.g. a base event seen outside a run
-                               # (an IMU fault), which explains a START refusal before START is pressed
 
 
 class Base(Protocol):

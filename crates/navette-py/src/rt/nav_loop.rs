@@ -16,7 +16,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyCFunction, PyDict, PyList, PyTuple};
 
 use navette_runtime::controller::Controller;
-use navette_runtime::interfaces::{Base, CameraError, Robot};
+use navette_runtime::interfaces::{Base, Camera, CameraError, Robot};
 use navette_runtime::nav_loop::{self as rl, Joystick, Nav, NavOut, RunArgs, RunError, SharedStatus};
 use navette_runtime::slam::{Pose3, Slam};
 use navette_runtime::up::{self as ru, MakeFilter};
@@ -757,13 +757,16 @@ fn default_up_filter<'py>(py: Python<'py>, g: f64) -> PyResult<Bound<'py, PyAny>
 fn free_space<'py>(py: Python<'py>, camera: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     let ctx = Ctx::default();
     let cam = PyCamera::new(camera, ctx, false)?;
-    let fs = rl::free_space(&cam).map_err(PyValueError::new_err)?;
-    let _ = fs;
-    // the Python object: built by the core binding from the same rays and shape
-    let nv = py.import("navette")?;
-    let kw = PyDict::new(py);
-    kw.set_item("rays_low", camera.getattr("rays_low")?)?;
-    nv.getattr("FreeSpace")?.call((camera.getattr("rays")?, camera.getattr("mask_shape")?), Some(&kw))
+    // the Rust checks (and their messages) first
+    rl::free_space(&cam).map_err(PyValueError::new_err)?;
+    // the Python object: built by the core binding from the same rays and shape (FreeSpace(rays, rays_low,
+    // mask_shape), as loop.py)
+    let np = py.import("numpy")?;
+    let f64s = |n: &str| -> PyResult<Bound<'py, PyAny>> { np.call_method1("asarray", (camera.getattr(n)?, "float64")) };
+    let shape = PyTuple::new(py, [cam.mask_shape().0, cam.mask_shape().1])?;
+    py.import("navette")?
+        .getattr("FreeSpace")?
+        .call1((f64s("rays")?, f64s("rays_low")?, shape))
 }
 
 #[pyfunction]
@@ -775,7 +778,7 @@ fn write_meta(py: Python<'_>, out_dir: &Bound<'_, PyAny>, meta: &Bound<'_, PyAny
 
 // ---------------------------------------------------------------------------------------------- run
 
-fn run_err(py: Python<'_>, e: RunError) -> PyErr {
+pub fn run_err(py: Python<'_>, e: RunError) -> PyErr {
     let _ = py;
     match e {
         RunError::Camera(CameraError::Eof) => pyo3::exceptions::PyEOFError::new_err(""),
@@ -1003,8 +1006,14 @@ fn run(
             })
         }) as rl::OnView
     });
+    // the shim module's IDLE_SAVE_S, read now: a test monkeypatches it
+    let idle_save_s = match py.import("navette.runtime.loop").and_then(|m| m.getattr("IDLE_SAVE_S")) {
+        Ok(v) => v.extract::<f64>()?,
+        Err(_) => rl::IDLE_SAVE_S,
+    };
     let args = RunArgs {
         behaviour,
+        idle_save_s,
         forward_v,
         dry_run,
         on_controller: Some(on_controller_cb),

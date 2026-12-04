@@ -185,8 +185,12 @@ impl PyController {
         self.inner.start_timeout_s
     }
     #[getter]
-    fn page_timeout_s(&self) -> f64 {
-        self.inner.page_timeout_s
+    fn page_timeout_s(&self, py: Python<'_>) -> f64 {
+        py.detach(|| self.inner.page_timeout())
+    }
+    #[setter]
+    fn set_page_timeout_s(&self, py: Python<'_>, s: f64) {
+        py.detach(|| self.inner.set_page_timeout_s(s))
     }
     #[getter]
     fn base(&self, py: Python<'_>) -> Py<PyAny> {

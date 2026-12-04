@@ -48,5 +48,9 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let slm = PyModule::new(m.py(), "_slam")?;
     slamrt::register(&slm)?;
     m.add_submodule(&slm)?;
+    // importable as navette._core._rt (`from navette._core._rt import ...`)
+    let modules = m.py().import("sys")?.getattr("modules")?;
+    modules.set_item("navette._core._rt", &rtm)?;
+    modules.set_item("navette._core._slam", &slm)?;
     Ok(())
 }

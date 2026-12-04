@@ -551,11 +551,13 @@ impl PyFakeCamera {
         self.inner.set_t_next(v)
     }
 
-    fn read(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+    fn read(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         self.sync_mount(py)?;
-        let inner = &mut self.inner;
+        // a handle on the same camera: read without the GIL and without holding this object (another thread
+        // may set an attribute meanwhile, as with Python's)
+        let mut inner = self.inner.clone();
         let f = py
-            .detach(|| inner.read())
+            .detach(move || inner.read())
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
         let Some(f) = f else {
             return Ok(py.None());
