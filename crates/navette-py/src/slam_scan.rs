@@ -32,7 +32,7 @@ fn err(e: String) -> PyErr {
 }
 
 /// numpy.asarray(x, float).reshape(-1, K) as rows.
-fn rows_any<const K: usize>(x: &Bound<'_, PyAny>) -> PyResult<Vec<[f64; K]>> {
+pub(crate) fn rows_any<const K: usize>(x: &Bound<'_, PyAny>) -> PyResult<Vec<[f64; K]>> {
     let np = x.py().import("numpy")?;
     let a = np
         .call_method1("asarray", (x, "float64"))?
@@ -45,14 +45,17 @@ fn rows_any<const K: usize>(x: &Bound<'_, PyAny>) -> PyResult<Vec<[f64; K]>> {
         .collect())
 }
 
-fn vec_any<T: numpy::Element + Copy>(x: &Bound<'_, PyAny>, dtype: &str) -> PyResult<Vec<T>> {
+pub(crate) fn vec_any<T: numpy::Element + Copy>(x: &Bound<'_, PyAny>, dtype: &str) -> PyResult<Vec<T>> {
     let np = x.py().import("numpy")?;
     let a = np.call_method1("asarray", (x, dtype))?.call_method0("ravel")?;
     let a: PyReadonlyArray1<T> = a.extract()?;
     Ok(a.as_array().to_vec())
 }
 
-fn rows_py<'py, const K: usize>(py: Python<'py>, r: &[[f64; K]]) -> PyResult<Bound<'py, PyArray2<f64>>> {
+pub(crate) fn rows_py<'py, const K: usize>(
+    py: Python<'py>,
+    r: &[[f64; K]],
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
     PyArray1::from_slice(py, r.as_flattened()).reshape([r.len(), K])
 }
 
@@ -84,7 +87,7 @@ pub(crate) fn scan_of(obj: &Bound<'_, PyAny>) -> PyResult<Scan> {
     })
 }
 
-fn submap_of(obj: &Bound<'_, PyAny>, k: usize) -> PyResult<Submap> {
+pub(crate) fn submap_of(obj: &Bound<'_, PyAny>, k: usize) -> PyResult<Submap> {
     Ok(Submap {
         index: opt(field(obj, "index")?)
             .map(|v| v.extract())
@@ -112,7 +115,7 @@ fn submap_of(obj: &Bound<'_, PyAny>, k: usize) -> PyResult<Submap> {
     })
 }
 
-fn submaps_of(seq: &Bound<'_, PyAny>) -> PyResult<Vec<Submap>> {
+pub(crate) fn submaps_of(seq: &Bound<'_, PyAny>) -> PyResult<Vec<Submap>> {
     seq.try_iter()?
         .enumerate()
         .map(|(k, s)| submap_of(&s?, k))

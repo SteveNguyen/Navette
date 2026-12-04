@@ -30,14 +30,14 @@ use navette_vision::image::Gray;
 // --- numpy <-> Rust
 
 /// np.ascontiguousarray(obj, dtype) -> (shape, values).
-fn arr<T: Element + Copy>(obj: &Bound<'_, PyAny>, dtype: &str) -> PyResult<(Vec<usize>, Vec<T>)> {
+pub(crate) fn arr<T: Element + Copy>(obj: &Bound<'_, PyAny>, dtype: &str) -> PyResult<(Vec<usize>, Vec<T>)> {
     let np = obj.py().import("numpy")?;
     let a = np.call_method1("ascontiguousarray", (obj, dtype))?;
     let a: PyReadonlyArrayDyn<'_, T> = a.extract()?;
     Ok((a.shape().to_vec(), a.as_slice()?.to_vec()))
 }
 
-fn rows<T: Element + Copy + Default, const K: usize>(
+pub(crate) fn rows<T: Element + Copy + Default, const K: usize>(
     obj: &Bound<'_, PyAny>,
     dtype: &str,
 ) -> PyResult<Vec<[T; K]>> {
@@ -53,7 +53,7 @@ fn rows<T: Element + Copy + Default, const K: usize>(
     Ok(v.chunks(K).map(|c| std::array::from_fn(|i| c[i])).collect())
 }
 
-fn to_py<'py, T: Element + Copy>(
+pub(crate) fn to_py<'py, T: Element + Copy>(
     py: Python<'py>,
     shape: &[usize],
     v: &[T],
@@ -61,7 +61,7 @@ fn to_py<'py, T: Element + Copy>(
     PyArray1::from_slice(py, v).reshape(shape.to_vec())
 }
 
-fn rows_py<'py, T: Element + Copy, const K: usize>(
+pub(crate) fn rows_py<'py, T: Element + Copy, const K: usize>(
     py: Python<'py>,
     r: &[[T; K]],
 ) -> PyResult<Bound<'py, PyAny>> {
@@ -72,7 +72,7 @@ fn opt<'a, 'py>(o: &'a Option<Bound<'py, PyAny>>) -> Option<&'a Bound<'py, PyAny
     o.as_ref().filter(|x| !x.is_none())
 }
 
-fn xfeatures(obj: &Bound<'_, PyAny>) -> PyResult<XFeatures> {
+pub(crate) fn xfeatures(obj: &Bound<'_, PyAny>) -> PyResult<XFeatures> {
     let t = obj
         .cast::<PyTuple>()
         .map_err(|_| PyValueError::new_err("xf: a (keypoints, descriptors) tuple"))?;
@@ -82,11 +82,11 @@ fn xfeatures(obj: &Bound<'_, PyAny>) -> PyResult<XFeatures> {
     })
 }
 
-fn xf_py<'py>(py: Python<'py>, x: &XFeatures) -> PyResult<Bound<'py, PyAny>> {
+pub(crate) fn xf_py<'py>(py: Python<'py>, x: &XFeatures) -> PyResult<Bound<'py, PyAny>> {
     Ok(PyTuple::new(py, [rows_py(py, &x.kps)?, rows_py(py, &x.descs)?])?.into_any())
 }
 
-fn rel_of(obj: &Bound<'_, PyAny>) -> PyResult<Rel> {
+pub(crate) fn rel_of(obj: &Bound<'_, PyAny>) -> PyResult<Rel> {
     if let Ok(h) = obj.extract::<f64>() {
         return Ok(Rel::Heading(h));
     }
@@ -98,7 +98,7 @@ fn rel_of(obj: &Bound<'_, PyAny>) -> PyResult<Rel> {
 }
 
 /// A view tuple (kp, desc, rel[, xf[, att]]).
-fn view_of(obj: &Bound<'_, PyAny>) -> PyResult<View> {
+pub(crate) fn view_of(obj: &Bound<'_, PyAny>) -> PyResult<View> {
     let t = obj
         .cast::<PyTuple>()
         .map_err(|_| PyValueError::new_err("a view is a tuple"))?;
@@ -133,7 +133,7 @@ fn views_of(obj: &Bound<'_, PyAny>) -> PyResult<Vec<View>> {
 }
 
 /// A places.FloorCamera (its attributes).
-fn camera_of(obj: &Bound<'_, PyAny>) -> PyResult<FloorCamera> {
+pub(crate) fn camera_of(obj: &Bound<'_, PyAny>) -> PyResult<FloorCamera> {
     let k = rows::<f64, 3>(&obj.getattr("K")?, "float64")?;
     let (_, d) = arr::<f64>(&obj.getattr("D")?, "float64")?;
     let mut c = FloorCamera::new([k[0], k[1], k[2]], d, obj.getattr("calib_width")?.extract()?);
@@ -144,7 +144,7 @@ fn camera_of(obj: &Bound<'_, PyAny>) -> PyResult<FloorCamera> {
     Ok(c)
 }
 
-fn mask_of(obj: &Option<Bound<'_, PyAny>>) -> PyResult<Option<Vec<bool>>> {
+pub(crate) fn mask_of(obj: &Option<Bound<'_, PyAny>>) -> PyResult<Option<Vec<bool>>> {
     opt(obj).map(|m| Ok(arr::<bool>(m, "bool")?.1)).transpose()
 }
 
@@ -256,7 +256,7 @@ fn words_of(obj: &Bound<'_, PyAny>) -> PyResult<Arc<Vocabulary>> {
     Ok(Arc::new(Vocabulary::new(rows::<u8, 32>(obj, "uint8")?)))
 }
 
-fn nd_py<'py>(py: Python<'py>, a: &NpyArray) -> PyResult<Bound<'py, PyAny>> {
+pub(crate) fn nd_py<'py>(py: Python<'py>, a: &NpyArray) -> PyResult<Bound<'py, PyAny>> {
     Ok(match &a.data {
         NpyData::F64(v) => to_py(py, &a.shape, v)?.into_any(),
         NpyData::F32(v) => to_py(py, &a.shape, v)?.into_any(),
@@ -272,7 +272,7 @@ fn nd_py<'py>(py: Python<'py>, a: &NpyArray) -> PyResult<Bound<'py, PyAny>> {
     })
 }
 
-fn nd_of(obj: &Bound<'_, PyAny>) -> PyResult<NpyArray> {
+pub(crate) fn nd_of(obj: &Bound<'_, PyAny>) -> PyResult<NpyArray> {
     let dt: String = obj.getattr("dtype")?.getattr("name")?.extract()?;
     let (shape, data) = match dt.as_str() {
         "float64" => {
