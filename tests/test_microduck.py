@@ -68,6 +68,8 @@ class FakeDuck:
         self.state_lead_s = 0.021
         self.moves = []
         self.heads = []  # (time, robot.head params)
+        self.tof_beams = []  # robot.model's
+        self.tof_pose = {"pos": [0.07, 0.0, 0.11], "quat": quat_of(rot_y(PITCH_DOWN))}
         self.head_yaw = 0.0  # measured: follows the last robot.head at once
         self.stop = threading.Event()
         self.servers = [self._serve(self.robot_path, self._robot_client), self._serve(self.media_path, self._media_client)]
@@ -128,7 +130,8 @@ class FakeDuck:
                     "head": [0.0, PITCH_DOWN, 0.0, 0.0], "autonomous": self.autonomous,
                     "joints": [0.0] * 7 + [self.head_yaw] + [0.0] * 7,
                     "frames": {"camera": {"pos": CAM_POS, "quat": quat_of(R_head @ CV_IN_HEAD)},
-                               "head_imu": {"pos": [0.07, 0, 0.1], "quat": quat_of(R_head @ SENSOR_IN_HEAD)}}}
+                               "head_imu": {"pos": [0.07, 0, 0.1], "quat": quat_of(R_head @ SENSOR_IN_HEAD)},
+                               "tof": self.tof_pose}}
 
     # -- robotd
     def _robot_client(self, c):
@@ -144,6 +147,9 @@ class FakeDuck:
                     self.moves.append((p["vx"], p["vyaw"]))
                     if not self.pad:
                         self.twist, self.twist_t, self.source = (p["vx"], p["vyaw"]), time.monotonic(), "navette"
+            elif m == "robot.model":
+                c.sendall((json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"tof_beams": self.tof_beams}})
+                           + "\n").encode())
             elif m == "robot.head":
                 with self.lock:
                     self.heads.append((time.monotonic(), msg["params"]))

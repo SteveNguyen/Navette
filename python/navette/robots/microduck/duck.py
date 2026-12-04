@@ -177,3 +177,25 @@ def _drain(s):
             pass
     except OSError:
         pass
+
+
+def call(path, method, params=None, timeout_s=3.0):
+    """One request on its own connection, its result (a read such as robot.model). Raises OSError, or
+    RuntimeError with the daemon's refusal."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(timeout_s)
+        s.connect(path)
+        s.sendall((json.dumps(request(method, params)) + "\n").encode())
+        buf = b""
+        while True:
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                msg = json.loads(line) if line.strip() else {}
+                if msg.get("id") == 1:
+                    if msg.get("error"):
+                        raise RuntimeError(f"{method}: {msg['error'].get('message')}")
+                    return msg.get("result")
+            chunk = s.recv(65536)
+            if not chunk:
+                raise OSError(f"{path} closed before answering {method}")
+            buf += chunk
