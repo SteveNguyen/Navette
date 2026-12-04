@@ -10,6 +10,7 @@ recorded in crates/navette-runtime/DIFFERENCES.md ("Image relocalisation"); exac
 import glob
 import math
 import os
+import platform
 import sys
 
 import numpy as np
@@ -23,6 +24,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "legacy"))  # navette_legacy, as_legacy
 import as_legacy  # noqa: E402
 from navette_legacy.slam import georeloc, places, xfeat  # noqa: E402
+from reference import REFERENCE  # noqa: E402
+
+# x86-64 numpy sorts with x86-simd-sort (ties in another order than the port's scalar introsort) and OpenCV
+# resizes with its x86 SIMD code (+-1 grey level): there, rankings are compared by their values.
+X86 = platform.machine().lower() in ("x86_64", "amd64")
 
 # the georeloc tests' synthetic room, camera and map generators, built on the legacy classes (FloorCamera, PlaceDB)
 G = as_legacy.legacy_module(os.path.join(os.path.dirname(HERE), "test_slam_georeloc.py"), "_legacy_test_slam_georeloc")
@@ -57,8 +63,12 @@ def test_uniform_and_normal_streams(seed):
     n = 400_000
     want = rng.uniform(-0.3, 0.3, n), rng.standard_normal(n), rng.integers(0, 20, n)
     got = R.rng_mixed(seed, n, -0.3, 0.3, 20)
-    for g, w in zip(got, want):
-        np.testing.assert_array_equal(np.array(g), w)
+    np.testing.assert_array_equal(np.array(got[2]), want[2])  # integers: the same draws everywhere
+    for g, w in zip(got[:2], want[:2]):
+        if REFERENCE:
+            np.testing.assert_array_equal(np.array(g), w)
+        else:  # uniform's low + (high - low) * u: fused as the reference numpy build fuses it, not as Linux's
+            np.testing.assert_allclose(np.array(g), w, rtol=1e-15, atol=1e-16)
     assert (np.abs(want[1]) > 3.6541528853610088).sum() > 50  # the tail was drawn
 
 
@@ -78,13 +88,19 @@ def test_choice_without_replacement(n, k):
 
 
 def test_argsort_quicksort_ties_as_numpy():
+    """Exact tie order: numpy's scalar introsort (arm64). x86-64 numpy sorts with x86-simd-sort, whose ties
+    come out in another order: there, the same sorted values only."""
     rng = np.random.default_rng(0)
     for n in [0, 1, 2, 5, 16, 17, 18, 40, 100, 1000, 5000]:
         for dt in (np.float32, np.float64):
             for v in (rng.integers(0, 4, n).astype(dt), rng.random(n).astype(dt), np.zeros(n, dt),
                       np.r_[rng.integers(0, 3, n // 2), np.full(n - n // 2, np.inf)].astype(dt)):
                 v = -v
-                assert R.argsort(v) == np.argsort(v).tolist(), (n, dt)
+                got, want = R.argsort(v), np.argsort(v)
+                if X86:
+                    assert sorted(got) == list(range(n)) and np.array_equal(v[got], v[want]), (n, dt)
+                else:
+                    assert got == want.tolist(), (n, dt)
 
 
 # --- places: TF-IDF retrieval, verify, votes, the map arrays
@@ -149,7 +165,10 @@ def test_tfidf_retrieval_matches():
             mask = None if q % 3 else rng.random(len(entries)) > 0.3
             want = py.retrieve(d, top, mask)
             got = rs.retrieve(d, top, mask)
-            rank_diff += got != want
+            if X86:  # equal similarities may come out in another order: the same ranked values
+                rank_diff += len(got) != len(want) or not np.array_equal(sim[list(got)], sim[list(want)])
+            else:
+                rank_diff += got != want
     assert worst <= 4, f"similarities {worst} float32 ulps from numpy's"
     assert rank_diff == 0
 
@@ -195,7 +214,11 @@ def test_query_and_relocalise_views_match():
     py, rs = both_dbs(words, entries)
     for s in range(12):
         k, d = pairs[s][1]
-        assert rs.query(k, d) == py.query(k, d)
+        got, want = rs.query(k, d), py.query(k, d)
+        if X86:  # entries with equal votes may come out in another order: the same votes, the same entries
+            assert [v for _, v in got] == [v for _, v in want] and sorted(got) == sorted(want)
+        else:
+            assert got == want
     views = [(*pairs[s][1], 0.2 * s) for s in range(12)]
     for p in ({}, {"cluster_m": 5.0, "cluster_deg": 180.0}, {"min_votes": 2, "cluster_m": 0.5}):
         want = places.relocalise_views(py, views, places.PlaceParams(**p))
@@ -363,12 +386,16 @@ def test_xfeat_network_onnxruntime_vs_opencv_dnn(tmp_path):
     rs = R.XFeat(model, dylib=ort_dylib())
     for seed in range(3):
         gray = texture(seed)
-        # the preprocessing (navette-vision's resizes): exact
+        # the preprocessing (navette-vision's resizes): exact against OpenCV's aarch64 resize; x86 OpenCV's
+        # SIMD resize rounds some pixels one grey level apart
         x_py = cv2.resize(cv2.resize(gray, (320, 180), interpolation=cv2.INTER_AREA), (320, 160),
                           interpolation=cv2.INTER_LINEAR).astype(np.float32)[None, None] / 255.0
         x_rs, W, H = R.xfeat_preprocess(gray, 320)
         assert (W, H) == (320, 160)
-        np.testing.assert_array_equal(x_rs, x_py)
+        if X86:
+            np.testing.assert_allclose(x_rs, x_py, rtol=0, atol=1.01 / 255)
+        else:
+            np.testing.assert_array_equal(x_rs, x_py)
         # the network: onnxruntime vs OpenCV's dnn (float32 convolutions, other summation orders)
         py.net.setInput(x_py)
         o_py = py.net.forward(["feats", "keypoints", "heatmap"])
@@ -458,6 +485,10 @@ def lm_maps(seed=10):
 
 @pytest.fixture(scope="module")
 def maps():
+    # the legacy build_landmarks undistorts each image's points, some of which have none: cv2 5.0's
+    # undistortPoints returns None on 0 points (5.1: an empty array) and the legacy code then fails
+    if tuple(int(x) for x in cv2.__version__.split(".")[:2]) < (5, 1):
+        pytest.skip(f"legacy georeloc needs cv2 >= 5.1 (undistortPoints of 0 points), here {cv2.__version__}")
     return lm_maps()
 
 

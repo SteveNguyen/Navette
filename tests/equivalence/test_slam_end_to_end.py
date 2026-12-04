@@ -71,6 +71,7 @@ from navette.runtime import controller as bctl  # noqa: E402
 from navette.runtime import loop as bloop  # noqa: E402
 from navette.runtime import slam_shadow as bshadow  # noqa: E402
 from navette.testing import fakes as bfakes  # noqa: E402
+from reference import POSE_TOL, same  # noqa: E402
 
 ROOT = Path(__file__).parents[2]
 ROBOT_TOML = ROOT / "robots" / "reachy_poussah.toml"
@@ -425,6 +426,8 @@ def same_npz(a, b, ra, rb):
                 assert norm_json(json.loads(str(u)), ra) == norm_json(json.loads(str(v)), rb), (a, k)
             elif u.dtype.kind == "U":
                 assert (u == v).all(), (a, k)
+            elif u.dtype.kind == "f" and POSE_TOL:  # poses after loop closures: see reference.POSE_TOL
+                assert same(u, v), (a, k, float(np.abs(u - v).max()))
             else:
                 assert u.tobytes() == v.tobytes(), (a, k)
 
@@ -441,7 +444,7 @@ def same_files(ra, rb):
             assert x is not None and y is not None and x.shape == y.shape, rel
             assert np.abs(x.astype(float) - y.astype(float)).mean() < JPEG_MEAN_DIFF, rel
         elif pa.suffix == ".json":
-            assert norm_json(json.loads(pa.read_text()), ra) == norm_json(json.loads(pb.read_text()), rb), rel
+            assert same(norm_json(json.loads(pa.read_text()), ra), norm_json(json.loads(pb.read_text()), rb)), rel
         elif pa.name not in ("steps.csv", "commands.csv"):   # compared apart (timing columns)
             assert norm_text(pa.read_text(), ra) == norm_text(pb.read_text(), rb), rel
     return sorted(fa)
@@ -463,7 +466,7 @@ def compare_run(a, b, ra, rb, where):
     assert [norm_text(s, ra) for s in a["logs"]] == [norm_text(s, rb) for s in b["logs"]], where
     assert a["statuses"] == b["statuses"], where
     for k in ("status", "frames", "k_stop", "legs", "chunks", "saved", "correction"):
-        assert a[k] == b[k], (where, k)
+        assert same(a[k], b[k]), (where, k)   # poses after loop closures: reference.POSE_TOL
     assert a["world"] == pytest.approx(b["world"], abs=1e-12), where
     assert a["steps"][0] == b["steps"][0], where
     assert steps_without_timing(a["steps"]) == steps_without_timing(b["steps"]), where

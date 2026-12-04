@@ -16,6 +16,18 @@ V = pytest.importorskip("navette._core")._vision
 if platform.machine().lower() not in ("arm64", "aarch64"):
     pytest.skip("the ports follow the aarch64 HAL chain (KleidiCV, carotene)", allow_module_level=True)
 
+# The reference is cv2 5.1. cv2 5.0 (the Reachy Mini's robot environment) has another linear resize in its
+# HAL chain (up to 3 grey levels apart) and another font for putText (Hershey strokes, not Rubik); the rest
+# (area / nearest / linear_exact resize, ORB, FAST, matchers, dilate, distance, drawing) is the same.
+CV51 = tuple(int(x) for x in cv2.__version__.split(".")[:2]) >= (5, 1)
+
+
+def assert_resized(got, want, interp, msg=""):
+    if CV51 or interp != "linear":
+        np.testing.assert_array_equal(got, want, err_msg=msg)
+    else:
+        assert np.abs(got.astype(int) - want.astype(int)).max() <= 3, msg
+
 
 def noise(rng, h, w):
     return rng.integers(0, 256, (h, w), dtype=np.uint8)
@@ -76,7 +88,7 @@ def test_resize_is_bit_exact(interp):
         dh = max(1, int(round(sh * rng.uniform(0.15, 2.5))))
         img = np.ascontiguousarray(np.dstack([image(t + k, sh, sw) for k in range(cn)]).squeeze())
         a = cv2.resize(img, (dw, dh), interpolation=INTERP[interp])
-        np.testing.assert_array_equal(V.resize_u8(img, dw, dh, interp).reshape(a.shape), a, err_msg=f"{sw}x{sh}->{dw}x{dh} cn{cn}")
+        assert_resized(V.resize_u8(img, dw, dh, interp).reshape(a.shape), a, interp, f"{sw}x{sh}->{dw}x{dh} cn{cn}")
 
 
 @pytest.mark.parametrize("size", [((180, 320), (160, 320)), ((240, 320), (120, 160)), ((360, 640), (180, 320)),
@@ -87,7 +99,7 @@ def test_resize_app_sizes(size):
         for img in (image(seed, sh, sw), colour(seed, sh, sw)):
             for interp in INTERP:
                 a = cv2.resize(img, (dw, dh), interpolation=INTERP[interp])
-                np.testing.assert_array_equal(V.resize_u8(img, dw, dh, interp).reshape(a.shape), a)
+                assert_resized(V.resize_u8(img, dw, dh, interp).reshape(a.shape), a, interp)
 
 
 def cv_orb(img, **kw):
@@ -191,6 +203,7 @@ def test_drawing_is_bit_exact():
         np.testing.assert_array_equal(V.copy_to(b, m, img), a)
 
 
+@pytest.mark.skipif(not CV51, reason=f"putText's font is cv2 5.1's (Rubik), here cv2 {cv2.__version__}")
 def test_text_is_bit_exact():
     rng = np.random.default_rng(4)
     chars = list(string.ascii_letters + string.digits + string.punctuation + "    ")

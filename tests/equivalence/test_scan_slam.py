@@ -11,6 +11,7 @@ port reproduces as measured on this platform (crates/navette-runtime/DIFFERENCES
 bits of those may differ, so the poses and scores are compared to TOL (the difference is printed: run with -s),
 everything else (segmentation, points, decisions, reasons, files, cells) exactly.
 """
+import io
 import json
 import math
 import os
@@ -35,7 +36,11 @@ from navette_legacy.slam.frontend import SlamFrontEnd, SlamParams, Submap  # noq
 
 R = pytest.importorskip("navette._core")._slam_scan
 
-TOL = 1e-9  # poses / scores after loop closures (see the module docstring); measured values are printed
+from reference import REFERENCE  # noqa: E402
+
+# poses / scores after loop closures (see the module docstring); measured values are printed. Linux numpy
+# (OpenBLAS; x86-64 and the robots' aarch64 alike) moved them by up to 4.8e-5, with the same decisions.
+TOL = 1e-9 if REFERENCE else 1e-4
 RUNS = [(0, 1), (6, 1), (2, 2), (5, 2)]  # (seed, loops around the scenario's loop)
 ROBOT_TOML = Path(__file__).resolve().parents[2] / "robots" / "reachy_poussah.toml"
 
@@ -249,7 +254,12 @@ def test_map_files_cross_load(tmp_path, seed, loops):
     rs.save_map(str(tmp_path / "rs.npz"), json.dumps(meta))
     a, b = npy_members(str(tmp_path / "py.npz")), npy_members(str(tmp_path / "rs.npz"))
     assert a.keys() == b.keys()
-    assert all(a[k] == b[k] for k in a), [k for k in a if a[k] != b[k]]
+    # the submaps' poses come out of each front end's loop closures: bit-equal only where the front ends are
+    # (the reference setup, see TOL); the rest of the file byte for byte everywhere
+    loose = set() if REFERENCE else {"sub_pose.npy"}
+    assert all(a[k] == b[k] for k in a if k not in loose), [k for k in a if k not in loose and a[k] != b[k]]
+    for k in loose:
+        assert maxdiff(np.load(io.BytesIO(a[k])), np.load(io.BytesIO(b[k]))) < TOL, k
     # Python's file in Rust, Rust's in Python
     same_map(mapstore.load(str(tmp_path / "py.npz")), R.map_load(str(tmp_path / "py.npz")))
     back = mapstore.load(str(tmp_path / "rs.npz"))
@@ -366,7 +376,10 @@ def test_map_check_and_trim_are_the_same():
     saved, new = mapstore.from_frontend(p0), mapstore.from_frontend(p1)
     check, rcheck = slam_shadow.MapCheck(saved), R.MapCheck(as_dicts(saved.submaps), saved.poses)
     assert check.empty == rcheck.empty and tuple(check.lo) == rcheck.lo and tuple(check.n) == rcheck.n
-    np.testing.assert_array_equal(check.dist, rcheck.dist)
+    if REFERENCE:
+        np.testing.assert_array_equal(check.dist, rcheck.dist)
+    else:  # the submaps' poses (TOL) and x86 OpenCV's distanceTransform: float32 noise
+        np.testing.assert_allclose(check.dist, rcheck.dist, rtol=0, atol=1e-4)
     for s, p in zip(new.submaps, new.poses):
         for off in ([0, 0, 0], [0.4, 0, 0], [0, 0, 0.3]):
             q = np.asarray(p) + off

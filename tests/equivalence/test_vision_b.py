@@ -6,12 +6,18 @@ The Rust side is the hidden module navette._core._vision_b. Each test prints wha
 bounds are the measured sizes recorded in crates/navette-vision/DIFFERENCES.md ("Geometry (vision-b)"), with a
 little room. Exact where the port is exact.
 """
+import sys
+from pathlib import Path
+
 import numpy as np
 import pytest
 
 cv2 = pytest.importorskip("cv2")
 
 from navette._core import _vision_b as vb  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "legacy"))
+from reference import REFERENCE  # noqa: E402
 
 F_PX = 500.0  # the synthetic focal length, pixels
 
@@ -136,8 +142,10 @@ def test_decompose_homography():
            max_abs_diff_K_eye=f"{dmax_eye:.3g}", max_abs_diff_K_pixels=f"{dmax_k:.3g}")
     assert count_mismatch == 0
     assert order == cases
-    assert dmax_eye == 0
-    assert dmax_k == 0
+    # bit-exact against cv2 5.1 on the reference setup; elsewhere the SVD's last bits move, amplified by a pixel
+    # K (measured: K = I 2.2e-16 on the CM4 / 1.4e-13 x86-64; pixel K 1.1e-8 / 1.1e-5)
+    assert dmax_eye <= (0.0 if REFERENCE else 1e-12)
+    assert dmax_k <= (0.0 if REFERENCE else 1e-4)
 
 
 def test_decompose_homography_pure_rotation():
@@ -184,9 +192,17 @@ def test_essential_usac_and_recover_pose():
            recoverPose_on_cv2_E=f"{rp_same}/{k}")
     assert none_mismatch == 0
     assert rp_same == k
-    assert same_mask == k
-    assert e_diffs.max() < 1e-12
-    assert r_diffs.max() < 1e-12
+    if REFERENCE:
+        assert same_mask == k
+        assert e_diffs.max() < 1e-12
+        assert r_diffs.max() < 1e-12
+    else:
+        # Linux / cv2 5.0 / x86 OpenCV: recoverPose on cv2's E is exact (above), but USAC's float noise lets
+        # another sample or local optimisation win now and then. Measured: same inliers 297/300 on the CM4
+        # (293 x86-64), R within 1e-3 in 297/300 (292), worst R 0.015 (0.023): the tilt check's R, to a degree
+        assert same_mask >= 0.95 * k
+        assert (r_diffs < 1e-3).sum() >= 0.95 * k
+        assert r_diffs.max() < 0.05
 
 
 def test_essential_too_few_points_raises_like_cv2():

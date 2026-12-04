@@ -34,6 +34,13 @@ measured. numpy on OpenBLAS (Linux, the robot) may order these operations differ
 Python's info matrices, and so the loop decisions downstream, can differ from the Rust's in the last bits.
 The Rust result does not depend on the platform.
 
+Measured on Linux (2026-12-04; numpy 2.5 on OpenBLAS, the same on x86-64 and on the Reachy Mini's CM4,
+aarch64): the same differences on both machines, so they come from Linux numpy, not from the CPU. Every
+decision, segmentation, match, log line and step is the same; poses, corrections and scores after loop
+closures are up to 4.8e-5 apart; numpy's uniform stream is 1 ulp apart where the reference build fuses
+`low + (high - low) * u`. The equivalence tests are bit-exact on the reference setup only (macOS arm64,
+opencv-python 5.1: `tests/equivalence/legacy/reference.py`) and compare within these bounds elsewhere.
+
 **Behaviour.**
 
 - Errors are `Result::Err(String)` where the Python raises (bad sequence files, map format, a scan matcher

@@ -34,6 +34,7 @@ from navette._core import _slam_shadow  # noqa: E402
 from navette_legacy.runtime import slam_shadow  # noqa: E402
 from navette_legacy.slam import places  # noqa: E402
 from navette_legacy.slam.metrics import compose, inverse  # noqa: E402
+from reference import POSE_TOL, same  # noqa: E402
 
 _TIME = re.compile(r"\b\d+(\.\d+)? (s|ms)\b")
 
@@ -82,7 +83,7 @@ class Pair:
         rs = [{k: v for k, v in d.items() if k != "loops"} for d in self.sh["rs"].chunks()]
         for d in rs:
             d["kf_frames"] = list(d["kf_frames"])
-        assert out == rs
+        assert same(out, rs)
         return out
 
     def correction(self):
@@ -93,7 +94,7 @@ class Pair:
             return None
         assert (c.chunk, c.version) == (r[0], r[1])
         assert np.array_equal(np.asarray(c.t, float), np.asarray(r[2], float))
-        assert np.array_equal(np.asarray(c.T, float).reshape(-1, 3), np.asarray(r[3], float).reshape(-1, 3))
+        assert same(np.asarray(c.T, float).reshape(-1, 3), np.asarray(r[3], float).reshape(-1, 3))
         return c
 
     def set_votes(self, f, monkeypatch):
@@ -115,6 +116,8 @@ def same_npz(a, b):
                     assert json.loads(str(u)) == json.loads(str(v)), (a, k)
                 else:
                     assert (u == v).all(), (a, k)
+            elif u.dtype.kind == "f" and POSE_TOL:  # poses after loop closures: see reference.POSE_TOL
+                assert same(u, v), (a, k, float(np.abs(u - v).max()))
             else:
                 assert u.tobytes() == v.tobytes(), (a, k)
 
