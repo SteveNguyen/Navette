@@ -28,6 +28,7 @@ from navette.runtime.loop import camera_pose, default_up_filter, free_space
 from navette.runtime.up import LiveUp
 
 TOF_MAX_DT_S = 0.15  # a ToF frame paired with a camera frame this close in time
+OFF_AXIS_BINS = (0.0, 12.0, 20.0, 40.0)  # deg off the ToF's axis: centre, middle ring, outer ring and corners
 
 
 def summary(heights, pairs):
@@ -45,6 +46,21 @@ def summary(heights, pairs):
     else:
         out.append("obstacle: no ToF zone on an obstacle the camera sees")
     return "; ".join(out)
+
+
+def by_off_axis(heights, floor_zones, pairs, off):
+    """The same, per ring of zones off the ToF's axis. A camera error is the same in every ring at a given range;
+    a ToF that reports distance along its axis rather than along each beam is short off the axis (0 at the centre,
+    ~8 % at the corners), so the numbers would grow outward."""
+    lines = []
+    for lo, hi in zip(OFF_AXIS_BINS[:-1], OFF_AXIS_BINS[1:]):
+        f = heights[(off[floor_zones] >= lo) & (off[floor_zones] < hi)] if len(heights) else heights
+        p = pairs[(off[pairs[:, 3].astype(int)] >= lo) & (off[pairs[:, 3].astype(int)] < hi)] if len(pairs) else pairs
+        fl = f"floor {np.median(f) * 100:+.1f} cm ({len(f)})" if len(f) else "floor -"
+        ob = (f"camera - ToF {np.median(p[:, 2] - p[:, 1]) * 100:+.1f} cm at ToF {np.median(p[:, 1]):.2f} m ({len(p)})"
+              if len(p) else "obstacle -")
+        lines.append(f"  {lo:2.0f}-{hi:2.0f} deg off axis: {fl}; {ob}")
+    return "\n".join(lines)
 
 
 def main():
@@ -73,7 +89,8 @@ def main():
         writer = csv.writer(f)
         writer.writerow(["t", "zone", "tof_m", "height_m", "along_floor_m", "bearing_deg", "valid", "cam_obstacle_m",
                          "cam_floor_m", "cam_h"])
-    all_h, all_p, h_2s, p_2s = [], [], [], []
+    all_h, all_p, all_z, h_2s, p_2s, z_2s = [], [], [], [], [], []
+    off = tof.off_axis_deg(beams)
     t_end, t_say = time.monotonic() + a.seconds, time.monotonic() + 2.0
     try:
         while time.monotonic() < t_end:
@@ -97,9 +114,10 @@ def main():
             scan = fs.scan(camera.segment(frame), up_c, cam_h)
             pts, ok = tof.zone_points(tf, beams, T_tof)
             height, r, bearing = tof.level_from_camera(pts, T_cam, up_c, cam_h)
-            hf, pairs = tof.compare(scan, height, r, bearing, ok)
+            hf, pairs, fz = tof.compare(scan, height, r, bearing, ok)
             h_2s.append(hf)
             p_2s.append(pairs)
+            z_2s.append(fz)
             if writer is not None:
                 d = np.asarray(tf["distance_mm"], float) * 1e-3
                 for i in range(len(d)):
@@ -112,14 +130,17 @@ def main():
                 log(f"cam_h {cam_h:.3f} m | " + summary(hs, ps))
                 all_h.append(hs)
                 all_p.append(ps)
-                h_2s, p_2s, t_say = [], [], time.monotonic() + 2.0
+                all_z.append(np.concatenate(z_2s))
+                h_2s, p_2s, z_2s, t_say = [], [], [], time.monotonic() + 2.0
     finally:
         feed.stop()
         robot.close()
         if f is not None:
             f.close()
     if all_h:
-        log("ALL: " + summary(np.concatenate(all_h), np.concatenate(all_p)))
+        hs, ps, zs = np.concatenate(all_h), np.concatenate(all_p), np.concatenate(all_z)
+        log("ALL: " + summary(hs, ps))
+        print(by_off_axis(hs, zs, ps, off), flush=True)
 
 
 if __name__ == "__main__":

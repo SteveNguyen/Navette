@@ -56,7 +56,8 @@ def check(T_cam, T_tof, rays, mask, b, frame, up_c, cam_h):
     scan = fs.scan(mask, up_c, cam_h)
     pts, ok = tof.zone_points(frame, b, T_tof)
     height, r, bearing = tof.level_from_camera(pts, T_cam, up_c, cam_h)
-    return tof.compare(scan, height, r, bearing, ok)
+    heights, pairs, _ = tof.compare(scan, height, r, bearing, ok)
+    return heights, pairs
 
 
 def true_up(T_cam):

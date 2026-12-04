@@ -60,9 +60,15 @@ def sector(bearing_deg, scan_bearings):
     return int(math.floor((bearing_deg + 180.0) / sd)) % n
 
 
+def off_axis_deg(beams):
+    """Each zone's angle off the sensor's axis (deg)."""
+    return np.degrees(np.arccos(np.clip(np.asarray(beams, float)[:, 0], -1, 1)))
+
+
 def compare(scan, height, r, bearing, ok):
-    """Floor zones' heights (m), and for obstacle zones the camera's obstacle distance in their bearing:
-    (m, 3) rows of (bearing deg, ToF distance along the floor m, camera's obstacle distance m). Zones whose
+    """Floor zones' heights (m) and their zone indices, and for obstacle zones the camera's obstacle distance in
+    their bearing: (m, 4) rows of (bearing deg, ToF distance along the floor m, camera's obstacle distance m,
+    zone index). Zones whose
     bearing the camera does not see, or sees no obstacle in, are left out of the obstacle rows.
 
     A floor zone: near the floor plane and well short of the camera's obstacle in its bearing; a zone at a wall's
@@ -74,5 +80,5 @@ def compare(scan, height, r, bearing, ok):
     for i in np.nonzero(ok & ~floor & (height >= OBSTACLE_M))[0]:
         k = sector(bearing[i], scan.bearing_deg)
         if scan.seen[k] and np.isfinite(scan.obstacle[k]):
-            pairs.append((bearing[i], r[i], scan.obstacle[k]))
-    return height[floor], np.array(pairs).reshape(-1, 3)
+            pairs.append((bearing[i], r[i], scan.obstacle[k], i))
+    return height[floor], np.array(pairs).reshape(-1, 4), np.nonzero(floor)[0]
