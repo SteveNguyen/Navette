@@ -352,3 +352,21 @@ def test_without_the_floor_model_open_says_so(duck):
             open_robot(cfg, None, log=lambda m: None)
     finally:
         r.OPEN_TIMEOUT_S = old
+
+
+def test_the_preview_draws_the_mask_without_a_picture():
+    """mediad sends masks, not pictures: the page's preview shows the mask on grey beside the map."""
+    pytest.importorskip("cv2")
+    from types import SimpleNamespace
+
+    from navette.runtime import preview
+
+    drive = np.zeros((H, W), bool)
+    drive[120:] = True
+    nav = SimpleNamespace(grid=None, frontier=np.zeros((0, 2)), path=None)
+    scan = SimpleNamespace(bearing_deg=np.array([0.0]), free=lambda: np.array([np.nan]), obstacle=np.array([np.nan]))
+    out = SimpleNamespace(state="IDLE", v=0.0, w=0.0, v_req=0.0, w_req=0.0)
+    img = preview.view(None, drive, None, out, 0.24, 10.0, nav, (0.0, 0.0, 0.0), scan, "DRY")
+    assert img.shape == (360, 1000, 3)
+    assert img[10, 600].tolist() == [preview.NO_PICTURE] * 3 and img[350, 300, 1] > img[350, 300, 0]
+    assert preview.jpeg(img)

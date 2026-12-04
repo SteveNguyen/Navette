@@ -47,9 +47,16 @@ def draw_map(nav, pose, scan, half=2.5, size=360):
     return img
 
 
+NO_PICTURE = 60  # grey of the camera half for an adapter whose frames carry no picture (Frame.image None)
+
+
 def view(bgr, drive, under, out, cam_h, pitch, nav, pose, scan, text=""):
-    """Camera 640x360 with green drivable floor and orange `under` (or None) | map 360x360 (draw_map)."""
-    cam = cv2.resize(bgr, (640, 360), interpolation=cv2.INTER_AREA)
+    """Camera 640x360 with green drivable floor and orange `under` (or None) | map 360x360 (draw_map). bgr None
+    (an adapter that has the floor mask but no picture): the mask on grey."""
+    if bgr is None:
+        cam = np.full((360, 640, 3), NO_PICTURE, np.uint8)
+    else:
+        cam = cv2.resize(bgr, (640, 360), interpolation=cv2.INTER_AREA)
     # tints with cv2 blends + masked copies: numpy fancy indexing with float maths took most of a ~65 ms
     # preview on the CM4
     m = cv2.resize(drive.astype(np.uint8), (640, 360), interpolation=cv2.INTER_NEAREST)

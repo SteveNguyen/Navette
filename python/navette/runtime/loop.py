@@ -745,7 +745,7 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
                 if slam.goal != status.goal:  # the page's goal: drawn on the picture
                     slam.set_goal(status.goal)
             preview_ms = 0.0
-            if preview is not None and frame.image is not None and t - t_preview > cfg.page.preview_s:
+            if preview is not None and t - t_preview > cfg.page.preview_s:
                 t_preview = t
                 p0 = time.perf_counter()
                 snap = ctrl.snapshot()
