@@ -7,10 +7,11 @@
 `tests/equivalence/test_runtime_equivalence.py` (synthetic inputs only).
 
 Still Python, on purpose: `runtime/page.py` (FastAPI routes), `runtime/cli.py` (argument parsing, adapter
-loading, uvicorn), `runtime/preview.py` (OpenCV drawing: called by the Rust loop for the page's picture and by
-the replay for live.mp4), and the SLAM shadow (`runtime/slam_shadow.py`, `slam_live.py`, `reloc_worker.py`,
-`slam_view.py`), which the Rust loop drives through a wrapper (`rt/wrappers.rs` `PySlam`, `PySlamLive`). The
-SLAM's algorithms (`slam/*`) are bound: see "The SLAM bindings".
+loading, uvicorn) and `runtime/preview.py` (OpenCV drawing of the page's camera | map picture: called by the
+Rust loop and by the replay for live.mp4; display only, no Rust port, its JPEG would not be byte-equal). The
+SLAM is bound: `slam/*` and the shadow (`runtime/slam_shadow.py`, `slam_live.py`, `reloc_worker.py`,
+`slam_view.py`) re-export `navette._core._slam`, see "The SLAM bindings". `runtime.loop._gray` is
+`navette._core._rt._gray` (the Rust loop's `bgr_to_gray`, cv2's BGR2GRAY).
 
 ## Fixes in navette-runtime (Python is the reference)
 
@@ -21,11 +22,14 @@ SLAM's algorithms (`slam/*`) are bound: see "The SLAM bindings".
 | `Goto` unreachable goal | no file | writes `goto_unreachable_<n>.npz` (obst, free, forbidden, log_odds, x0, y0, res, pose, goal) as Python |
 | `Controller.page_timeout_s` | fixed at construction | `set_page_timeout_s` / `page_timeout()` (additive): Python sets the attribute on a running controller (test_poussah_base) |
 | `PlaceDB::arrays` / `from_arrays`, landmarks of another length than the image's XFeat keypoints | panicked (`NpyArray::new`) / indexed past the end | `place_xlms` is the rows as they are (numpy's vstack), read back with numpy's slice semantics |
+| `slam::live::Live::poll` | read the map with `nav.grid()`: a navigator lending its map through `with_grid` (a Python navigator in the bound loop) was never rebuilt after a loop closure, only its pose moved | `grid_map` / `grid_map_mut`: the map is rebuilt as Python's `SlamLive.poll` |
 
 Additive API only (navd builds on this crate): `Nav::{with_grid, with_grid_mut, frontier_vec, path_vec}` (the loop
 reads the map through them, so a navigator behind a lock can lend it), `nav_loop::{grid_map, grid_map_mut,
 run_modes_with}`, `RunArgs::{on_view, keyframes_shared, goto_without_slam}` (default true: the Rust behaviour),
-`replay::replay_with` (a per-step hook), `Controller::{set_page_timeout_s, page_timeout}`, accessors on the
+`replay::replay_with` (a per-step hook), `slam::shadow::{Chunk::as_map_with, Chunk::places_with,
+ShadowCore::placement_with, SlamShadow::clear_relocalising}`, `slam::live::Live::{job_serial, rebuild_running}`,
+`slam::view::SlamView::px` made public, `Controller::{set_page_timeout_s, page_timeout}`, accessors on the
 fakes (`FakeBase::{refuse, low_battery, session, t_start, fault_text}` and setters, `FakeCamera::{set_rays,
 index, t_next}` and setters).
 
@@ -87,23 +91,16 @@ New
 - `navette._core._rt.Runtime` (spawn / control / poll / snapshot / shutdown): the Rust embedding API
   (`navette_runtime::runtime`), no Python counterpart.
 
-## Plugging in the Rust SLAM (for the integrator)
+## The SLAM in the bound loop
 
-Today the loop's `slam` argument is the Python `SlamShadow`, wrapped as a Rust `Slam` by `rt/wrappers.rs`
-`PySlam` (its `make_live` wraps the Python `SlamLive` as `PySlamLive`; the goto mode's `Goto` makes a `PySlam`
-per call in `rt/nav_loop.rs` `PyGoto::slam`). `navette_runtime::slam::shadow` is still a stub. Once it
-implements `Slam` (and `SlamLive` through `make_live`):
-
-1. Bind it in `crates/navette-py/src/slamrt/` (`navette._core._slam`), e.g. a `SlamShadow` pyclass owning
-   `Option<Box<dyn Slam>>` (taken once by a run).
-2. In `rt/nav_loop.rs` `run`, where `slam_shared` is built: if `slam` casts to that pyclass, take its Rust
-   `Slam` and pass it as `RunArgs.slam` (`Arc<Mutex<Box<dyn Slam>>>`) instead of `PySlam::new(...)`. The loop
-   then hands it the grey picture itself (`Slam::step`'s `gray`, from `Frame.image`), and `make_live` gives
-   the Rust live SLAM: nothing else changes.
-3. Same for `PyGoto` (`Goto(goal, slam, log)`), or construct the goto from Rust only.
-4. Point `runtime/slam_shadow.py` / `slam_live.py` at the binding (they are left Python here), keep the
-   `goto_without_slam: false` of the binding's `RunArgs` (Python offers goto only with a SLAM), and run
-   tests/test_slam_*.py and tests/equivalence.
+`loop.run(..., slam=...)` and `Goto(goal, slam, log)` (`rt/nav_loop.rs`, `slamrt/shadow.rs` `slam_of`): a bound
+`SlamShadow` is passed to the Rust loop as its own `Slam` (`ShadowSlam`, over the shadow shared with Python as
+`Arc<RwLock<..>>`: the loop steps it while Python reads it); the loop hands it the grey picture and its
+`make_live` gives the Rust `Live`. Any other object (a duck-typed slam: tests' SimpleNamespace, fake shadows) is
+wrapped as before by `rt/wrappers.rs` `PySlam`, which now passes the loop's grey picture (Python's `_gray` is
+gone) and whose `make_live` builds the bound `SlamLive` over the Python shadow (`slamrt/live.rs` `SyncedLive`:
+`correction` and `len(chunks)` read before each start / poll). `PySlamLive` (the wrapper of the Python
+`SlamLive`) is removed. `goto_without_slam` stays false (Python offers goto only with a SLAM).
 
 ## The SLAM bindings
 
@@ -112,7 +109,8 @@ implements `Slam` (and `SlamLive` through `make_live`):
 `navette_runtime::slam`). Still Python: the CLIs `places.main` (globbing, image reading with OpenCV; the
 training itself is `train_from_images`), `xfeat.main` and `extract.main` (argument parsing, file I/O,
 orchestration over the bindings); `slam/run.py`, `shadow_replay.py`, `reloc_eval.py` (unchanged, they use the
-bindings).
+bindings). `runtime/{slam_shadow,slam_live,reloc_worker,slam_view}.py` re-export the shadow's bindings
+(`slamrt/{shadow,live,reloc_worker,view}.rs`, over `navette_runtime::slam::{shadow,live,reloc_worker,view}`).
 
 General
 - The dataclasses (Keyframe, Sequence, SlamParams, Submap, Match, RelocParams, RelocResult, SavedMap,
@@ -170,8 +168,53 @@ Georeloc
 Extract
 - `extract(robot, cfg, run_dir, make_up_filter=None, log=None)`: None is `default_up_filter` / `print`.
 
+Shadow (`runtime.slam_shadow`)
+- `SlamShadow(cfg, home, run="", log=print, threaded=False, out_dir=None, reloc_process=False,
+  reloc_worker=None)`: `reloc_worker` (new) is a factory called as `RelocWorker(map_path, vocab_path,
+  calib_path, log)` giving an object with `relocalise(views, extras, use_geo)` and `close()` (tests: what they
+  patched `reloc_worker.RelocWorker` for).
+- `chunks` / `chunk` are proxies on the shadow's chunks (read and write through: `fe`, `db`, `T`, `fixes`,
+  `kf_frames.append`, ...), a new object each access (`==` and `hash` by chunk). `refine` can only be set to None.
+  `saved.places` writes through to the shadow's saved map.
+- Test hooks replace patching module functions and private methods (patching does not reach the Rust):
+  `set_votes(f(db, views, p, camera=...))`, `set_geo(f(db, views, camera))`, `set_build_landmarks(f(db, camera,
+  ...))` (db: a PlaceDB copy whose `lms` are written back), `set_refine_agree(f)`, `set_refine(f(c, f,
+  look_subs, driven_subs))` (c: a dict {id, T, frames, confirmed}, not the chunk), `set_locate(f(look))`,
+  `set_trim(bool)` (the module's `TRIM`). An exception in the build_landmarks or refine hook, or in a
+  `reloc_worker` factory or its `close`, is reported through `sys.unraisablehook` (none built / no worker),
+  not raised in the step.
+- `xfeat` / `reloc` read the Python object set on them, True for the shadow's own (Rust) one, or None. The
+  `xfeat` setter takes any object with `features(gray)`; `camera` must be a FloorCamera (or None).
+- `correction` returns a new Correction object each read: `sh.correction = C; sh.correction is C` is False
+  (same values). With a duck-typed shadow, `SlamLive.held` keeps the Python object's identity.
+- `Chunk.as_map(T=None, corrections=None)`: `corrections` (new) places the chunk with given per-frame
+  corrections (the test patched `c.fe.corrections`).
+- `RelocLook.step` with `scan=None` gives the navigator an empty scan.
+
+Live (`runtime.slam_live`)
+- `SlamLive.job` is None or `{"thread": t}`: `t.join(timeout)` waits for the rebuild (10 s at most, the timeout
+  is not used), `t.is_alive()`; the same object while the same rebuild runs.
+- `poll(nav)` rebuilds a map lent through `with_grid` too (a fix: see the table above).
+
+Relocalisation worker (`runtime.reloc_worker`)
+- The worker is a thread (navette-runtime's DIFFERENCES.md): no `proc`; `has_proc()`, `alive()`, `nice()` (its
+  priority once set) and, for tests, `kill_for_test()` (the thread ends, as a killed process) and
+  `stall_for_test(s)` (it stops answering for s, as SIGSTOP).
+
+View (`runtime.slam_view`)
+- `SlamView.frame()` is a method returning a dict {x_max, y_max, k, top} or None; `_px(pts)` returns
+  (col, row, inside) arrays. The colour constants are tuples.
+
 Test changes
 - `test_slam_places.py::test_extend_moves_entries_and_keeps_histograms`: `a is b` on the histograms ->
   `np.array_equal` (column items are new arrays).
 - `test_slam_georeloc.py::test_landmarks_match_each_pair_once_and_only_build_the_new_images`: the patched
   `mutual_matches` call counter -> `georeloc.landmark_pairs` (same assertions on the pairs).
+- `test_slam_shadow.py`: the monkeypatches of `places.relocalise_views` (9 tests), `slam_shadow.TRIM`,
+  `slam_shadow.refine_agree`, `georeloc.build_landmarks`, `georeloc.relocalise_geo` (2 tests),
+  `reloc_worker.RelocWorker`, `SlamShadow._refine` and `b._locate = f` -> the shadow's hooks / `reloc_worker=`
+  keyword (patching does not reach the Rust); `a.camera = object()` -> a FloorCamera (the shadow holds a
+  FloorCamera); `c.fe.corrections = lambda: corr` -> `c.as_map(..., corrections=corr)`.
+- `test_reloc_worker.py`: `w.proc.kill(); w.proc.join(5)` -> `w.kill_for_test()`; SIGSTOP of `w.proc.pid` ->
+  `w.stall_for_test(3.0)`; `w.proc is None` -> `not w.has_proc()`; `os.getpriority(.., w.proc.pid)` ->
+  `w.nice()` (the worker is a thread, not a process).
