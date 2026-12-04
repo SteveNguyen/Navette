@@ -16,6 +16,8 @@ ort = { version = "=2.0.0-rc.11", default-features = false, features = ["load-dy
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }  # float_roundtrip: maps' JSON meta reads back exact
 toml = { version = "0.8", features = ["preserve_order"] }
+# reloc_worker: the relocalisation thread at the lowest priority (setpriority on its own thread)
+libc = "0.2"
 
 [features]
 default = ["xfeat"]
