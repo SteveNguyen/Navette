@@ -14,14 +14,15 @@ use serde_json::Value;
 
 use crate::config::Config;
 use crate::controller::Log;
-use crate::interfaces::{CameraError, Odometry, Robot};
+use crate::interfaces::{CameraError, Frame, Odometry, Robot};
 use crate::localization::OdometryLocalization;
 use crate::nav_loop::{
     attitude_row, camera_pose, csv_row, ff, finite_odometry, free_space, nav_behaviour, pitch_down_deg,
-    step_row, usable_camera_pose, BaseMotion, Nav, RunError, ATT_COLS, STEP_COLS,
+    step_row, usable_camera_pose, BaseMotion, Nav, NavOut, RunError, ATT_COLS, STEP_COLS,
 };
 use crate::numpy::median;
 use crate::up::{LiveUp, MakeFilter};
+use navette_core::scan::Scan;
 
 /// One step of a robot run's steps.csv: (navigator run id, v_prev the robot passed, state, (v_req, w_req),
 /// mode or None).
@@ -178,8 +179,35 @@ pub fn percentile(values: &[f64], q: f64) -> f64 {
     }
 }
 
+/// Called after each replayed step with (frame, floor, out, cam_h, pitch, nav, pose, scan): Python's
+/// live.mp4 frame (the Python bindings render it).
+pub type ReplayStep<'a> = dyn FnMut(&Frame, &[bool], &NavOut, f64, f64, &dyn Nav, [f64; 3], &Scan) + 'a;
+
 /// The replay (Python `replay`). Returns the steps.csv rows written.
 pub fn replay(
+    robot: &mut Robot,
+    cfg: &Config,
+    run_dir: &Path,
+    out_dir: &Path,
+    make_navigator: ReplayNavigator,
+    make_up_filter: MakeFilter,
+    log: &Log,
+) -> Result<Vec<Vec<String>>, RunError> {
+    replay_with(
+        robot,
+        cfg,
+        run_dir,
+        out_dir,
+        make_navigator,
+        make_up_filter,
+        log,
+        None,
+    )
+}
+
+/// [`replay`], `on_step` called after each step (see [`ReplayStep`]).
+#[allow(clippy::too_many_arguments)]
+pub fn replay_with(
     robot: &mut Robot,
     cfg: &Config,
     run_dir: &Path,
@@ -187,6 +215,7 @@ pub fn replay(
     mut make_navigator: ReplayNavigator,
     make_up_filter: MakeFilter,
     log: &Log,
+    mut on_step: Option<&mut ReplayStep<'_>>,
 ) -> Result<Vec<Vec<String>>, RunError> {
     let (args, follow) = (run_args(run_dir)?, robot_steps(run_dir)?);
     std::fs::create_dir_all(out_dir)?;
@@ -287,6 +316,9 @@ pub fn replay(
         );
         row.extend(attitude_row(&up_c));
         rows.push(row);
+        if let Some(f) = on_step.as_mut() {
+            f(&frame, &floor, &out, cam_h, pitch, nav.as_ref(), pose, &scan);
+        }
     }
     let mut text = csv_row(&STEP_COLS.iter().chain(ATT_COLS.iter()).collect::<Vec<_>>());
     for r in &rows {
