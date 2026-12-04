@@ -350,9 +350,7 @@ def test_xfeat_network_onnxruntime_vs_opencv_dnn(tmp_path):
                           interpolation=cv2.INTER_LINEAR).astype(np.float32)[None, None] / 255.0
         x_rs, W, H = R.xfeat_preprocess(gray, 320)
         assert (W, H) == (320, 160)
-        # navette-vision's INTER_LINEAR resize: 1 grey level off on ~9 % of the pixels of this 180 -> 160 rows
-        # resize (DIFFERENCES.md); the network below runs on Python's input for both
-        assert np.abs(x_rs - x_py).max() <= 1.0001 / 255 and np.mean(x_rs != x_py) < 0.15
+        np.testing.assert_array_equal(x_rs, x_py)
         # the network: onnxruntime vs OpenCV's dnn (float32 convolutions, other summation orders)
         py.net.setInput(x_py)
         o_py = py.net.forward(["feats", "keypoints", "heatmap"])

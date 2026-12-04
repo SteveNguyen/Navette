@@ -46,3 +46,64 @@ The Rust result does not depend on the platform.
   `vocab_k` mismatch.
 - `MapCheck::consistent_part` takes the map by value and returns it when nothing disagrees (Python returns
   the same object).
+
+## Image relocalisation (`src/slam/{places,xfeat,georeloc}.rs`)
+
+Ports of `navette/slam/{places,xfeat,georeloc}.py`. `tests/equivalence/test_image_reloc.py` runs both on
+synthetic data (random BRIEF / XFeat descriptors, a synthetic textured room seen by a pinhole camera, a tiny
+synthetic ONNX network) and compares them; the sizes below were measured there (macOS arm64, numpy 2.x on
+Accelerate, CPython 3.12).
+
+**Exact (bit-equal):** numpy's random streams (`numpy::Pcg64`, `SeedSequence`, `Generator::integers`,
+`choice_without_replacement`: Floyd's set and the tail shuffle), `argsort` (numpy's introsort, cutoff 15,
+median of 3, heapsort fallback; the stable sort), `verify`, `cluster_votes`, `query` / `relocalise_views`
+decisions, the map arrays (names, dtypes, order: the map file is numpy's bytes) both ways and moved by
+`extend` (float32 arithmetic, NEP 50), XFeat's `preprocess` (navette-vision's INTER_AREA then INTER_LINEAR),
+`keypoints`, `sample`, `quantise`, `mutual_matches` (the int8 dot products are integers in float32), the
+landmarks (`build_landmarks`), `planar_pnp`.
+
+**Not bit-equal, and why:**
+
+- **BLAS reductions.** numpy hands 1-D norms, `A @ v` and `A @ B` of float32 to BLAS (Accelerate), whose
+  blocking is not reproducible. `PlaceDB::similarities` (the TF-IDF cosines) sums them in float64 and rounds:
+  at most 3-4 float32 ulps from numpy's; the rankings and decisions were identical in every test. Row norms
+  and `sum(axis=1)` (numpy's own pairwise sums) are exact.
+- **SVD sign.** `planar_pose`'s null vector (`np.linalg.svd(A)[2][-1]`) is nalgebra's SVD here; the sign of a
+  singular vector is arbitrary and LAPACK's is not predictable from A (measured: ~50 % positive by any rule
+  for 4+ rows). Everything downstream fixes the sign (the depth vote) except when that vote ties: then the
+  Python's bearing follows LAPACK's sign and the two differ by pi. Measured in 1 of 20 random synthetic
+  pairs (15 / 15 votes). Samples of 3 points (rank deficient) are padded to 4 x 4 for nalgebra, which
+  returns only min(m, n) right vectors (LAPACK returns all n).
+- **RANSAC ties.** `planar_ransac` draws the same hypotheses (same numpy stream), but two hypotheses with the
+  same inlier count can be ordered differently by their float noise: the winning sample can differ (a
+  0.037 rad apart before refinement), the refined pose then agrees to 4e-9. phi flips by pi in 6 of 20
+  cases before refinement (the SVD sign above).
+- **`lstsq`** (`refine_planar`) is nalgebra's SVD with numpy's rcond (eps * max(m, n) * s_max), not LAPACK's
+  gelsd: refined poses agree to 1e-9.
+- **`level_points`**: `R @ v` in a different order (numpy: BLAS; here fma-free left to right): 2.6e-14
+  relative.
+- **`floor_relpose`**: navette-vision's homography (a port of OpenCV's RANSAC + Levenberg-Marquardt) agrees
+  with cv2's to 5.9e-9 in the relative pose.
+- **`relocalise_pnp`**: poses agree to 1.1e-11, no decision differed.
+- **The XFeat network** runs through onnxruntime (`ort`) where the Python uses OpenCV's dnn: outputs agree
+  to 6e-8 relative; the keypoints then differ only where two scores tie to float32 noise (overlap >= 0.994
+  of the keypoints, descriptors of shared keypoints equal).
+- **Essential matrix** (`tilt_deg`, the snap's `planar_pose` tilt check): navette-vision's
+  `find_essential_usac` / `recover_pose` are not ported yet (a `todo!` on `re-vision-b`). The tests that need
+  them are `#[ignore]`d in `tests/slam_georeloc.rs` and skipped (or run with `tilt_max = 0`) in the
+  equivalence tests; `GeoParams::tilt_max = 0` avoids the call at run time.
+
+**Platform.** numpy on x86-64 sorts with x86-simd-sort (AVX2 / AVX-512) and computes float32 `exp` with its
+own SIMD code; the ties of `argsort(kind="quicksort")` and the last bit of XFeat's softmax may then differ
+from this port, which reproduces numpy's scalar arm64 path. The robot (arm64, numpy on OpenBLAS) uses the
+scalar sort and libm's `expf`; its BLAS order differs from Accelerate's (see above), which only moves the
+float32 cosines by ulps.
+
+**Behaviour.**
+
+- `PlaceDB::arrays` returns a `Vec` in places.py's dict order; `from_arrays` takes any map of arrays
+  (`mapstore::RawPlaces::arrays`). PlaceDB implements `mapstore::MapPlaces` and `PlaceEdit`.
+- `xfeat::add_to_map` takes the feature extractor as a `FeatureExtractor` (the XFeat network or a fake);
+  errors are `Result::Err(String)` where the Python raises.
+- The ORT library is loaded at run time (`ort` load-dynamic): `xfeat::init_onnxruntime(path)` /
+  `XFeat::with_dylib`, else `ORT_DYLIB_PATH`, else the system's `libonnxruntime`.
