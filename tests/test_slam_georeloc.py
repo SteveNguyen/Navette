@@ -352,30 +352,24 @@ def test_landmarks_are_the_world_points():
     assert len(err) > 20 * len(ref.lms) and np.median(err) < 0.03 and np.percentile(err, 95) < 0.15
 
 
-def test_landmarks_match_each_pair_once_and_only_build_the_new_images(monkeypatch):
+def test_landmarks_match_each_pair_once_and_only_build_the_new_images():
     """Each image pair is matched once; with only=, the other images keep their landmarks (a save builds the
     run's new images, not the saved map's again: 171 s on robot 1 during a run) and the new ones get theirs,
     partners among all the images."""
     pts, desc = room()
     ref = lm_map(pts, desc, np.random.default_rng(10))
-    calls = []
-    orig = georeloc.mutual_matches
-
-    def counted(d1, d2, min_cos):
-        calls.append((id(d1), id(d2)))
-        return orig(d1, d2, min_cos)
-
-    monkeypatch.setattr(georeloc, "mutual_matches", counted)
+    # the pairs the build matches (the Rust build's matcher cannot be patched: landmark_pairs lists them)
     p = georeloc.GeoParams(lm_max_b=2.2)
+    calls = georeloc.landmark_pairs(ref, p)
     georeloc.build_landmarks(ref, CAM, p)
-    assert len(calls) == len({tuple(sorted(c)) for c in calls})   # no pair twice
+    assert calls and all(i < j for i, j in calls) and len(calls) == len(set(calls))   # no pair twice
     full = [lm.copy() for lm in ref.lms]
     n = len(ref.lms)
     new = range(n - 3, n)
     for i in new:
         ref.lms[i] = None
-    calls.clear()
     old_lms = [ref.lms[i] for i in range(n - 3)]
+    calls = georeloc.landmark_pairs(ref, p, only=new)
     georeloc.build_landmarks(ref, CAM, p, only=new)
     assert all(ref.lms[i] is old_lms[i] for i in range(n - 3))     # untouched
     assert len(calls) < 3 * p.lm_partners + 1                      # only the new images' pairs

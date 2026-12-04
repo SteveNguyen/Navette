@@ -276,5 +276,5 @@ def test_extend_moves_entries_and_keeps_histograms(db, vocab):
     d2.extend(db, (1.0, 2.0, math.pi / 2))
     x, y, h = db.poses[1]   # (1, 0, 30 deg)
     assert np.allclose(d2.poses[1], (1.0 - y, 2.0 + x, h + math.pi / 2))
-    assert all(a is b for a, b in zip(d2.hists, db.hists))
+    assert all(np.array_equal(a, b) for a, b in zip(d2.hists, db.hists))
 
