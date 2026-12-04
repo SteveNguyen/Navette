@@ -8,8 +8,9 @@
 
 Still Python, on purpose: `runtime/page.py` (FastAPI routes), `runtime/cli.py` (argument parsing, adapter
 loading, uvicorn), `runtime/preview.py` (OpenCV drawing: called by the Rust loop for the page's picture and by
-the replay for live.mp4), and the SLAM (`slam/*`, `runtime/slam_shadow.py`, `slam_live.py`, `reloc_worker.py`,
-`slam_view.py`), which the Rust loop drives through a wrapper (`rt/wrappers.rs` `PySlam`, `PySlamLive`).
+the replay for live.mp4), and the SLAM shadow (`runtime/slam_shadow.py`, `slam_live.py`, `reloc_worker.py`,
+`slam_view.py`), which the Rust loop drives through a wrapper (`rt/wrappers.rs` `PySlam`, `PySlamLive`). The
+SLAM's algorithms (`slam/*`) are bound: see "The SLAM bindings".
 
 ## Fixes in navette-runtime (Python is the reference)
 
@@ -102,3 +103,73 @@ implements `Slam` (and `SlamLive` through `make_live`):
 4. Point `runtime/slam_shadow.py` / `slam_live.py` at the binding (they are left Python here), keep the
    `goto_without_slam: false` of the binding's `RunArgs` (Python offers goto only with a SLAM), and run
    tests/test_slam_*.py and tests/equivalence.
+
+## The SLAM bindings
+
+`python/navette/slam/{data,metrics,frontend,mapstore,reloc,places,xfeat,georeloc,extract}.py` re-export
+`navette._core._slam` (`crates/navette-py/src/slamrt/`, one file per module, over
+`navette_runtime::slam`). Still Python: the CLIs `places.main` (globbing, image reading with OpenCV; the
+training itself is `train_from_images`), `xfeat.main` and `extract.main` (argument parsing, file I/O,
+orchestration over the bindings); `slam/run.py`, `shadow_replay.py`, `reloc_eval.py` (unchanged, they use the
+bindings).
+
+General
+- The dataclasses (Keyframe, Sequence, SlamParams, Submap, Match, RelocParams, RelocResult, SavedMap,
+  PlaceParams, PlaceResult, FloorCamera, GeoParams) are bound classes with a dataclass's surface (fields as
+  attributes, positional / keyword constructor with the defaults, `__eq__` field by field with numpy arrays
+  compared exactly, `__repr__`, `__dict__`); `dataclasses.fields / replace / asdict` do not take them.
+- A parameter argument (`p=`) takes the bound class or any object with its fields as attributes; a database
+  argument takes a PlaceDB or any object with the Python's duck-typed surface (read once per call: changes the
+  callbacks make to it during the call are not seen).
+- The algorithms run without the GIL; patching module functions (`georeloc.mutual_matches`,
+  `places.relocalise_views`, ...) does not reach them.
+
+Metrics
+- Computed in float64: a float32 argument gives float64 results (numpy kept float32 for `wrap`; values differ
+  by float32 rounding, ~1e-7 rad). `wrap` of a scalar returns a numpy float64 (a float subclass).
+
+Frontend
+- `fe.p`, `fe.submaps`, `fe.matches`, `fe.odom_edges`, `fe.graph` are snapshots taken at each access: changing
+  the returned objects does not change the front end (Python returned its live objects). `fe.graph` has
+  `poses()`, `edge_scales()`, `pose(k)` only.
+
+Places
+- `PlaceDB.poses / kps / descs / hists / tags / xfs / atts / lms` are column proxies writing through to the
+  Rust entries (len, indexing with negatives and slices, item assignment, iteration, `==` against lists); an
+  item read is a new array each time, so `db.hists[i] is db.hists[i]` is False (Python: the stored object).
+  `append` on a column raises TypeError (entries are added with `PlaceDB.add`). `PlaceDB.vocab` is a new
+  Vocabulary object each access (same words).
+- `relocalise_views` over a duck-typed database: its `query` inlier counts are truncated to int.
+- `cluster_votes` returns new tuples (5 or 6 items, as given), not the input objects.
+- New: `train_from_images(files, read_gray, k=1000, max_images=2000)` -> (Vocabulary, descriptors, images): the
+  training `main` did.
+
+Mapstore
+- `save` of a duck-typed places object: its `arrays()` must be float64 / float32 / int64 / uint8 / int8 arrays.
+
+XFeat
+- The network runs on onnxruntime (Python: OpenCV's dnn), loaded once per process before the first XFeat:
+  `ORT_DYLIB_PATH` if set, else the `onnxruntime` package's `capi/libonnxruntime*` (found with
+  `importlib.util.find_spec`, not imported). XFeat has no `net`; `model` is the file path.
+- `sample` takes integral pixel coordinates only (a ValueError otherwise; the keypoints are integral): the Rust
+  port indexes with i64.
+- `frame_attitudes` of a run without steps.csv raises OSError (Python: FileNotFoundError, a subclass).
+- `add_to_map` takes a PlaceDB (not a duck-typed object); the features are computed on a copy and every
+  entry's `xfs` / `atts` written back after.
+
+Georeloc
+- `level_points` / `level_points_att` take the pixels as float32 (Python: float64): ~6e-5 px at 640 px wide.
+- `build_landmarks` on a duck-typed database writes back only the images it built (`db.lms[i] = array`; the
+  others keep their objects, as Python).
+- `planar_pnp` computes in X's precision: float32 (landmarks) or float64 (anything else is taken as float64).
+- New: `landmark_pairs(db, p=None, only=None)`, the image pairs build_landmarks matches (its test counted the
+  matcher's calls by patching `georeloc.mutual_matches`).
+
+Extract
+- `extract(robot, cfg, run_dir, make_up_filter=None, log=None)`: None is `default_up_filter` / `print`.
+
+Test changes
+- `test_slam_places.py::test_extend_moves_entries_and_keeps_histograms`: `a is b` on the histograms ->
+  `np.array_equal` (column items are new arrays).
+- `test_slam_georeloc.py::test_landmarks_match_each_pair_once_and_only_build_the_new_images`: the patched
+  `mutual_matches` call counter -> `georeloc.landmark_pairs` (same assertions on the pairs).
