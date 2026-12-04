@@ -25,7 +25,7 @@ use navette_core::occupancy_grid::OccupancyGrid;
 
 use super::{compose, inverse, wrap, Pose3, SlamLive};
 use crate::controller::Log;
-use crate::nav_loop::Nav;
+use crate::nav_loop::{grid_map, grid_map_mut, Nav};
 
 /// A chunk's corrections after its version-th loop closure: frame times `t` and map <- odom corrections `T`.
 /// Built by the shadow's worker, never changed afterwards.
@@ -119,6 +119,8 @@ pub struct Live {
     held: Arc<Correction>,
     applied: Option<(Option<usize>, usize)>,
     job: Option<Job>,
+    /// rebuilds started so far (the job under way's number: an identity for the bindings)
+    jobs: u64,
 }
 
 impl Live {
@@ -134,6 +136,7 @@ impl Live {
             held: Arc::new(Correction::new(None, 0, vec![0.0], vec![[0.0; 3]])),
             applied: None,
             job: None,
+            jobs: 0,
         };
         s.start(false);
         s
@@ -152,6 +155,16 @@ impl Live {
     /// A map rebuild is under way (Python: `job is not None`).
     pub fn rebuilding(&self) -> bool {
         self.job.is_some()
+    }
+
+    /// The rebuild's thread is still working (Python: `job["thread"].is_alive()`).
+    pub fn rebuild_running(&self) -> bool {
+        self.job.as_ref().is_some_and(|j| !j.thread.is_finished())
+    }
+
+    /// The rebuild under way's number (1, 2, ...: an identity), None: none.
+    pub fn job_serial(&self) -> Option<u64> {
+        self.job.as_ref().map(|_| self.jobs)
     }
 
     /// Wait for the rebuild under way, if any, to finish (10 s at most; tests: Python's
@@ -253,7 +266,8 @@ impl SlamLive for Live {
             if !job.thread.is_finished() {
                 return;
             }
-            self.finish(nav.grid_mut());
+            // the map lent by the navigator (with_grid_mut: a Python navigator's, behind its lock)
+            grid_map_mut(nav, |g| self.finish(g));
         }
         let (c, _) = self.snapshot();
         let Some(c) = c else { return };
@@ -263,15 +277,13 @@ impl SlamLive for Live {
         if c.chunk != Some(self.chunk) && c.t[0] < self.t_start {
             return; // a chunk this navigator did not drive in
         }
-        let times: Vec<f64> = nav
-            .grid()
-            .map_or(Vec::new(), |g| g.keyframes().iter().map(|k| k.t).collect());
-        if times.is_empty() {
+        let copy = grid_map(nav, |g| g.filter(|g| !g.keyframes().is_empty()).cloned());
+        let Some(mut copy) = copy else {
             // nothing mapped yet (or a navigator without a map): only the pose changes
             self.use_correction(c, 0, 0.0);
             return;
-        }
-        let mut copy = nav.grid().expect("keyframes come from a grid").clone();
+        };
+        let t_last = copy.keyframes().last().expect("not empty").t;
         let (correction, held) = (c.clone(), self.held.clone());
         let thread = std::thread::Builder::new()
             .name("navette-slam-live".into())
@@ -288,9 +300,10 @@ impl SlamLive for Live {
                 Ok((copy, t0.elapsed().as_secs_f64() * 1e3))
             })
             .expect("spawn the slam live rebuild");
+        self.jobs += 1;
         self.job = Some(Job {
             correction: c,
-            t_last: *times.last().expect("not empty"),
+            t_last,
             thread,
         });
     }

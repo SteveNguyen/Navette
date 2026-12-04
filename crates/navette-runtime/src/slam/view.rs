@@ -98,8 +98,9 @@ impl SlamView {
         Some(json!({"x_max": f.hi[0], "y_max": f.hi[1], "k": f.k, "top": TOP}))
     }
 
-    /// A map point -> (col, row) pixel (row 0 at x max, col 0 at y max), and whether it is inside.
-    fn px(&self, p: &Point2) -> (i64, i64, bool) {
+    /// A map point -> (col, row) pixel (row 0 at x max, col 0 at y max), and whether it is inside. Panics before
+    /// the first frame (Python: a TypeError).
+    pub fn px(&self, p: &Point2) -> (i64, i64, bool) {
         let f = self.frame.expect("a frame");
         // numpy's astype(int): truncation toward zero
         let col = ((f.hi[1] - p[1]) * f.k) as i64;

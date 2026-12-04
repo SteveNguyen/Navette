@@ -373,12 +373,26 @@ impl Chunk {
 
     /// This chunk as a SavedMap in the map frame (T, default its own). Closes its open submap (fe.finish).
     pub fn as_map(&mut self, t: Option<Pose3>) -> Result<SavedMap<PlaceDB>, String> {
+        self.as_map_with(t, None)
+    }
+
+    /// as_map with the images moved by these corrections (one per front-end frame) instead of the front end's
+    /// (the Python tests replace `fe.corrections`).
+    pub fn as_map_with(
+        &mut self,
+        t: Option<Pose3>,
+        corrections: Option<&[Pose3]>,
+    ) -> Result<SavedMap<PlaceDB>, String> {
         let t = t.or(self.t).ok_or("Chunk.as_map: no T")?;
         self.fe.finish()?;
         let mut m = mapstore::from_frontend::<PlaceDB>(&self.fe, None, None);
         m.poses = m.poses.iter().map(|&p| compose(t, p)).collect();
         let mut db = PlaceDB::new(self.db.vocab.clone());
-        db.extend(&self.places(), t);
+        let places = match corrections {
+            Some(c) => self.places_with(c)?,
+            None => self.places(),
+        };
+        db.extend(&places, t);
         m.places = Some(db);
         Ok(m)
     }
@@ -386,9 +400,22 @@ impl Chunk {
     /// The keyframe images at their loop-corrected poses (chunk frame): each one's odometry pose moved by the
     /// front end's correction at its frame.
     pub fn places(&self) -> PlaceDB {
-        let mut db = PlaceDB::new(self.db.vocab.clone());
         let corr = self.fe.corrections();
+        self.places_with(&corr).expect("a correction per front-end frame")
+    }
+
+    /// places() with the given corrections (one per front-end frame; an image's frame past them: an error, as
+    /// Python's IndexError).
+    pub fn places_with(&self, corr: &[Pose3]) -> Result<PlaceDB, String> {
+        let mut db = PlaceDB::new(self.db.vocab.clone());
         for k in 0..self.db.len() {
+            let f = self.kf_frames[k];
+            if f < 0 || f as usize >= corr.len() {
+                return Err(format!(
+                    "IndexError: image {k} at frame {f} of {} corrections",
+                    corr.len()
+                ));
+            }
             let pose = compose(corr[self.kf_frames[k] as usize], self.db.poses[k]);
             db.add(Entry {
                 pose,
@@ -401,7 +428,7 @@ impl Chunk {
                 lm: None,
             });
         }
-        db
+        Ok(db)
     }
 }
 
@@ -1085,7 +1112,11 @@ impl ShadowCore {
     /// `anchor` its odometry pose, at front-end frame `frame` (moved by the loop correction there; the last
     /// frame's if not fed yet, or frame None).
     pub fn placement(c: &Chunk, pose: Pose3, anchor: Pose3, frame: Option<i64>) -> Pose3 {
-        let corr = c.fe.corrections();
+        Self::placement_with(&c.fe.corrections(), pose, anchor, frame)
+    }
+
+    /// placement() given the chunk's corrections (one per front-end frame).
+    pub fn placement_with(corr: &[Pose3], pose: Pose3, anchor: Pose3, frame: Option<i64>) -> Pose3 {
         let mut a = anchor;
         if !corr.is_empty() {
             let last = corr.len() as i64 - 1;
@@ -2089,6 +2120,11 @@ impl SlamShadow {
     }
     pub fn relocalising(&self) -> bool {
         self.sh.relocalising.load(Ordering::SeqCst)
+    }
+    /// The requested end of look failed before the worker took it (the loop's wrapper: as `Slam`'s
+    /// request_end_look).
+    pub fn clear_relocalising(&self) {
+        self.sh.relocalising.store(false, Ordering::SeqCst);
     }
     pub fn saving(&self) -> bool {
         self.sh.saving.load(Ordering::SeqCst)
