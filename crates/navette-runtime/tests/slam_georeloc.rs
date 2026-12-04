@@ -33,7 +33,6 @@ fn matched(
 }
 
 #[test]
-#[ignore = "needs navette-vision essential::find_essential_usac (a todo! on re-vision-b)"]
 fn planar_pose_of_a_known_motion() {
     let mut r = Rng::new(3);
     let (pts, desc) = room(0, 3000, 1500);
@@ -53,7 +52,6 @@ fn planar_pose_of_a_known_motion() {
 }
 
 #[test]
-#[ignore = "needs navette-vision essential::find_essential_usac (a todo! on re-vision-b)"]
 fn planar_pose_rejects_a_tilted_camera() {
     let mut r = Rng::new(4);
     let (pts, desc) = room(0, 3000, 1500);
@@ -66,7 +64,6 @@ fn planar_pose_rejects_a_tilted_camera() {
 }
 
 #[test]
-#[ignore = "needs navette-vision essential::find_essential_usac (a todo! on re-vision-b)"]
 fn snap_puts_a_look_at_the_nearby_map_spot_heading_right() {
     let mut r = Rng::new(5);
     let (pts, desc) = room(0, 3000, 1500);
@@ -291,7 +288,6 @@ fn pnp_relocalises_a_look_between_the_map_images() {
 }
 
 #[test]
-#[ignore = "needs navette-vision essential::find_essential_usac (a todo! on re-vision-b)"]
 fn pnp_views_without_their_attitude_snap_instead() {
     // the same look as pnp_relocalises_a_look_between_the_map_images, without attitudes: the snap
     let mut r = Rng::new(12);
