@@ -397,16 +397,22 @@ const WI: [u64; 256] = [
 
 /// numpy's SeedSequence(entropy=seed).generate_state(n_words, uint32).
 fn seed_sequence(seed: u64, n_words: usize) -> Vec<u32> {
+    let mut entropy = vec![seed as u32];
+    if seed >> 32 != 0 {
+        entropy.push((seed >> 32) as u32);
+    }
+    seed_sequence_entropy(&entropy, n_words)
+}
+
+/// numpy's SeedSequence(entropy=words).generate_state(n_words, uint32), the entropy as its uint32 words (a list
+/// of small ints, e.g. default_rng([seed, 1]): [seed, 1]).
+fn seed_sequence_entropy(entropy: &[u32], n_words: usize) -> Vec<u32> {
     const INIT_A: u32 = 0x43b0_d7e5;
     const MULT_A: u32 = 0x931e_8875;
     const INIT_B: u32 = 0x8b51_f9dd;
     const MULT_B: u32 = 0x58f3_8ded;
     const MIX_L: u32 = 0xca01_f9dd;
     const MIX_R: u32 = 0x4973_f715;
-    let mut entropy = vec![seed as u32];
-    if seed >> 32 != 0 {
-        entropy.push((seed >> 32) as u32);
-    }
     let mut hc = INIT_A;
     let mut hashmix = |v: u32| {
         let mut v = v ^ hc;
@@ -443,7 +449,15 @@ fn seed_sequence(seed: u64, n_words: usize) -> Vec<u32> {
 
 impl Rng {
     pub fn new(seed: u64) -> Self {
-        let w = seed_sequence(seed, 8);
+        Self::from_words(seed_sequence(seed, 8))
+    }
+
+    /// np.random.default_rng(list_of_small_ints), e.g. default_rng([seed, 1]): the list as entropy words.
+    pub fn from_entropy(entropy: &[u32]) -> Self {
+        Self::from_words(seed_sequence_entropy(entropy, 8))
+    }
+
+    fn from_words(w: Vec<u32>) -> Self {
         let v: Vec<u64> = (0..4)
             .map(|i| w[2 * i] as u64 | (w[2 * i + 1] as u64) << 32)
             .collect();
@@ -566,7 +580,9 @@ impl Sim {
 
     /// Distance from the robot centre to the nearest wall along a fixed-frame direction (rad); inf if none.
     pub fn ray_range(&self, angle: f64) -> f64 {
-        let d = [angle.cos(), angle.sin()];
+        // separate cos / sin calls, as numpy (see navette_runtime::numpy::cos_sin)
+        let (c, s) = navette_runtime::numpy::cos_sin(angle);
+        let d = [c, s];
         let mut best = f64::INFINITY;
         for wl in &self.walls {
             let a = [wl[0] - self.pose[0], wl[1] - self.pose[1]];
@@ -622,8 +638,9 @@ impl Sim {
         self.v += k * (v_cmd - self.v);
         self.w += k_w * (w_cmd - self.w);
         self.pose[2] += self.w * dt;
-        self.pose[0] += self.v * dt * self.pose[2].cos();
-        self.pose[1] += self.v * dt * self.pose[2].sin();
+        let (c, s) = navette_runtime::numpy::cos_sin(self.pose[2]);
+        self.pose[0] += self.v * dt * c;
+        self.pose[1] += self.v * dt * s;
         (self.v - v_old) / dt
     }
 
