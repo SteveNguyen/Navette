@@ -21,8 +21,10 @@ velocity smoother -> (v, w).
       rays.py                  viewing rays of an OpenCV-calibrated camera (the core takes rays, not a lens model)
       runtime/                 generic loop, controller, replay, status page, command line
       robots/reachy_poussah/   the adapter of the first robot
+      robots/microduck/        the Pollen microduck's adapter: its daemons' sockets, on the duck or over ssh
       testing/                 fake robot, conformance checks for an adapter
     robots/reachy_poussah.toml  the first robot's config
+    robots/microduck.toml       the microduck's config
     tests/                   pytest: unit, golden (tests/golden, see its README), closed loop, end to end
     benches/                 timing scripts
 

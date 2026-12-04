@@ -1,0 +1,113 @@
+# Pollen microduck (DVT), a small legged robot. Its daemons serve the camera's floor masks, the head IMU and the
+# legs on Unix sockets; this runtime reads them from a laptop over an ssh tunnel (adapter docstring), or on the
+# duck itself. Lengths in m, times in s, speeds in m/s and rad/s. Every key is required (navette/config.py).
+#
+# Where the numbers come from: the duck's own navigation daemon (microduck repo, navd), which ran Navette's core
+# with these values, and recordings on the DVT (2026-12-04). Not yet tuned on a run of this runtime.
+#
+# Known limit of this runtime on this robot: the duck waddles. Walking, its camera pitches and rolls +-7 deg at
+# ~1.5 Hz with head gyro spikes of 5-7 rad/s, and a frame taken mid-step puts the floor at the wrong distance
+# (1 deg of pitch at 0.24 m height is tens of cm at 1-2 m). The runtime maps every frame; its tilt trust
+# (perception.up_g_s, the core's TiltTrust) only shortens the range it trusts. Map standing still first (IDLE:
+# the loop maps without a START; turn the duck's head with the pad), then explore slowly and compare.
+
+[robot]
+name = "microduck"
+adapter = "navette.robots.microduck"
+
+[footprint]
+# The circle around the trunk that contains the duck, beak to tail; the camera sits 6.5 cm ahead of the trunk,
+# under half of it (the Camera contract's limit).
+radius = 0.15
+margin = 0.05
+
+[safety]
+# The gait's stop: navd's values (a stop command to the gait braking ~0.3 s, 0.5 m/s^2), not measured here.
+v_max = 0.15
+decel = 0.5
+base_lag_s = 0.3
+unseen_m = 0.35
+reverse_max = 0.0
+step = 0.02
+n_speeds = 20
+
+[perception]
+# A frame's age at its step: the floor model on the NPU ~45 ms, capture to arrival on the duck ~94 ms, plus the
+# ssh tunnel over WiFi and up to one 10 Hz period. 0.6 s leaves room; check the run's lat_ms.
+stale_s = 0.6
+# The head IMU at 60 Hz, drained every ~67 ms on the duck, plus the tunnel.
+imu_max_age_s = 0.15
+up_g_s = 1.0
+# The floor model flickers at the picture's bottom: a near sector counts when near in 2 of the last 3 looks (the
+# Reachy Mini's measured setting).
+near_k = 2
+near_n = 3
+# Odometry at each frame's capture (the adapter dates robot.state on the camera's clock).
+pose_at_capture = true
+map_size_m = 24.0
+
+[camera]
+# The trunk frame's origin above the floor, standing (contact odometry's z on the DVT: 0.119 m). The camera is
+# then ~0.24 m up with the head at rest.
+body_z = 0.119
+# The closest floor the camera sees with the head at rest: ~0.3 m; the planner's blind disk.
+blind_m = 0.4
+
+[explore]
+# Two speeds the gait really walks, both under the cap.
+v_set = [0.075, 0.15]
+near_known = true
+spin_flip_deg = 45.0
+spin_lead_s = 0.5
+spin_accel = 0.5
+spin_w_min = 0.3
+blocked_s = 3.0
+blocked_progress = true
+progress_m = 0.05
+progress_deg = 17.0
+recover_replan = false
+recover_hold_s = 0.0
+# A turn in place is walking for the duck: no full looks.
+look360_m = 0.0
+look_again_m = 1.2
+
+[behaviour]
+default = "explore"
+forward_v = 0.1
+# Legs stop where they stand: not the balancing base's 4 frames and 0.10 m.
+resume_n = 2
+resume_margin = 0.05
+
+[teleop]
+timeout_s = 0.5
+
+[controller]
+v_max = 0.15
+w_max = 0.6
+cmd_hz = 20.0          # robotd's twist dead-man
+start_timeout_s = 10.0
+
+[page]
+port = 8090
+timeout_s = 2.0
+preview_s = 1.0
+
+[glance]
+# No glance: the adapter gives no head.
+n_frames = 2
+settle_s = 0.3
+cooldown_s = 5.0
+moved_m = 0.1
+turned_deg = 20.0
+retries = 2
+
+[adapter]
+# The duck's sockets as forwarded by the ssh tunnel (on the duck itself: /run/robotd.sock and
+# /run/mediad/media.sock).
+robot_socket = "/tmp/duck-robotd.sock"
+media_socket = "/tmp/duck-mediad.sock"
+# Floor looks per second asked of mediad; 0 = its [floor_seg] hz (10 on the navette build).
+floor_hz = 0
+# robot.state is stamped this much earlier than the camera and the head IMU for the same motion (measured: 21 ms
+# standing, 22 walking).
+state_lead_s = 0.021
