@@ -321,8 +321,13 @@ def tiny_xfeat_onnx(path, seed=0):
 
 
 def ort_dylib():
-    ort = pytest.importorskip("onnxruntime")
-    libs = glob.glob(os.path.join(os.path.dirname(ort.__file__), "capi", "libonnxruntime*"))
+    # found, not imported: importing the package loads its own copy of the library next to ort's (objc warnings)
+    import importlib.util
+
+    spec = importlib.util.find_spec("onnxruntime")
+    if spec is None or not spec.submodule_search_locations:
+        pytest.skip("onnxruntime is not installed")
+    libs = glob.glob(os.path.join(spec.submodule_search_locations[0], "capi", "libonnxruntime*"))
     if not libs:
         pytest.skip("no libonnxruntime in the onnxruntime package")
     return libs[0]
