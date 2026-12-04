@@ -349,16 +349,17 @@ STOP_RETRY_MS = 300   # a STOP press is sent again this often until the status s
 STOP_TRY_MS = 10000   # ... for at most this long; then the page says "STOP NOT CONFIRMED"
 
 
-def poll_period(timeout_s):
+def poll_period(timeout_s, preview_s=float("inf")):
     """Poll period (s) of the page for a page dead-man of timeout_s (the config's page.timeout_s; 0 = off):
     POLL_S, or a quarter of the timeout if that is shorter, so that the dead-man sees at least three polls
-    in its time whatever the config says (a timeout under the fixed 0.5 s halted every run)."""
-    return min(POLL_S, timeout_s / 4) if timeout_s > 0 else POLL_S
+    in its time whatever the config says (a timeout under the fixed 0.5 s halted every run); and no longer
+    than the preview period (page.preview_s), so a config that asks for a faster preview gets it."""
+    return min(POLL_S, timeout_s / 4 if timeout_s > 0 else POLL_S, preview_s)
 
 
 def page_html(timeout_s=2.0, preview_s=2.0):
     """The page for a config's page.timeout_s and page.preview_s (the joystick: shown in the teleop mode)."""
-    poll_s = poll_period(timeout_s)
+    poll_s = poll_period(timeout_s, preview_s)
     return PAGE.replace("__POLL_MS__", str(round(poll_s * 1000))).replace(
         "__PREVIEW_EVERY__", str(max(1, round(preview_s / poll_s)))).replace("__JOY_MS__", str(JOY_MS)).replace(
         "__STOP_RETRY_MS__", str(STOP_RETRY_MS)).replace("__STOP_TRY_MS__", str(STOP_TRY_MS))

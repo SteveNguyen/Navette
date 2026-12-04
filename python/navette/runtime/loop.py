@@ -683,6 +683,11 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
                     scan = fs.scan(floor, up_c, cam_h)
                     c2 = time.perf_counter()
                     nav.observe(t - paused, pose, scan, cam_h)
+                    if preview is not None and t - t_preview > cfg.page.preview_s:  # the sweep on the page too
+                        t_preview = t
+                        status.preview = preview.jpeg(preview.view(
+                            frame.image, floor, frame.under, survey_hold, cam_h, pitch_down_deg(up_c), nav, pose,
+                            scan, "SURVEY" + (" DRY" if dry_run else ""))) or status.preview
                     steps_w.writerow(step_row(t - t0, frame.index, pose, cam_h, pitch_down_deg(up_c), survey_hold,
                                               ((c1 - c0) * 1e3, (c2 - c1) * 1e3, (time.perf_counter() - c2) * 1e3))
                                      + [ctrl.state, nav_run, "0.0000", imu.name, ""] + ms_tail + [""]

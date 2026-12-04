@@ -90,7 +90,9 @@ start_timeout_s = 10.0
 [page]
 port = 8090
 timeout_s = 2.0
-preview_s = 1.0
+# Every frame (10 looks/s): the page is on the laptop running this, no radio to spare. The page polls at least
+# this often.
+preview_s = 0.08
 
 [glance]
 # Unused: the duck's head turns (the survey) but does not glance down (the adapter's head: glances = False).
@@ -104,17 +106,19 @@ retries = 2
 [survey]
 # Map only standing still (runtime.survey): the walking camera shakes. Still = no command sent and the legs'
 # odometry under 2 cm/s and 3 deg/s for still_s (the gait settles in well under a second once the twist is zero).
-# A survey at START and every 0.5 m or 60 deg: map ahead for settle_s, then sweep the head 35 deg each side (as
-# far as robotd's own idle look-around goes) at 15 deg/s: ~11 s a stop.
+# A survey at START and every 0.5 m or 60 deg: map ahead for settle_s, then sweep the head 90 deg each side at
+# 60 deg/s (with the camera's wide view, all around but behind): ~6.5 s a stop. At 10 looks/s, 6 deg between two
+# frames; each frame's head pose is measured (robot.state at its capture), so the sweep's speed costs no accuracy
+# until the picture blurs.
 enabled = true
 still_s = 1.0
 still_v = 0.02
 still_w = 0.05
 every_m = 0.5
 every_deg = 60.0
-yaw_deg = 35.0
-yaw_rate_dps = 15.0
-settle_s = 1.0
+yaw_deg = 90.0
+yaw_rate_dps = 60.0
+settle_s = 0.5
 
 [adapter]
 # The duck's sockets as forwarded by the ssh tunnel (on the duck itself: /run/robotd.sock and

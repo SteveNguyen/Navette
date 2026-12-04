@@ -50,6 +50,9 @@ def test_poll_period_follows_the_page_timeout():
     halted every run."""
     assert page.poll_period(2.0) == 0.5 and page.poll_period(0.0) == 0.5 and page.poll_period(30.0) == 0.5
     assert page.poll_period(0.4) == pytest.approx(0.1)
+    # a faster preview asked for: polled that often (the reference robot's 2 s preview changes nothing)
+    assert page.poll_period(2.0, 0.08) == pytest.approx(0.08) and page.poll_period(2.0, 2.0) == 0.5
+    assert "setInterval(poll, 80)" in page.page_html(2.0, 0.08) and "setInterval(poll, 500)" in page.page_html()
     html = page.page_html(2.0, 2.0)  # the reference robot's config: every 0.5 s, a preview every 4th poll
     assert "setInterval(poll, 500)" in html and "n++ % 4 === 0" in html and "__" not in html
     html = page.page_html(0.4, 2.0)

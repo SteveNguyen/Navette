@@ -409,6 +409,7 @@ def test_the_head_is_held_at_its_navigation_pose_and_turned_by_look_yaw(duck):
             head.look_down()
     finally:
         robot.close()
+    time.sleep(0.2)  # close()'s last robot.head, read by the fake on its own thread
     n = len(duck.heads)
     time.sleep(0.3)
     assert len(duck.heads) == n, "nothing sent after close"
@@ -432,5 +433,5 @@ def test_without_head_nav_the_head_is_left_alone(duck):
 def test_the_duck_config_surveys_with_the_head():
     cfg = config.load(ROBOT_TOML)
     s = cfg.survey
-    assert s.enabled and s.yaw_deg > 0 and s.yaw_rate_dps <= 20.0 and s.still_s >= 0.5
+    assert s.enabled and 0 < s.yaw_deg <= 90 and s.yaw_rate_dps <= 90.0 and s.still_s >= 0.5
     assert len(cfg.adapter["head_nav"]) == 4
