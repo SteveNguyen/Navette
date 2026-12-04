@@ -34,7 +34,7 @@ Compared exactly: the log lines (durations, run folders and the date stamps of f
 status at every frame, its chunks at the end (frames, T, confirmed, keyframe frames, number of images), its
 `saved` map (submaps, poses) and live `correction`, steps.csv (every column but the timing ones: TIMING),
 every .npz written (maps folder and run folder: every array's dtype, shape and bytes; the meta as JSON, without
-time keys), the other files written (matches.csv byte for byte, JSON files as JSON), meta.json (but the clock's
+time keys), the other files written (matches.csv byte for byte on the reference setup, JSON files as JSON), meta.json (but the clock's
 values), where the robot ended. Loosely: the look's views (jpg, two JPEG encoders: decoded, the same size and
 within JPEG_MEAN_DIFF on average), commands.csv, as its sequence of distinct (state, command, v, w) (the
 number of rows is the number of ticks, real time; its t column is the real clock).
@@ -43,6 +43,7 @@ Known differences: crates/navette-runtime/DIFFERENCES.md.
 """
 import csv
 import functools
+import io
 import json
 import math
 import re
@@ -423,13 +424,38 @@ def same_npz(a, b, ra, rb):
             u, v = x[k], y[k]
             assert u.dtype == v.dtype and u.shape == v.shape, (a, k, u.dtype, v.dtype, u.shape, v.shape)
             if k == "meta":
-                assert norm_json(json.loads(str(u)), ra) == norm_json(json.loads(str(v)), rb), (a, k)
+                assert same(norm_json(json.loads(str(u)), ra), norm_json(json.loads(str(v)), rb)), (a, k)
             elif u.dtype.kind == "U":
                 assert (u == v).all(), (a, k)
             elif u.dtype.kind == "f" and POSE_TOL:  # poses after loop closures: see reference.POSE_TOL
                 assert same(u, v), (a, k, float(np.abs(u - v).max()))
             else:
                 assert u.tobytes() == v.tobytes(), (a, k)
+
+
+def same_matches_csv(a, b):
+    """matches.csv off the reference setup: same rows, integer and text fields (kind, refs, counts, accepted,
+    reason) equal, printed floats within one printed digit plus 5 %. A match's sigmas come from the inverse of its
+    information matrix, which Linux numpy's BLAS order moves more than the poses (CM4: sigma_xy 0.082 vs 0.084)."""
+    ra, rb = list(csv.reader(io.StringIO(a))), list(csv.reader(io.StringIO(b)))
+    if len(ra) != len(rb) or ra[:1] != rb[:1]:
+        return False
+    for u, v in zip(ra[1:], rb[1:]):
+        if len(u) != len(v):
+            return False
+        for x, y in zip(u, v):
+            if x == y:
+                continue
+            if "." not in x or "." not in y:  # integers, kind, refs: exact
+                return False
+            try:  # a reason string that differs fails here
+                fx, fy = float(x), float(y)
+            except ValueError:
+                return False
+            digit = 10.0 ** -len(x.partition(".")[2])  # the last printed digit: 0.001 for "%.3f"
+            if not (fx == fy or abs(fx - fy) <= digit + 0.05 * abs(fx)):
+                return False
+    return True
 
 
 def same_files(ra, rb):
@@ -445,6 +471,8 @@ def same_files(ra, rb):
             assert np.abs(x.astype(float) - y.astype(float)).mean() < JPEG_MEAN_DIFF, rel
         elif pa.suffix == ".json":
             assert same(norm_json(json.loads(pa.read_text()), ra), norm_json(json.loads(pb.read_text()), rb)), rel
+        elif pa.name == "matches.csv" and POSE_TOL:
+            assert same_matches_csv(pa.read_text(), pb.read_text()), rel
         elif pa.name not in ("steps.csv", "commands.csv"):   # compared apart (timing columns)
             assert norm_text(pa.read_text(), ra) == norm_text(pb.read_text(), rb), rel
     return sorted(fa)

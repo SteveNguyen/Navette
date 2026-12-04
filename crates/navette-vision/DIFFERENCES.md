@@ -5,7 +5,7 @@ Reference: cv2 5.1 (opencv-python 5.1.0.95), aarch64 wheels on macOS (clang, lib
 The platform-dependent choices are compile-time, following the target the code is built for. `orb::stl::Stl::native()` picks libc++'s or libstdc++'s `nth_element`, which changes which keypoints ORB keeps. FMA contraction in ORB, area resize and carotene's linear resize follows clang on macOS and GCC on Linux. A build for another OS/compiler pair takes the Linux choices.
 
 Other OpenCV versions (measured 2026-12-04 on the Reachy Mini's CM4, whose robot environment has cv2 5.0.0):
-linear resize differs by up to 3 grey levels (another HAL chain), putText draws another font (getTextSize
+linear resize differs by up to 4 grey levels (another HAL chain), putText draws another font (getTextSize
 228 vs 210 px on the same string), decomposeHomographyMat moves by up to 1.1e-8 with a pixel K, and
 findEssentialMat(USAC_FAST) keeps other inliers in 3 of 300 cases (recoverPose on the same E: exact). The rest
 of the list above is the same. x86-64 OpenCV: the vision tests are skipped (another HAL), the geometry

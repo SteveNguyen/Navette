@@ -22,11 +22,19 @@ if platform.machine().lower() not in ("arm64", "aarch64"):
 CV51 = tuple(int(x) for x in cv2.__version__.split(".")[:2]) >= (5, 1)
 
 
+# cv2 5.0 linear resize (another HAL chain), grey levels: 4 measured on the CM4 (2026-12-04);
+# test_resize_is_bit_exact prints the max (run with -s)
+LINEAR_CV50_MAX = 4
+_worst = [0]
+
+
 def assert_resized(got, want, interp, msg=""):
     if CV51 or interp != "linear":
         np.testing.assert_array_equal(got, want, err_msg=msg)
     else:
-        assert np.abs(got.astype(int) - want.astype(int)).max() <= 3, msg
+        d = int(np.abs(got.astype(int) - want.astype(int)).max())
+        _worst[0] = max(_worst[0], d)
+        assert d <= LINEAR_CV50_MAX, msg
 
 
 def noise(rng, h, w):
@@ -89,6 +97,8 @@ def test_resize_is_bit_exact(interp):
         img = np.ascontiguousarray(np.dstack([image(t + k, sh, sw) for k in range(cn)]).squeeze())
         a = cv2.resize(img, (dw, dh), interpolation=INTERP[interp])
         assert_resized(V.resize_u8(img, dw, dh, interp).reshape(a.shape), a, interp, f"{sw}x{sh}->{dw}x{dh} cn{cn}")
+    if not CV51 and interp == "linear":
+        print(f"\nlinear resize vs cv2 {cv2.__version__}: max {_worst[0]} grey levels")
 
 
 @pytest.mark.parametrize("size", [((180, 320), (160, 320)), ((240, 320), (120, 160)), ((360, 640), (180, 320)),
