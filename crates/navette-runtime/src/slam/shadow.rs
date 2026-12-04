@@ -2097,6 +2097,13 @@ impl SlamShadow {
     pub fn dropped(&self) -> usize {
         lock(&self.sh.p).dropped
     }
+    /// Jobs waiting for (or in) the worker; 0 when not threaded (Python: `_q.qsize()`, which does not count
+    /// the job under way).
+    pub fn pending(&self) -> usize {
+        self.worker
+            .as_ref()
+            .map_or(0, |w| w.pending.load(Ordering::SeqCst))
+    }
     /// [slam] live: the current chunk's latest published corrections.
     pub fn correction(&self) -> Option<Arc<Correction>> {
         lock(&self.sh.live).correction.clone()

@@ -25,6 +25,7 @@ mod scan;
 mod scan_matcher;
 mod slam_image;
 mod slam_scan;
+mod slam_shadow_py;
 mod slamrt;
 mod state_estimation;
 mod velocity_smoother;
@@ -64,6 +65,10 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let ssm = PyModule::new(m.py(), "_slam_scan")?;
     slam_scan::register(&ssm)?;
     m.add_submodule(&ssm)?;
+    // hidden: the SLAM shadow's port, for its equivalence test (tests/equivalence/test_shadow.py)
+    let shm = PyModule::new(m.py(), "_slam_shadow")?;
+    slam_shadow_py::register(&shm)?;
+    m.add_submodule(&shm)?;
     // navette-vision, hidden: for the equivalence tests against cv2 (tests/equivalence/test_vision_a.py)
     let vim = PyModule::new(m.py(), "_vision")?;
     vision::register(&vim)?;

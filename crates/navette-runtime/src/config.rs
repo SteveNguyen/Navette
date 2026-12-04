@@ -129,8 +129,8 @@ pub struct Glance {
     pub retries: i64,
 }
 
-/// SLAM shadow mode. Optional table: absent = off ([`SLAM_OFF`]). The SLAM itself is not ported yet; the
-/// table is read and checked as Python does so that the same files load.
+/// SLAM shadow mode (slam::shadow). Optional table: absent = off ([`SLAM_OFF`]); read and checked as Python
+/// does so that the same files load.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Slam {
     pub enabled: bool,

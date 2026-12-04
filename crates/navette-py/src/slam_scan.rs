@@ -57,7 +57,7 @@ fn rows_py<'py, const K: usize>(py: Python<'py>, r: &[[f64; K]]) -> PyResult<Bou
 }
 
 /// obj[name] for a dict, else obj.name; None if absent.
-fn field<'py>(obj: &Bound<'py, PyAny>, name: &str) -> PyResult<Option<Bound<'py, PyAny>>> {
+pub(crate) fn field<'py>(obj: &Bound<'py, PyAny>, name: &str) -> PyResult<Option<Bound<'py, PyAny>>> {
     if let Ok(d) = obj.cast::<PyDict>() {
         return d.get_item(name);
     }
@@ -72,7 +72,7 @@ fn opt<'py>(v: Option<Bound<'py, PyAny>>) -> Option<Bound<'py, PyAny>> {
     v.filter(|x| !x.is_none())
 }
 
-fn scan_of(obj: &Bound<'_, PyAny>) -> PyResult<Scan> {
+pub(crate) fn scan_of(obj: &Bound<'_, PyAny>) -> PyResult<Scan> {
     let get = |k: &str| field(obj, k)?.ok_or_else(|| err(format!("scan without {k}")));
     Ok(Scan {
         bearing_deg: vec_any(&get("bearing_deg")?, "float64")?,

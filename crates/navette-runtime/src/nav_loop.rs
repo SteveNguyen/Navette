@@ -1279,7 +1279,7 @@ pub struct RunArgs {
     pub on_joystick: Option<Box<dyn FnOnce(Arc<Joystick>) + Send>>,
     /// Some: only the frames it keeps are saved (Camera::save)
     pub keyframes: Option<KeyframeSelector>,
-    /// the SLAM shadow (not ported: None)
+    /// the SLAM shadow (slam::shadow::SlamShadow; Runtime::spawn builds it with --slam), None: off
     pub slam: Option<SharedSlam>,
     /// the loop's time (system by default)
     pub time: Arc<dyn LoopTime>,

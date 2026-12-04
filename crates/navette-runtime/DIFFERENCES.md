@@ -113,3 +113,38 @@ float32 cosines by ulps.
   errors are `Result::Err(String)` where the Python raises.
 - The ORT library is loaded at run time (`ort` load-dynamic): `xfeat::init_onnxruntime(path)` /
   `XFeat::with_dylib`, else `ORT_DYLIB_PATH`, else the system's `libonnxruntime`.
+
+## SLAM shadow (`src/slam/{shadow,reloc_worker,view}.rs`)
+
+Compared side by side with the Python (`tests/equivalence/test_shadow.py`, synthetic sim_slam runs): two runs
+on one home (map made, checkpoint, loop corrections, relocalised by a look, refined by the floor scan, merged), a
+handling, a failed look retried while driving, a misplaced run held out, an unplaced run saved apart, the
+threaded worker. Statuses, log lines (durations masked), look results, chunk placements / fixes / keyframe
+frames, published corrections, votes.json / refine.json, matches.csv (byte-equal) and every array of every
+.npz written (bit-equal) agree. Measured difference on those runs: none.
+
+- **The relocalisation worker is a thread, not a process** (`reloc_worker.rs`): same requests, timeout (180 s),
+  restart and error messages. Its priority is set on the thread (Linux: `setpriority(PRIO_PROCESS, gettid(),
+  19)`; macOS: `PRIO_DARWIN_THREAD` background, reported as 19). A thread cannot be killed: `close` waits 2 s
+  then abandons it (it ends after its request). A worker that ended is known at once (`Disconnected`), where
+  the Python waits for its timeout; the message is the same ("relocalisation worker silent for N s").
+- **Failures are logged with the error's text**, not Python's `repr(e)`: `slam: _step failed: <message>`
+  where the Python writes `slam: _step failed: ValueError('<message>')`. Never fatal on either side. A panic
+  in the map view is caught and logged the same way (once).
+- **The loop never waits for the worker**: what the loop reads (status, last, looks, view_jpg/frame, goal,
+  chunk count, saved flag) is a snapshot the worker publishes after each job, where the Python reads the
+  worker's attributes directly. Identical once the worker is idle; between jobs a reader may see the
+  previous job's values one frame longer.
+- **Chunk identity**: chunks have a counter id (u64) where the Python compares objects (`id(c)`, `is`); the
+  merged-map key is (id, frames, T).
+- **MAX_QUEUE**: a backlog over 300 drops the new frame (as the Python code does; its comment says "the
+  oldest"). How many frames are dropped depends on timing on both sides.
+- **The page picture**: drawn with navette-vision's primitives (cv2-exact text and shapes); its JPEG bytes are
+  navette-vision's encoder's, not libjpeg-turbo's (see navette-vision DIFFERENCES.md).
+- **XFeat**: needs the ONNX Runtime library (`xfeat::init_onnxruntime(path)` / `ORT_DYLIB_PATH`); without it,
+  ORB votes, logged as the Python's missing-model line plus the reason. `Runtime::spawn` initialises it from
+  `Options::ort_dylib`.
+- **Test hooks** replace the Python tests' monkeypatching: `ShadowCore::hooks` (relocalisers.votes / geo,
+  build_landmarks, refine_agree, refine, locate, reloc_worker factory) and `ShadowCore::trim` (TRIM). A test
+  helper's PlaceDB landmarks must have one row per XFeat keypoint (the Python saves a mismatched array as is;
+  the npz writer refuses it).

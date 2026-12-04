@@ -118,7 +118,7 @@ pub trait Slam: Send {
 /// The SLAM shared between the loop and a RelocLook (Python shares the object).
 pub type SharedSlam = Arc<Mutex<Box<dyn Slam>>>;
 
-/// The calls the loop makes on Python's `SlamLive` (slam_live.py): not ported.
+/// The calls the loop makes on Python's `SlamLive` (slam_live.py; the port: live::Live).
 pub trait SlamLive: Send {
     /// A START (keep: the new navigator keeps the map).
     fn start(&mut self, keep: bool);
