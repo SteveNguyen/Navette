@@ -11,5 +11,8 @@ crate-type = ["cdylib"]
 
 [dependencies]
 navette-core = { path = "../navette-core" }
+navette-runtime = { path = "../navette-runtime" }
+navette-vision = { path = "../navette-vision" }
+serde_json = { version = "1", features = ["preserve_order"] }
 pyo3 = { version = "0.30", features = ["abi3-py310"] }
 numpy = "0.30"

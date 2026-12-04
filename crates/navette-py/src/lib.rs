@@ -20,8 +20,10 @@ mod geometry;
 mod navigator;
 mod occupancy_grid;
 mod pose_graph;
+mod rt;
 mod scan;
 mod scan_matcher;
+mod slamrt;
 mod state_estimation;
 mod velocity_smoother;
 
@@ -38,5 +40,13 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     navigator::register(m)?;
     pose_graph::register(m)?;
     scan_matcher::register(m)?;
+    // the runtime and its SLAM, as submodules (not re-exported by navette/__init__.py's `import *`: their names
+    // start with "_"); the python/navette modules re-export from them
+    let rtm = PyModule::new(m.py(), "_rt")?;
+    rt::register(&rtm)?;
+    m.add_submodule(&rtm)?;
+    let slm = PyModule::new(m.py(), "_slam")?;
+    slamrt::register(&slm)?;
+    m.add_submodule(&slm)?;
     Ok(())
 }

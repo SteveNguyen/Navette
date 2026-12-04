@@ -1,0 +1,11 @@
+[package]
+name = "navette-vision"
+description = "The image operations Navette's SLAM needs, ported from OpenCV to give the same results (no OpenCV)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nalgebra = "0.34"
+jpeg-encoder = "0.6"
+zune-jpeg = "0.5"
