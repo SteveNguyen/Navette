@@ -12,18 +12,22 @@ license-files = ["LICENSE"]
 dependencies = ["numpy"]
 
 [project.optional-dependencies]
-# Lens model of the camera adapter (navette.rays): the core itself only takes viewing rays.
+# The page's camera picture and the replay's live.mp4 (navette.runtime.preview), the SLAM tools' image reading
+# (slam/places.py, run.py, reloc_eval.py). The runtime and the SLAM themselves need no OpenCV (navette-vision).
 opencv = ["opencv-python>=4.8"]
+# [slam] reloc = "geo" (XFeat): the ONNX Runtime library, taken from the onnxruntime package (or ORT_DYLIB_PATH).
+xfeat = ["onnxruntime"]
 # Status page of the runtime (navette.runtime.page).
 page = ["fastapi", "uvicorn"]
-# Adapter navette.robots.reachy_poussah: lens model, floor model, base link (Bluetooth LE / USB), status page.
+# Adapter navette.robots.reachy_poussah: camera, floor model, base link (Bluetooth LE / USB), status page, XFeat.
 # The Reachy Mini SDK (reachy_mini) comes with the robot and is not listed.
 reachy-poussah = ["opencv-python>=4.8", "onnxruntime", "bleak", "pyserial", "fastapi", "uvicorn"]
 
 [dependency-groups]
 # fastapi and httpx: the status page's tests (tests/test_runtime_page.py) run by default.
 dev = ["pytest", "maturin>=1.9,<2", "opencv-python>=4.8", "fastapi", "httpx",
-       # the image relocalisation's equivalence tests (tests/equivalence/test_image_reloc.py): XFeat on onnxruntime
+       # XFeat on onnxruntime (its library, loaded by the Rust SLAM) and the image relocalisation's equivalence
+       # tests (tests/equivalence/test_image_reloc.py)
        "onnxruntime>=1.23.2", "onnx>=1.23.2"]
 
 [tool.maturin]

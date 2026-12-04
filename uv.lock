@@ -503,6 +503,10 @@ reachy-poussah = [
     { name = "pyserial" },
     { name = "uvicorn" },
 ]
+xfeat = [
+    { name = "onnxruntime", version = "1.23.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
+    { name = "onnxruntime", version = "1.32.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
+]
 
 [package.dev-dependencies]
 dev = [
@@ -524,13 +528,14 @@ requires-dist = [
     { name = "fastapi", marker = "extra == 'reachy-poussah'" },
     { name = "numpy" },
     { name = "onnxruntime", marker = "extra == 'reachy-poussah'" },
+    { name = "onnxruntime", marker = "extra == 'xfeat'" },
     { name = "opencv-python", marker = "extra == 'opencv'", specifier = ">=4.8" },
     { name = "opencv-python", marker = "extra == 'reachy-poussah'", specifier = ">=4.8" },
     { name = "pyserial", marker = "extra == 'reachy-poussah'" },
     { name = "uvicorn", marker = "extra == 'page'" },
     { name = "uvicorn", marker = "extra == 'reachy-poussah'" },
 ]
-provides-extras = ["opencv", "page", "reachy-poussah"]
+provides-extras = ["opencv", "xfeat", "page", "reachy-poussah"]
 
 [package.metadata.requires-dev]
 dev = [
