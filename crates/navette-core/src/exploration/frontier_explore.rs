@@ -76,6 +76,8 @@ fn numpy_sum(a: &[f64]) -> f64 {
         let half = n / 2 - (n / 2) % 8;
         return numpy_sum(&a[..half]) + numpy_sum(&a[half..]);
     }
+    // lint new in clippy 1.99 (as_chunks): kept as written, the summation order is numpy's
+    #[allow(clippy::chunks_exact_to_as_chunks)]
     let mut blocks = a.chunks_exact(8);
     let mut r = [0.0; 8];
     r.copy_from_slice(blocks.next().expect("n >= 8"));
@@ -880,7 +882,10 @@ mod tests {
         let cmds = drive(&mut fe, &g, 1.0, -0.6, 1.0, 14);
         let first = cmds.iter().position(|c| c.0 == 0.0).expect("a look");
         let x = -0.6 + 0.05 * first as f64;
-        assert!(x - -0.55 > LOOK_COSTLY_M - 0.05 && fe.full_looks == 1, "{x} {cmds:?}");
+        assert!(
+            x - -0.55 > LOOK_COSTLY_M - 0.05 && fe.full_looks == 1,
+            "{x} {cmds:?}"
+        );
         assert_eq!(fe.state(), State::Look);
         // a distance look is not due near the step either: back over it, no look
         let mut fe = looking(0.1, 0.0);

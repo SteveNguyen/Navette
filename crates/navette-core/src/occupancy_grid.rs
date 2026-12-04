@@ -997,6 +997,7 @@ mod tests {
         g.replay();
         assert!(!driven_at(&g, 0.0, 0.0) && !driven_at(&g, 0.4, 0.0));
         assert!(driven_at(&g, 0.0, 0.5) && driven_at(&g, 0.2, 0.5) && driven_at(&g, 0.4, 0.5)); // joined
+
         // keyframes more than DRIVEN_GAP_M apart are not joined
         update(&mut g, 2.0, Pose2::new(1.9, 0.5, 0.0), &open());
         g.replay();

@@ -261,6 +261,8 @@ pub struct Navigator {
     params: NavigatorParams,
     /// The map is used: always by Explore, by Forward and Teleop only with odometry.
     use_map: bool,
+    /// [`Self::set_mapping`]: off, a step plans on the map without adding its frame to it.
+    mapping: bool,
     grid: OccupancyGrid,
     explore: FrontierExplore,
     tilt_trust: TiltTrust,
@@ -282,6 +284,7 @@ impl Navigator {
         params.validate()?;
         Ok(Self {
             use_map: params.behaviour == Behaviour::Explore || params.odometry,
+            mapping: true,
             grid: OccupancyGrid::new(params.grid)?,
             explore: FrontierExplore::new(params.explore.clone(), params.safety, params.frontier)?,
             tilt_trust: params.tilt_trust,
@@ -381,6 +384,14 @@ impl Navigator {
         }
     }
 
+    /// Whether the next steps add their frame to the map (on at creation; [`Self::reset`] leaves it alone). Off,
+    /// a step still plans and checks its command against the map and against its own scan, as before: only the
+    /// map update is skipped. For a robot whose frames are only trusted at some moments (a legged robot that
+    /// shakes while it walks, mapping only standing still); [`Self::observe`] is not affected.
+    pub fn set_mapping(&mut self, on: bool) {
+        self.mapping = on;
+    }
+
     /// Forget the map and the behaviour's state: the robot was moved by hand, the old poses mean nothing.
     pub fn reset(&mut self) {
         let p = &self.params;
@@ -428,7 +439,7 @@ impl Navigator {
         self.near.clone_from(&scan.near);
         self.tilt_trust.update(dt, a, v, w, None);
         let known = self.use_map.then(|| self.grid.blind_known(pose, scan, None, 0.1));
-        if self.use_map {
+        if self.use_map && self.mapping {
             let trusted = self.tilt_trust.max_range(cam_h);
             self.grid.update(
                 t,
@@ -655,6 +666,25 @@ mod tests {
         assert!(bad(|p| p.resume_margin = -0.1).starts_with("NavigatorParams.resume_margin"));
         assert!(bad(|p| p.resume_margin = f64::NAN).starts_with("NavigatorParams.resume_margin"));
         assert!(bad(|p| p.tilt_trust.tau_s = 0.0).starts_with("TiltTrust.tau_s"));
+    }
+
+    #[test]
+    fn with_mapping_off_a_step_plans_but_adds_nothing_to_the_map() {
+        let known = |nav: &Navigator| {
+            let (obstacle, free) = nav.grid().masks();
+            obstacle.iter().chain(&free).filter(|&&c| c).count()
+        };
+        let mut nav = forward(true, 1, 0.3);
+        let far = Pose2::new(1.0, 1.5, 0.0);
+        nav.set_mapping(false);
+        assert!(
+            step(&mut nav, 0.0, far, far).v > 0.1,
+            "it still drives on its own scan"
+        );
+        assert_eq!(known(&nav), 0, "nothing mapped");
+        nav.set_mapping(true);
+        step(&mut nav, 0.1, far, far);
+        assert!(known(&nav) > 0, "mapped once switched back on");
     }
 
     #[test]
