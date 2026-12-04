@@ -125,7 +125,8 @@ impl Odometry {
         let n = [self.rng.standard_normal(), self.rng.standard_normal()];
         let k = &self.kw;
         let ds_o = ds * (1.0 + k.scale) + k.noise_s * ds.abs() * n[0];
-        let dth_o = dth * (1.0 + k.yaw_scale) + self.bias * dt + (k.noise_th * dth.abs() + self.noise_th0) * n[1];
+        let dth_o =
+            dth * (1.0 + k.yaw_scale) + self.bias * dt + (k.noise_th * dth.abs() + self.noise_th0) * n[1];
         self.pose[2] += dth_o;
         let (c, s) = cos_sin(self.pose[2]);
         self.pose[0] += ds_o * c;
@@ -307,7 +308,11 @@ pub fn scripted(walls: Vec<Segment>, start: Pose3, plan: &[(&str, f64)], seed: u
             frame(&mut frames, &mut sim, odom);
             let th = sim.pose[2];
             let drive = kind == "drive";
-            sim.step(if drive { V_MAX } else { 0.0 }, if drive { 0.0 } else { W_MAX }, DT);
+            sim.step(
+                if drive { V_MAX } else { 0.0 },
+                if drive { 0.0 } else { W_MAX },
+                DT,
+            );
             let (ds, dth) = (sim.v * DT, sim.pose[2] - th);
             odom = odo.step(ds, dth, DT);
             done += if drive { ds.abs() } else { dth.abs() };

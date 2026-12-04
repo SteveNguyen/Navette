@@ -21,8 +21,15 @@ const FALSE_DEG: f64 = 5.0;
 fn run(seq: &Sequence, params: Option<SlamParams>, loops: bool) -> SlamFrontEnd {
     let mut fe = SlamFrontEnd::new(params, loops).unwrap();
     for i in 0..seq.len() {
-        fe.add(seq.t[i], seq.odom[i], &seq.scan(i), seq.cam_h[i], seq.cam_heading[i], seq.glance[i])
-            .unwrap();
+        fe.add(
+            seq.t[i],
+            seq.odom[i],
+            &seq.scan(i),
+            seq.cam_h[i],
+            seq.cam_heading[i],
+            seq.glance[i],
+        )
+        .unwrap();
     }
     fe.finish().unwrap();
     fe
@@ -67,10 +74,17 @@ fn loop_closure_beats_odometry_without_false_match() {
         assert!(slam.ate_anchored_rmse < 0.15 && slam.ate_anchored_rmse < 0.6 * odo.ate_anchored_rmse);
         let errs = edge_errors(&fe, &seq);
         assert!(!errs.is_empty());
-        assert!(errs.iter().all(|&(a, b)| a < FALSE_M && b < FALSE_DEG), "{errs:?}");
+        assert!(
+            errs.iter().all(|&(a, b)| a < FALSE_M && b < FALSE_DEG),
+            "{errs:?}"
+        );
         assert!(fe.loop_scales().iter().all(|&s| s > 0.9));
         let t = fe.map_to_odom();
-        assert!(same_poses(&[compose(t, seq.odom[seq.len() - 1])], &[fe.pose().unwrap()], 1e-9));
+        assert!(same_poses(
+            &[compose(t, seq.odom[seq.len() - 1])],
+            &[fe.pose().unwrap()],
+            1e-9
+        ));
     }
 }
 
@@ -117,7 +131,10 @@ fn deterministic() {
     let (a, b) = (run(&seq, None, true), run(&seq, None, true));
     assert_eq!(a.poses(), b.poses());
     let key = |f: &SlamFrontEnd| -> Vec<(usize, String, Option<Pose3>)> {
-        f.matches.iter().map(|x| (x.query, x.reason.clone(), x.pose)).collect()
+        f.matches
+            .iter()
+            .map(|x| (x.query, x.reason.clone(), x.pose))
+            .collect()
     };
     assert_eq!(key(&a), key(&b));
 }
@@ -153,7 +170,12 @@ fn corridor_gets_no_wrong_lateral_correction() {
     let mut fe = run(&seq, None, true);
     assert!(fe.stats().spins >= 3);
     let gt = m::anchor(seq.gt.as_ref().unwrap(), &seq.odom);
-    let lat = |p: &[Pose3]| p.iter().zip(&gt).map(|(a, b)| (a[1] - b[1]).abs()).fold(0.0, f64::max);
+    let lat = |p: &[Pose3]| {
+        p.iter()
+            .zip(&gt)
+            .map(|(a, b)| (a[1] - b[1]).abs())
+            .fold(0.0, f64::max)
+    };
     let poses = fe.poses();
     assert!(lat(&poses) <= lat(&seq.odom) + 0.03);
     for (e_m, e_deg) in edge_errors(&fe, &seq) {
@@ -183,7 +205,9 @@ fn feed(fe: &mut SlamFrontEnd, poses: &[Pose3]) {
 }
 
 fn turn(x: f64, y: f64, th0: f64, dth: f64, n: usize) -> Vec<Pose3> {
-    (0..n).map(|k| [x, y, th0 + dth * (k + 1) as f64 / n as f64]).collect()
+    (0..n)
+        .map(|k| [x, y, th0 + dth * (k + 1) as f64 / n as f64])
+        .collect()
 }
 
 fn drive(x0: f64, y0: f64, th: f64, dist: f64, n: usize) -> Vec<Pose3> {

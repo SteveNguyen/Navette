@@ -71,7 +71,10 @@ fn frames_rebuild_a_navette_scan() {
     assert_eq!(bits(&scan.obstacle), row(&seq().scans.obstacle));
     assert_eq!(bits(&scan.floor), row(&seq().scans.floor));
     assert_eq!(bits(&scan.closest), row(&seq().scans.closest));
-    assert_eq!(bits(&scan.free()), bits(&to_scan(&scan_dict(&scan)).unwrap().free()));
+    assert_eq!(
+        bits(&scan.free()),
+        bits(&to_scan(&scan_dict(&scan)).unwrap().free())
+    );
 }
 
 #[test]
@@ -113,7 +116,11 @@ fn scenario_scans_see_the_walls() {
     for i in 0..s.len() {
         let r = i * n..(i + 1) * n;
         assert_eq!(s.scans.seen[r.clone()].iter().filter(|&&x| x).count(), 34);
-        let obst: Vec<f64> = s.scans.obstacle[r.clone()].iter().copied().filter(|x| x.is_finite()).collect();
+        let obst: Vec<f64> = s.scans.obstacle[r.clone()]
+            .iter()
+            .copied()
+            .filter(|x| x.is_finite())
+            .collect();
         assert!(!obst.is_empty() && obst.iter().all(|&x| x >= 0.34));
         n_obst.push(obst.len());
         for (k, &seen) in s.scans.seen[r.clone()].iter().enumerate() {

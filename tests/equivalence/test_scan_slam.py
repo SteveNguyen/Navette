@@ -240,15 +240,13 @@ def same_map(a, b_dict):
 def test_map_files_cross_load(tmp_path, seed, loops):
     seq, py, rs = run_both(seed, loops)
     meta = {"home": "flat", "runs": ["r1"], "T": [0.1, -0.2, 0.3]}
-    # the same front end's map, saved by each: the same arrays, byte for byte (poses to TOL: see run_both)
+    # the same front end's map, saved by each: the same arrays, byte for byte
     pm = mapstore.from_frontend(py, meta=meta)
     mapstore.save(str(tmp_path / "py.npz"), pm)
     rs.save_map(str(tmp_path / "rs.npz"), json.dumps(meta))
     a, b = npy_members(str(tmp_path / "py.npz")), npy_members(str(tmp_path / "rs.npz"))
     assert a.keys() == b.keys()
-    assert all(a[k] == b[k] for k in a if k != "sub_pose.npy")
-    with np.load(tmp_path / "py.npz") as za, np.load(tmp_path / "rs.npz") as zb:
-        assert maxdiff(za["sub_pose"], zb["sub_pose"]) < TOL
+    assert all(a[k] == b[k] for k in a), [k for k in a if a[k] != b[k]]
     # Python's file in Rust, Rust's in Python
     same_map(mapstore.load(str(tmp_path / "py.npz")), R.map_load(str(tmp_path / "py.npz")))
     back = mapstore.load(str(tmp_path / "rs.npz"))

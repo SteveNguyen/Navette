@@ -55,7 +55,11 @@ fn compose_inverse_relative() {
     let (a, b) = ([1.0, 2.0, 0.7], [-0.3, 0.5, -2.0]);
     approx3(compose(a, m::inverse(a)), [0.0; 3], 1e-12);
     approx3(compose(a, m::relative(a, b)), b, 1e-12);
-    approx3(compose([0.0, 0.0, PI / 2.0], [1.0, 0.0, 0.0]), [0.0, 1.0, PI / 2.0], 1e-12);
+    approx3(
+        compose([0.0, 0.0, PI / 2.0], [1.0, 0.0, 0.0]),
+        [0.0, 1.0, PI / 2.0],
+        1e-12,
+    );
 }
 
 #[test]
@@ -99,7 +103,10 @@ fn alignment_is_least_squares_without_scale() {
     assert!(close(a.t[2], 0.0, 1e-9));
     let xy: Vec<[f64; 2]> = r.iter().map(|p| [p[0], p[1]]).collect();
     let c = m::mean_rows(&xy);
-    let d2: Vec<f64> = xy.iter().map(|p| (p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2)).collect();
+    let d2: Vec<f64> = xy
+        .iter()
+        .map(|p| (p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2))
+        .collect();
     let want = 0.1 * m::np_mean(&d2).sqrt();
     assert!(close(a.rmse, want, 1e-6 * want));
 }
