@@ -8,8 +8,8 @@
 # Known limit of this runtime on this robot: the duck waddles. Walking, its camera pitches and rolls +-7 deg at
 # ~1.5 Hz with head gyro spikes of 5-7 rad/s, and a frame taken mid-step puts the floor at the wrong distance
 # (1 deg of pitch at 0.24 m height is tens of cm at 1-2 m). The runtime maps every frame; its tilt trust
-# (perception.up_g_s, the core's TiltTrust) only shortens the range it trusts. Map standing still first (IDLE:
-# the loop maps without a START; turn the duck's head with the pad), then explore slowly and compare.
+# (perception.up_g_s, the core's TiltTrust) only shortens the range it trusts. So [survey]: frames go into the map
+# only standing still, and the duck stops now and then to sweep its head slowly.
 
 [robot]
 name = "microduck"
@@ -93,13 +93,28 @@ timeout_s = 2.0
 preview_s = 1.0
 
 [glance]
-# No glance: the adapter gives no head.
+# Unused: the duck's head turns (the survey) but does not glance down (the adapter's head: glances = False).
 n_frames = 2
 settle_s = 0.3
 cooldown_s = 5.0
 moved_m = 0.1
 turned_deg = 20.0
 retries = 2
+
+[survey]
+# Map only standing still (runtime.survey): the walking camera shakes. Still = no command sent and the legs'
+# odometry under 2 cm/s and 3 deg/s for still_s (the gait settles in well under a second once the twist is zero).
+# A survey at START and every 0.5 m or 60 deg: map ahead for settle_s, then sweep the head 35 deg each side (as
+# far as robotd's own idle look-around goes) at 15 deg/s: ~11 s a stop.
+enabled = true
+still_s = 1.0
+still_v = 0.02
+still_w = 0.05
+every_m = 0.5
+every_deg = 60.0
+yaw_deg = 35.0
+yaw_rate_dps = 15.0
+settle_s = 1.0
 
 [adapter]
 # The duck's sockets as forwarded by the ssh tunnel (on the duck itself: /run/robotd.sock and
@@ -111,3 +126,7 @@ floor_hz = 0
 # robot.state is stamped this much earlier than the camera and the head IMU for the same motion (measured: 21 ms
 # standing, 22 walking).
 state_lead_s = 0.021
+# The head's navigation pose, [neck_pitch, head_pitch, head_yaw, head_roll] in rad (robot.head): held through the
+# run, turned by the survey. All zero: the head's rest, where navd navigated. Remove it to leave the head alone
+# (no head: the survey then maps straight ahead only).
+head_nav = [0.0, 0.0, 0.0, 0.0]

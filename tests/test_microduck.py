@@ -67,6 +67,8 @@ class FakeDuck:
         self.head_pitch = lambda t: 0.0  # extra head pitch (rad) at time t, on the true (camera) clock
         self.state_lead_s = 0.021
         self.moves = []
+        self.heads = []  # (time, robot.head params)
+        self.head_yaw = 0.0  # measured: follows the last robot.head at once
         self.stop = threading.Event()
         self.servers = [self._serve(self.robot_path, self._robot_client), self._serve(self.media_path, self._media_client)]
         self.t_last = time.monotonic()
@@ -124,6 +126,7 @@ class FakeDuck:
                     "safety": {"fallen": False, "gravity": [0, 0, -1.0]},
                     "odom": {"position": [self.x, self.y, 0.119], "yaw": self.yaw},
                     "head": [0.0, PITCH_DOWN, 0.0, 0.0], "autonomous": self.autonomous,
+                    "joints": [0.0] * 7 + [self.head_yaw] + [0.0] * 7,
                     "frames": {"camera": {"pos": CAM_POS, "quat": quat_of(R_head @ CV_IN_HEAD)},
                                "head_imu": {"pos": [0.07, 0, 0.1], "quat": quat_of(R_head @ SENSOR_IN_HEAD)}}}
 
@@ -141,6 +144,10 @@ class FakeDuck:
                     self.moves.append((p["vx"], p["vyaw"]))
                     if not self.pad:
                         self.twist, self.twist_t, self.source = (p["vx"], p["vyaw"]), time.monotonic(), "navette"
+            elif m == "robot.head":
+                with self.lock:
+                    self.heads.append((time.monotonic(), msg["params"]))
+                    self.head_yaw = msg["params"]["head_yaw"]
             elif m == "robot.subscribe":
                 self._stream(c, 50, lambda: ("robot.state", self.state()))
                 return
@@ -370,3 +377,60 @@ def test_the_preview_draws_the_mask_without_a_picture():
     assert img.shape == (360, 1000, 3)
     assert img[10, 600].tolist() == [preview.NO_PICTURE] * 3 and img[350, 300, 1] > img[350, 300, 0]
     assert preview.jpeg(img)
+
+
+def until(cond, timeout_s=3.0):
+    t_end = time.monotonic() + timeout_s
+    while not cond():
+        if time.monotonic() > t_end:
+            return False
+        time.sleep(0.01)
+    return True
+
+
+def test_the_head_is_held_at_its_navigation_pose_and_turned_by_look_yaw(duck):
+    robot = open_duck(duck)
+    head = robot.head
+    try:
+        assert head is not None and head.glances is False
+        t0 = time.monotonic()
+        assert until(lambda: len(duck.heads) >= 10)
+        rate = len(duck.heads) / (duck.heads[-1][0] - duck.heads[0][0] + 0.05)
+        assert rate > 5, "resent several times a second: robotd's idle look-around (after 2 s) stays off"
+        assert time.monotonic() - t0 < 2.0
+        assert duck.heads[-1][1] == {"neck_pitch": 0.0, "head_pitch": 0.0, "head_yaw": 0.0, "head_roll": 0.0}
+        assert until(head.is_back)
+        head.look_yaw(0.4)
+        assert until(lambda: duck.heads[-1][1]["head_yaw"] == pytest.approx(0.4))
+        assert until(lambda: not head.is_back()), "measured: turned"
+        head.look_back()
+        assert until(head.is_back)
+        with pytest.raises(NotImplementedError):
+            head.look_down()
+    finally:
+        robot.close()
+    n = len(duck.heads)
+    time.sleep(0.3)
+    assert len(duck.heads) == n, "nothing sent after close"
+    assert duck.heads[-1][1]["head_yaw"] == 0.0, "left at the navigation pose"
+
+
+def test_without_head_nav_the_head_is_left_alone(duck):
+    cfg = config.load(ROBOT_TOML)
+    adapter = {k: v for k, v in cfg.adapter.items() if k != "head_nav"}
+    adapter.update(robot_socket=duck.robot_path, media_socket=duck.media_path)
+    import dataclasses
+
+    robot = open_robot(dataclasses.replace(cfg, adapter=adapter), None, log=lambda m: None)
+    try:
+        time.sleep(0.3)
+        assert robot.head is None and duck.heads == []
+    finally:
+        robot.close()
+
+
+def test_the_duck_config_surveys_with_the_head():
+    cfg = config.load(ROBOT_TOML)
+    s = cfg.survey
+    assert s.enabled and s.yaw_deg > 0 and s.yaw_rate_dps <= 20.0 and s.still_s >= 0.5
+    assert len(cfg.adapter["head_nav"]) == 4

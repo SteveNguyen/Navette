@@ -18,11 +18,15 @@ Running it from a laptop (this repository; nothing moves before START on the pag
 
     uv sync --extra page
     (the ssh tunnel above, in another terminal)
-    uv run python -m navette.runtime --robot robots/microduck.toml --out runs --dry-run   # first: nothing sent
+    uv run python -m navette.runtime --robot robots/microduck.toml --out runs --dry-run   # first: legs not moved
     uv run python -m navette.runtime --robot robots/microduck.toml --out runs
 
 then http://localhost:8090. The legs are refused while another client holds them: switch the pad off and stop
 the duck's own navigation (navd) first. A run folder shows the room: keep it off shared storage.
+
+The config's [survey] maps only standing still: at START (and every 0.5 m or 60 deg) the duck stops and sweeps
+its head slowly, and frames taken while it walks never go into the map. The head is the adapter's from open to
+close (held straight ahead, turned by the survey), in a dry run too: only the legs are dry.
 """
 
 

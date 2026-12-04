@@ -6,7 +6,9 @@
            the kinematic mount. It sits on the head with the camera: the Imu contract's "fixed to the camera".
   base     the legs: robot.move twists to robotd, odometry from robot.state. robotd's dead-man zeroes a twist
            nobody renews.
-  head     none: the duck's head is left where it is (the pad or robotd hold it), and no glance.
+  head     with [adapter] head_nav: held at that pose (robot.head at HEAD_HZ, which also keeps robotd's idle
+           look-around off: it moves the head of a duck left standing), turned by the [survey] sweep (look_yaw);
+           it cannot glance down (glances False). Without head_nav: none, the head is left where it is.
 
 Timing, measured on the DVT (cream-dvt-antoine, 2026-12-04, recordings of `robotctl nav record`):
   - the floor masks' capture stamps and the head IMU's stamps agree within +-5 ms (head yaw steps: the masks'
@@ -33,6 +35,10 @@ STATE_STALE_S = 1.0      # robot.state older than this: robotd is not answering
 ODOM_SPAN_S = 0.2        # measured speed: odometry over this span
 OPEN_TIMEOUT_S = 10.0
 WALKING = ("walk", "stand")  # policies whose legs take a twist; anything else is somebody's choice
+HEAD_HZ = 20.0           # robot.head resent this often (robotd's idle look-around waits for 2 s without one)
+HEAD_MOVE_S = 0.8        # a move back from a 0.6 rad sweep under robotd's head smoothing ([control] head_alpha 0.2)
+HEAD_BACK_RAD = 0.05     # measured head yaw this close to the navigation pose: back
+HEAD_YAW = 7             # head_yaw in robot.state's joints (duck-ipc-proto JOINT_NAMES)
 
 
 def qmat(q):
@@ -287,11 +293,65 @@ class DuckBase:
         return BaseStatus(DRIVING)
 
 
+class DuckHead:
+    """The Head (navette.interfaces) for the [survey] sweep: [neck_pitch, head_pitch, head_yaw, head_roll] = nav,
+    plus a yaw while the survey turns it. A thread resends the target at HEAD_HZ until close()."""
+
+    glances = False
+    move_s = HEAD_MOVE_S
+
+    def __init__(self, state, commands, nav, log):
+        self.state, self.commands, self.nav, self.log = state, commands, [float(v) for v in nav], log
+        self.yaw = 0.0
+        self.stop_event = threading.Event()
+        self._said = None
+        self.thread = threading.Thread(target=self._run, name="duck-head", daemon=True)
+        self.thread.start()
+
+    def _target(self):
+        n = self.nav
+        return {"neck_pitch": n[0], "head_pitch": n[1], "head_yaw": n[2] + self.yaw, "head_roll": n[3]}
+
+    def _run(self):
+        while not self.stop_event.wait(1.0 / HEAD_HZ):
+            try:
+                self.commands.send("robot.head", self._target())
+                self._said = None
+            except OSError as e:
+                if repr(e) != self._said:
+                    self.log(f"microduck: robot.head: {e!r}")
+                    self._said = repr(e)
+
+    def look_down(self):
+        raise NotImplementedError("the duck's head does not glance (glances = False)")
+
+    def look_yaw(self, yaw):
+        self.yaw = float(yaw)
+
+    def look_back(self):
+        self.yaw = 0.0
+
+    def is_back(self):
+        p = self.state.latest()
+        joints = (p or {}).get("joints") or []
+        return len(joints) > HEAD_YAW and abs(joints[HEAD_YAW] - self.nav[2]) < HEAD_BACK_RAD
+
+    def close(self):
+        """Back to the navigation pose, and robot.head no longer sent (robotd keeps that last target)."""
+        self.yaw = 0.0
+        self.stop_event.set()
+        self.thread.join(timeout=1.0)
+        try:
+            self.commands.send("robot.head", self._target())
+        except OSError:
+            pass
+
+
 class Microduck:
     """The Robot (navette.interfaces). Built by open_robot."""
 
-    def __init__(self, camera, imu, base, feeds, commands, meta, log):
-        self.camera, self.imu, self.base, self.head = camera, imu, base, None
+    def __init__(self, camera, imu, base, feeds, commands, meta, log, head=None):
+        self.camera, self.imu, self.base, self.head = camera, imu, base, head
         self.feeds, self.commands, self._meta, self.log = feeds, commands, meta, log
 
     def on_stop(self, stop):
@@ -304,6 +364,8 @@ class Microduck:
     def close(self):
         for f in self.feeds:
             f.stop()
+        if self.head is not None:
+            self.head.close()
         if self.base is not None:
             try:
                 self.base.stop()
@@ -323,8 +385,9 @@ def _wait(what, cond, feeds, timeout_s=OPEN_TIMEOUT_S):
 
 
 def open_robot(cfg, out_dir, dry_run=False, use_base=True, log=print, record="all"):
-    """The live robot, from the duck's daemons. Moves nothing: the legs only move after a START, and the head is
-    left alone."""
+    """The live robot, from the duck's daemons. The legs only move after a START. With [adapter] head_nav the head
+    is held at that pose from here on (the survey turns it), even in a dry run (only the legs are dry); without
+    it, the head is left alone."""
     a = cfg.adapter
     clock = DuckClock()
     state = State(clock, a["state_lead_s"])
@@ -349,7 +412,7 @@ def open_robot(cfg, out_dir, dry_run=False, use_base=True, log=print, record="al
     imu_feed = Feed(a["robot_socket"], request("head_imu.stream"), "head_imu.frame", imu.on_message, log,
                     name="head_imu")
     feeds.append(imu_feed)
-    commands = None
+    commands, head = None, None
     try:
         _wait("robot.state", lambda: state.latest() is not None, feeds)
         floor_feed.start()
@@ -359,9 +422,14 @@ def open_robot(cfg, out_dir, dry_run=False, use_base=True, log=print, record="al
         camera_holder["camera"] = camera
         _wait("head IMU sample", lambda: bool(imu.samples), feeds)
         base = None
-        if use_base:
+        if use_base or a.get("head_nav") is not None:
             commands = Commands(a["robot_socket"], CLIENT, API_VERSION, log)
+        if use_base:
             base = DuckBase(state, clock, commands, dry_run, log)
+        if a.get("head_nav") is not None:
+            if len(a["head_nav"]) != 4:
+                raise ValueError("[adapter] head_nav: [neck_pitch, head_pitch, head_yaw, head_roll], rad")
+            head = DuckHead(state, commands, a["head_nav"], log)
         p = state.latest()
         meta = {"script": "navette.robots.microduck", "intrinsics": camera.intrinsics,
                 "mask_shape": list(camera.mask_shape), "policy": p.get("policy"), "head": p.get("head"),
@@ -369,10 +437,12 @@ def open_robot(cfg, out_dir, dry_run=False, use_base=True, log=print, record="al
                 "R_cam_imu": imu_to_camera(p).tolist(), "T_base_cam": camera_pose(p).tolist()}
         log(f"microduck: robot.state, floor ({camera.mask_shape[1]}x{camera.mask_shape[0]}) and head IMU flowing; "
             f"policy {p.get('policy')}")
-        return Microduck(camera, imu, base, feeds, commands, meta, log)
+        return Microduck(camera, imu, base, feeds, commands, meta, log, head)
     except BaseException:
         for f in feeds:
             f.stop()
+        if head is not None:
+            head.stop_event.set()
         if commands is not None:
             commands.close()
         raise

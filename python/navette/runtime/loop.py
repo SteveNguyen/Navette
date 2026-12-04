@@ -35,6 +35,7 @@ from navette.runtime.glance import Glance
 from navette.runtime.localization import OdometryLocalization
 from navette.runtime.pitch_check import PitchCheck, zone_ahead
 from navette.runtime.stuck_check import StuckCheck, small_gray
+from navette.runtime.survey import HOLD as SURVEY_HOLD, LOOK as SURVEY_LOOK, Still, Survey, still_now
 from navette.runtime.up import LiveUp
 
 # steps.csv columns shared by the robot run and the replay (step_row)
@@ -538,10 +539,17 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
 
             live = SlamLive(slam, log)
         glance, glance_pending = None, False
-        if robot.head is not None:
+        if robot.head is not None and getattr(robot.head, "glances", True):  # a head may only turn (survey)
             g = cfg.glance
             glance = Glance(robot.head, g.n_frames, g.settle_s, g.cooldown_s, g.moved_m, g.turned_deg, g.retries)
         hold = NavOut(0.0, 0.0, 0.0, 0.0, "GLANCE", False)  # zero velocity while the head glances
+        # [survey]: frames into the map only standing still, and stops that sweep the head (runtime.survey). The
+        # navigator's clock leaves out the survey's stops (paused), so its timers (blocked_s, ...) count driving
+        survey = Survey(cfg.survey, robot.head) if cfg.survey.enabled else None
+        still = Still(cfg.survey.still_s)
+        survey_pending, calm = False, True
+        survey_hold = NavOut(0.0, 0.0, 0.0, 0.0, "SURVEY", False)
+        paused, t_seen, nav_t_prev = 0.0, None, None
         preview = _preview_or_none(log)
         t0, t_prev, t_preview, preview_ms, w0 = None, None, 0.0, 0.0, None
         mount_checked = False
@@ -569,6 +577,7 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
             in_read = sum(frame.ms.values())  # the adapter's own stages inside read()
             wait_ms, w0 = (w1 - w0) * 1e3 - in_read, None
             t = frame.t
+            dt_frame, t_seen = (0.0 if t_seen is None else max(t - t_seen, 0.0)), t
             if ctrl.state == ctl.IDLE:
                 if idle_since is None and slam is not None:  # just stopped: save the map now, not only at exit
                     slam.request_checkpoint()
@@ -610,6 +619,10 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
             if ctrl.run != nav_run:  # START: a new navigator from here (the mode chosen with it), empty map
                 mode = status.behaviour
                 prev, nav, nav_run, t_prev = nav, make_navigator(odometry, nav_behaviour(mode)), ctrl.run, None
+                nav_t_prev = None
+                if survey is not None:  # look around before moving (the operator drives in teleop)
+                    survey.cancel()
+                    survey_pending = mode != "teleop"
                 # same odometry frame (not carried, nor stuck, since: the same SLAM chunk): what was seen still holds.
                 # Explore too (robot 1, 2026-11-29: each START began with an empty map, re-explored the kitchen it
                 # started in and never got to the living room)
@@ -643,6 +656,40 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
                 g = "move"  # hold, frame not used
             ms_tail = [f"{wait_ms:.1f}", f"{frame.ms.get('head', 0.0):.1f}", f"{(w3 - w2) * 1e3:.1f}",
                        f"{frame.ms.get('save', 0.0):.1f}"]
+            sv = None
+            if survey is not None:
+                calm = still.update(t, still_now(cfg.survey, ctrl.sent, odom.v, odom.w))
+                nav.set_mapping(calm)
+                if ctrl.state not in (ctl.STARTING, ctl.DRIVING):  # stopped: no survey
+                    survey_pending = False
+                    if survey.active:
+                        survey.cancel()
+                elif survey_pending and ctrl.state == ctl.DRIVING:  # after the stand-up, as the glance
+                    survey_pending = not survey.begin(t)
+                if g is None and survey.active:
+                    sv = survey.frame(t, calm, (x, y, th))
+                    if survey.failed:
+                        log("survey: head not back ahead after its move back")
+                        survey.failed = False
+                if g is None and sv is None and survey_pending:
+                    sv = SURVEY_HOLD
+            if sv is not None:  # surveying: hold still; frames of a still base into the map only
+                paused += dt_frame
+                t0 = t if t0 is None else t0
+                if sv == SURVEY_LOOK:
+                    c0 = time.perf_counter()
+                    floor = camera.segment(frame)
+                    c1 = time.perf_counter()
+                    scan = fs.scan(floor, up_c, cam_h)
+                    c2 = time.perf_counter()
+                    nav.observe(t - paused, pose, scan, cam_h)
+                    steps_w.writerow(step_row(t - t0, frame.index, pose, cam_h, pitch_down_deg(up_c), survey_hold,
+                                              ((c1 - c0) * 1e3, (c2 - c1) * 1e3, (time.perf_counter() - c2) * 1e3))
+                                     + [ctrl.state, nav_run, "0.0000", imu.name, ""] + ms_tail + [""]
+                                     + attitude_row(up_c) + [mode] + target_row(nav))
+                ctrl.set_nav(survey_hold, t, nav_run)
+                status.nav_state = "SURVEY"
+                continue
             if g is not None:  # glancing: hold still; settled head-down frames go into the map only
                 t0 = t if t0 is None else t0
                 if g == "look":
@@ -664,7 +711,9 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
             c1 = time.perf_counter()
             scan = fs.scan(floor, up_c, cam_h)
             c2 = time.perf_counter()
-            dt = 0.1 if t_prev is None else t - t_prev
+            nav_t = t - paused  # t itself unless a [survey] stopped the robot
+            dt = 0.1 if nav_t_prev is None else nav_t - nav_t_prev
+            nav_t_prev = nav_t
             # the measured motion matters to a balancing base only (it pitches when it accelerates)
             a, v, w = motion.update(odom, dt) if base is not None and base.balancing else (0.0, 0.0, 0.0)
             v_prev = ctrl.sent[0]
@@ -705,7 +754,10 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
                 ctrl.notice = why
                 if slam is not None:
                     slam.mark_stuck(t)
-            out = nav.step(t, dt, pose, scan, cam_h, a, v, w, v_prev)
+            out = nav.step(nav_t, dt, pose, scan, cam_h, a, v, w, v_prev)
+            if survey is not None and mode != "teleop" and ctrl.state == ctl.DRIVING and not survey.active \
+                    and survey.due((x, y, th)):
+                survey.begin(t)  # driven every_m or turned every_deg: stop and look around
             if live is not None:
                 live.poll(nav)  # between navigator calls: a corrected map swapped in, or its rebuild started
             c3 = time.perf_counter()

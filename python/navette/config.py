@@ -148,6 +148,25 @@ class Slam:
     xfeat_width: int     # its input width (px; the model's: 320 for xfeat_320x160, 640 for xfeat_640x352)
 
 
+@dataclass(frozen=True)
+class Survey:
+    """Map only standing still, sweeping the head slowly (navette.runtime.survey). Optional table: absent = off,
+    and nothing changes. For a robot whose camera shakes while it moves (a legged robot): its frames go into the
+    map only once the base has been still for still_s; every every_m driven or every_deg turned (and at each
+    START, unless teleop) it stops, maps straight ahead for settle_s, then sweeps the head to yaw_deg left and
+    right at yaw_rate_dps (if the adapter's Head has look_yaw), every frame into the map."""
+    enabled: bool
+    still_s: float       # s the base must have been still (no command sent, odometry under still_v, still_w)
+    still_v: float       # m/s: odometry speed that counts as still
+    still_w: float       # rad/s: odometry turn rate that counts as still
+    every_m: float       # m driven since the last survey that starts the next (0: never on that count)
+    every_deg: float     # deg turned since the last survey that starts the next (0: never on that count)
+    yaw_deg: float       # deg of head yaw each side (0: straight ahead only)
+    yaw_rate_dps: float  # deg/s of the head sweep
+    settle_s: float      # s mapped straight ahead before the sweep, and waited after the head's move back
+
+
+SURVEY_OFF = Survey(False, 0.0, 0.02, 0.05, 0.0, 0.0, 0.0, 20.0, 0.0)
 SLAM_OFF = Slam(False, "~/navette/maps", "", 0.4, 380.0, 30.0, False, "votes", "", 320)
 RELOC_METHODS = ("votes", "geo")
 
@@ -168,6 +187,7 @@ class Config:
     glance: Glance
     adapter: dict
     slam: Slam = SLAM_OFF
+    survey: Survey = SURVEY_OFF
 
     def safety_params(self):
         """Keyword arguments of navette.SafetyParams. The latency is the oldest perception the watchdog lets
@@ -192,8 +212,9 @@ BEHAVIOURS = ("explore", "forward", "teleop")
 _NUMBER = {"float": (int, float), "int": (int,), "str": (str,)}
 # Ranges: every number is finite and >= 0; these are > 0 (a zero would divide, never time out, or stop
 # nothing), and the page port is a port.
-_OPTIONAL = {"slam": Slam}  # tables that may be absent (then: their *_OFF default)
+_OPTIONAL = {"slam": Slam, "survey": Survey}  # tables that may be absent (then: their *_OFF default)
 _POSITIVE = {"safety": ("v_max", "decel", "step", "n_speeds"), "slam": ("look_w", "look_deg", "view_deg"),
+             "survey": ("still_v", "still_w", "yaw_rate_dps"),
              "perception": ("stale_s", "imu_max_age_s", "near_k", "near_n", "map_size_m"),
              "camera": ("body_z",), "explore": ("spin_w_min",), "teleop": ("timeout_s",),
              "controller": ("v_max", "w_max", "cmd_hz", "start_timeout_s"),

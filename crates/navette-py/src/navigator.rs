@@ -321,6 +321,12 @@ impl PyNavigator {
         self.inner.request_look();
     }
 
+    /// Whether the next steps add their frame to the map (on at creation). Off, a step still plans and checks
+    /// its command against the map and its own scan; only the map update is skipped. observe() is not affected.
+    fn set_mapping(&mut self, on: bool) {
+        self.inner.set_mapping(on);
+    }
+
     /// Go to (x, y) (fixed frame) and turn to heading theta (rad) instead of exploring ("explore" behaviour):
     /// planned on the whole grid, unknown cells traversable, the grid's prior walls (set_prior) a cost where
     /// not seen free; at the goal the robot turns to theta, then the output is finished (as when there is no path).
