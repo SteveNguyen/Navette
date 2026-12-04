@@ -375,6 +375,34 @@ impl FakeBase {
     pub fn set_low_battery(&self, low: bool) {
         locked(&self.inner).low_battery = low;
     }
+    /// The refusal text (None: start() does not refuse).
+    pub fn refuse(&self) -> Option<String> {
+        locked(&self.inner).refuse.clone()
+    }
+    pub fn low_battery(&self) -> bool {
+        locked(&self.inner).low_battery
+    }
+    /// Python's `_session`: a drive session is open.
+    pub fn session(&self) -> bool {
+        locked(&self.inner).session
+    }
+    pub fn set_session(&self, on: bool) {
+        locked(&self.inner).session = on;
+    }
+    /// Python's `_t_start`.
+    pub fn t_start(&self) -> f64 {
+        locked(&self.inner).t_start
+    }
+    pub fn set_t_start(&self, t: f64) {
+        locked(&self.inner).t_start = t;
+    }
+    /// Python's `_fault`: the scripted fault's text, None: none.
+    pub fn fault_text(&self) -> Option<String> {
+        locked(&self.inner).fault.clone()
+    }
+    pub fn set_fault_text(&self, text: Option<&str>) {
+        locked(&self.inner).fault = text.map(str::to_owned);
+    }
     /// ("start",), ("command", v, w), ("stop",), ("park",)
     pub fn calls(&self) -> Vec<Call> {
         locked(&self.inner).calls.clone()
@@ -591,6 +619,24 @@ impl FakeCamera {
         }
     }
 
+    /// Replace the viewing rays (Python: `camera.rays = ...`): segment() follows them.
+    pub fn set_rays(&mut self, rays: Vec<[f64; 3]>, rays_low: Vec<[f64; 3]>) {
+        self.rays = Arc::new(rays);
+        self.rays_low = Arc::new(rays_low);
+    }
+    /// Python's `index` (the next frame's) and `t_next`.
+    pub fn index(&self) -> i64 {
+        locked(&self.state).index
+    }
+    pub fn set_index(&self, index: i64) {
+        locked(&self.state).index = index;
+    }
+    pub fn t_next(&self) -> f64 {
+        locked(&self.state).t_next
+    }
+    pub fn set_t_next(&self, t: f64) {
+        locked(&self.state).t_next = t;
+    }
     pub fn t_base_cam(&self) -> Mat4 {
         locked(&self.state).t_base_cam
     }

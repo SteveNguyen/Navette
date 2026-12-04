@@ -130,6 +130,8 @@ struct Inner {
     out_t: Option<f64>,
     t_state: f64,
     t_page: f64,
+    /// set_page_timeout_s: replaces page_timeout_s (Python sets the attribute on a running controller)
+    page_timeout_s: Option<f64>,
     status: Option<BaseStatus>,
     on_command: OnCommand,
 }
@@ -210,6 +212,7 @@ impl Controller {
                 out_t: None,
                 t_state: now,
                 t_page: f64::NEG_INFINITY,
+                page_timeout_s: None,
                 status: None,
                 on_command: p.on_command.unwrap_or_else(|| Box::new(|_| {})),
             }),
@@ -281,6 +284,16 @@ impl Controller {
     }
 
     /// Heartbeat from the page / control handle (any thread).
+    /// The page dead-man's timeout in force: page_timeout_s, or what set_page_timeout_s set.
+    pub fn page_timeout(&self) -> f64 {
+        self.lock().page_timeout_s.unwrap_or(self.page_timeout_s)
+    }
+
+    /// Change the page dead-man's timeout of a running controller (0: none). Python sets the attribute.
+    pub fn set_page_timeout_s(&self, s: f64) {
+        self.lock().page_timeout_s = Some(s);
+    }
+
     pub fn page_alive(&self) {
         let now = self.now();
         self.lock().t_page = now;
@@ -416,11 +429,9 @@ impl Controller {
             return Ok(());
         }
         let active = matches!(g.state, CtrlState::Starting | CtrlState::Driving);
-        if active && self.page_timeout_s > 0.0 && now - g.t_page > self.page_timeout_s {
-            return self.halt(
-                g,
-                &format!("phone page silent for {:.0} s (WiFi?)", self.page_timeout_s),
-            );
+        let page_timeout_s = g.page_timeout_s.unwrap_or(self.page_timeout_s);
+        if active && page_timeout_s > 0.0 && now - g.t_page > page_timeout_s {
+            return self.halt(g, &format!("phone page silent for {page_timeout_s:.0} s (WiFi?)"));
         }
         if active {
             if let Some(st) = &st {

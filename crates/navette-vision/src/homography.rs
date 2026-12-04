@@ -16,7 +16,7 @@
 // same operations in the same order, NaN handled as OpenCV's comparisons handle it).
 #![allow(clippy::needless_range_loop, clippy::neg_cmp_op_on_partial_ord)]
 
-use crate::cvcore::{self, det3, inv3, mul3, transpose3};
+use crate::cvcore::{self, det3, gemm3, inv3, mul3, transpose3};
 use crate::fundamental::M3;
 use crate::ptsetreg::{have_collinear_points, run_ransac, Callback};
 
@@ -83,7 +83,7 @@ fn dlt(m_src: &[[f32; 2]], m_dst: &[[f32; 2]]) -> Option<M3> {
         let ly = [0.0, 0.0, 0.0, xx, yy, 1.0, -y * xx, -y * yy, -y];
         for j in 0..9 {
             for k in j..9 {
-                ltl[j * 9 + k] += lx[j] * lx[k] + ly[j] * ly[k];
+                ltl[j * 9 + k] += lx[j].mul_add(lx[k], ly[j] * ly[k]);
             }
         }
     }
@@ -99,8 +99,9 @@ fn dlt(m_src: &[[f32; 2]], m_dst: &[[f32; 2]]) -> Option<M3> {
         [v[75], v[76], v[77]],
         [v[78], v[79], v[80]],
     ];
-    let htemp = mul3(&inv_hnorm, &h0);
-    let mut h = mul3(&htemp, &hnorm2);
+    // Mat products
+    let htemp = gemm3(&inv_hnorm, &h0);
+    let mut h = gemm3(&htemp, &hnorm2);
     let s = scale_for(h[2][2]);
     for row in h.iter_mut() {
         for x in row.iter_mut() {
@@ -117,10 +118,10 @@ fn reprojection_errors(m_src: &[[f32; 2]], m_dst: &[[f32; 2]], h: &M3) -> Vec<f3
         .iter()
         .zip(m_dst)
         .map(|(mm, m)| {
-            let ww = 1.0f32 / (hf[6] * mm[0] + hf[7] * mm[1] + hf[8]);
-            let dx = (hf[0] * mm[0] + hf[1] * mm[1] + hf[2]) * ww - m[0];
-            let dy = (hf[3] * mm[0] + hf[4] * mm[1] + hf[5]) * ww - m[1];
-            dx * dx + dy * dy
+            let ww = 1.0f32 / (hf[6].mul_add(mm[0], hf[7] * mm[1]) + hf[8]);
+            let dx = (hf[0].mul_add(mm[0], hf[1] * mm[1]) + hf[2]).mul_add(ww, -m[0]);
+            let dy = (hf[3].mul_add(mm[0], hf[4] * mm[1]) + hf[5]).mul_add(ww, -m[1]);
+            dx.mul_add(dx, dy * dy)
         })
         .collect()
 }
@@ -157,6 +158,92 @@ impl Callback for HCallback {
     }
 }
 
+/// simdDotProduct (matmul.simd.hpp, NEON): 4 two-lane fused accumulators over 8 values, summed lane-wise, a
+/// two-lane fused loop, the lanes added, then a contracted scalar tail.
+fn simd_dot(a: &[f64], b: &[f64]) -> f64 {
+    let n = a.len();
+    let mut vs = [[0.0f64; 2]; 4];
+    let mut k = 0;
+    while k + 8 <= n {
+        for (q, v) in vs.iter_mut().enumerate() {
+            for (l, lane) in v.iter_mut().enumerate() {
+                *lane = a[k + 2 * q + l].mul_add(b[k + 2 * q + l], *lane);
+            }
+        }
+        k += 8;
+    }
+    let mut v0: [f64; 2] = std::array::from_fn(|l| (vs[0][l] + vs[1][l]) + (vs[2][l] + vs[3][l]));
+    while k + 2 <= n {
+        for (l, lane) in v0.iter_mut().enumerate() {
+            *lane = a[k + l].mul_add(b[k + l], *lane);
+        }
+        k += 2;
+    }
+    let mut s = v0[0] + v0[1];
+    while k < n {
+        s = a[k].mul_add(b[k], s);
+        k += 1;
+    }
+    s
+}
+
+/// cv::norm(v, NORM_L2SQR) of doubles: NormL2_SIMD<double, double> (4 two-lane fused accumulators over 8
+/// values, reduced ((r00 + r01) + r10) + r11 then across lanes, a contracted scalar tail).
+fn norm_l2sqr(v: &[f64]) -> f64 {
+    let n = v.len();
+    let mut r = [[0.0f64; 2]; 4];
+    let mut j = 0;
+    while j + 8 <= n {
+        for (q, rq) in r.iter_mut().enumerate() {
+            for (l, lane) in rq.iter_mut().enumerate() {
+                let x = v[j + 2 * q + l];
+                *lane = x.mul_add(x, *lane);
+            }
+        }
+        j += 8;
+    }
+    let red: [f64; 2] = std::array::from_fn(|l| ((r[0][l] + r[1][l]) + r[2][l]) + r[3][l]);
+    let mut s = 0.0 + (red[0] + red[1]);
+    while j < n {
+        s = v[j].mul_add(v[j], s);
+        j += 1;
+    }
+    s
+}
+
+/// Mat::dot of doubles (dotProd_: unrolled by 4, contracted).
+fn dot_prod(a: &[f64], b: &[f64]) -> f64 {
+    let mut r = 0.0;
+    let mut i = 0;
+    while i + 4 <= a.len() {
+        r += a[i + 3].mul_add(
+            b[i + 3],
+            a[i + 2].mul_add(b[i + 2], a[i].mul_add(b[i], a[i + 1] * b[i + 1])),
+        );
+        i += 4;
+    }
+    while i < a.len() {
+        r = a[i].mul_add(b[i], r);
+        i += 1;
+    }
+    r
+}
+
+/// cv::sum of doubles (unrolled by 4).
+fn sum_unrolled4(v: &[f64]) -> f64 {
+    let mut s = 0.0;
+    let mut i = 0;
+    while i + 4 <= v.len() {
+        s += v[i] + v[i + 1] + v[i + 2] + v[i + 3];
+        i += 4;
+    }
+    while i < v.len() {
+        s += v[i];
+        i += 1;
+    }
+    s
+}
+
 /// The residuals (and Jacobian) of the refinement callback, at h (9 values).
 fn h_residuals(src: &[[f32; 2]], dst: &[[f32; 2]], h: &[f64; 9], jac: Option<&mut Vec<f64>>) -> Vec<f64> {
     let count = src.len();
@@ -168,10 +255,10 @@ fn h_residuals(src: &[[f32; 2]], dst: &[[f32; 2]], h: &[f64; 9], jac: Option<&mu
     }
     for i in 0..count {
         let (mx, my) = (src[i][0] as f64, src[i][1] as f64);
-        let mut ww = h[6] * mx + h[7] * my + h[8];
+        let mut ww = h[6].mul_add(mx, h[7] * my) + h[8];
         ww = if ww.abs() > f64::EPSILON { 1.0 / ww } else { 0.0 };
-        let xi = (h[0] * mx + h[1] * my + h[2]) * ww;
-        let yi = (h[3] * mx + h[4] * my + h[5]) * ww;
+        let xi = (h[0].mul_add(mx, h[1] * my) + h[2]) * ww;
+        let yi = (h[3].mul_add(mx, h[4] * my) + h[5]) * ww;
         err[i * 2] = xi - dst[i][0] as f64;
         err[i * 2 + 1] = yi - dst[i][1] as f64;
         if let Some(j) = jac.as_deref_mut() {
@@ -209,31 +296,50 @@ fn refine_levmarq(src: &[[f32; 2]], dst: &[[f32; 2]], h: &mut [f64; 9]) {
     let mut jac = Vec::new();
     // calcFunc(energy, true, true)
     let mut b = h_residuals(src, dst, &probe, Some(&mut jac));
+    // mulTransposed(J, JtJ, true): MulTransposedR, the upper triangle (columns i.. in NEON pairs, unfused, while
+    // 4 remain; the rest one by one, contracted), mirrored down (completeSymm)
     let jtj_of = |jac: &[f64]| {
         let mut m = [0.0f64; N * N];
         for i in 0..N {
-            for j in 0..N {
-                let mut s = 0.0;
-                for r in 0..rows {
-                    s += jac[r * N + i] * jac[r * N + j];
+            let mut j = i;
+            while j + 4 <= N {
+                for jj in j..j + 4 {
+                    let mut s = 0.0f64;
+                    for r in 0..rows {
+                        s += jac[r * N + i] * jac[r * N + jj];
+                    }
+                    m[i * N + jj] = s;
                 }
-                m[i * N + j] = s;
+                j += 4;
+            }
+            for jj in j..N {
+                let mut s = 0.0f64;
+                for r in 0..rows {
+                    s = jac[r * N + i].mul_add(jac[r * N + jj], s);
+                }
+                m[i * N + jj] = s;
+            }
+        }
+        for i in 0..N {
+            for j in 0..i {
+                m[i * N + j] = m[j * N + i];
             }
         }
         m
     };
+    // gemm(J, v, 1, noArray(), 0, out, GEMM_1_T): GEMMSingleMul's simdDotProduct of each column of J with v
     let jtv = |jac: &[f64], v: &[f64]| {
         let mut out = [0.0f64; N];
+        let mut col = vec![0.0f64; rows];
         for (i, o) in out.iter_mut().enumerate() {
-            let mut s = 0.0;
             for r in 0..rows {
-                s += jac[r * N + i] * v[r];
+                col[r] = jac[r * N + i];
             }
-            *o = s;
+            *o = simd_dot(&col, v);
         }
         out
     };
-    let sq = |v: &[f64]| v.iter().map(|x| x * x).sum::<f64>();
+    let sq = |v: &[f64]| norm_l2sqr(v);
     let mut jtj = jtj_of(&jac);
     let mut jtb = jtv(&jac, &b);
     let mut energy = sq(&b);
@@ -258,29 +364,33 @@ fn refine_levmarq(src: &[[f32; 2]], dst: &[[f32; 2]], h: &mut [f64; 9]) {
                 jtj[i * N + i] = lm_diag[i] + diag[i];
             }
             let neg_jtb: Vec<f64> = jtb.iter().map(|x| -x).collect();
-            let solved = cvcore::solve_svd(&jtj, N, &neg_jtb);
-            let mut cost_change = 0.0;
-            let mut x_norm = 0.0;
-            let mut step_quality = 0.0;
-            if let Some(mut x) = solved.clone() {
-                // calcJacCostChangeLm
-                let mut s = 0.0;
-                for i in 0..N {
-                    s += x[i] * (jtb[i] - lm_diag[i] * x[i]);
-                }
-                let jac_cost_change = -0.5 * s;
+            // solveDecomposed: cv::solve(jtj, -jtb, x, DECOMP_SVD), which always succeeds
+            let mut x = cvcore::solve_svd(&jtj, N, &neg_jtb);
+            let cost_change;
+            let x_norm;
+            let step_quality;
+            {
+                // calcJacCostChangeLm: -0.5 * cv::sum(x.mul(jtb - lmDiag.mul(x)))
+                let terms: [f64; N] = std::array::from_fn(|i| x[i] * (jtb[i] - lm_diag[i] * x[i]));
+                let jac_cost_change = -0.5 * sum_unrolled4(&terms);
                 x_norm = sq(&x);
                 // geodesic acceleration
                 let geo_x: [f64; N] = std::array::from_fn(|i| current[i] + x[i] * h_geo);
                 let b_v = h_residuals(src, dst, &geo_x, None);
                 let jtbv = jtv(&jac, &b_v);
+                // calcJtrvv, as the MatExpr evaluates it: scaleAdd(jtb, h - 1, jtbv), multiply(lmDiag, x, h),
+                // addWeighted(.., 1 / h^2, .., 1 / h^2, 0) (NEON fused); negated for the solve
+                let inv_h2 = 1.0 / (h_geo * h_geo);
                 let jtrvv: Vec<f64> = (0..N)
                     .map(|i| {
-                        -((jtbv[i] + jtb[i] * (h_geo - 1.0) + lm_diag[i] * x[i] * h_geo) / (h_geo * h_geo))
+                        let m1 = jtb[i].mul_add(h_geo - 1.0, jtbv[i]);
+                        let m2 = lm_diag[i] * h_geo * x[i];
+                        -m1.mul_add(inv_h2, m2 * inv_h2)
                     })
                     .collect();
-                if let Some(xgeo) = cvcore::solve_svd(&jtj, N, &jtrvv) {
-                    let truncerr = (sq(&xgeo) / sq(&x)).sqrt();
+                {
+                    let xgeo = cvcore::solve_svd(&jtj, N, &jtrvv);
+                    let truncerr = (dot_prod(&xgeo, &xgeo) / dot_prod(&x, &x)).sqrt();
                     if truncerr < 1.0 {
                         for i in 0..N {
                             x[i] += xgeo[i] * geo_scale;
@@ -297,7 +407,7 @@ fn refine_levmarq(src: &[[f32; 2]], dst: &[[f32; 2]], h: &mut [f64; 9]) {
                 cost_change = old_energy - energy;
                 step_quality = cost_change / jac_cost_change;
             }
-            if solved.is_none() || cost_change < 0.0 {
+            if cost_change < 0.0 {
                 lambda *= lm_up;
                 lm_up *= 2.0;
             } else {
@@ -388,15 +498,16 @@ fn opposite_of_minor(m: &M3, row: usize, col: usize) -> f64 {
     let x2 = if col == 2 { 1 } else { 2 };
     let y1 = if row == 0 { 1 } else { 0 };
     let y2 = if row == 2 { 1 } else { 2 };
-    m[y1][x2] * m[y2][x1] - m[y1][x1] * m[y2][x2]
+    m[y1][x2].mul_add(m[y2][x1], -(m[y1][x1] * m[y2][x2]))
 }
 
 fn norm3(v: &[f64; 3]) -> f64 {
-    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+    // cv::norm(Vec3d): normL2Sqr's tail loop, s += v * v from 0, contracted
+    v[2].mul_add(v[2], v[1].mul_add(v[1], v[0] * v[0])).sqrt()
 }
 
 fn mul3v(m: &M3, v: &[f64; 3]) -> [f64; 3] {
-    std::array::from_fn(|i| m[i][0] * v[0] + m[i][1] * v[1] + m[i][2] * v[2])
+    std::array::from_fn(|i| m[i][2].mul_add(v[2], m[i][1].mul_add(v[1], m[i][0] * v[0])))
 }
 
 /// R = Hnorm (I - (2 / v) t* n^T), its sign flipped when det(R) < 0.
@@ -465,16 +576,16 @@ pub fn decompose_homography(h: &M3, k: &M3) -> Vec<(M3, [f64; 3], [f64; 3])> {
     }
     let (npa, npb) = match indx {
         0 => (
-            [s[0][0], s[0][1] + rt_m22, s[0][2] + e12 * rt_m11],
-            [s[0][0], s[0][1] - rt_m22, s[0][2] - e12 * rt_m11],
+            [s[0][0], s[0][1] + rt_m22, e12.mul_add(rt_m11, s[0][2])],
+            [s[0][0], s[0][1] - rt_m22, (-e12).mul_add(rt_m11, s[0][2])],
         ),
         1 => (
-            [s[0][1] + rt_m22, s[1][1], s[1][2] - e02 * rt_m00],
-            [s[0][1] - rt_m22, s[1][1], s[1][2] + e02 * rt_m00],
+            [s[0][1] + rt_m22, s[1][1], (-e02).mul_add(rt_m00, s[1][2])],
+            [s[0][1] - rt_m22, s[1][1], e02.mul_add(rt_m00, s[1][2])],
         ),
         _ => (
-            [s[0][2] + e01 * rt_m11, s[1][2] + rt_m00, s[2][2]],
-            [s[0][2] - e01 * rt_m11, s[1][2] - rt_m00, s[2][2]],
+            [e01.mul_add(rt_m11, s[0][2]), s[1][2] + rt_m00, s[2][2]],
+            [(-e01).mul_add(rt_m11, s[0][2]), s[1][2] - rt_m00, s[2][2]],
         ),
     };
     let trace_s = s[0][0] + s[1][1] + s[2][2];
@@ -485,8 +596,10 @@ pub fn decompose_homography(h: &M3, k: &M3) -> Vec<(M3, [f64; 3], [f64; 3])> {
     let r = r_2.sqrt();
     let n_t = nt_2.sqrt();
     let (na_n, nb_n) = (norm3(&npa), norm3(&npb));
-    let na: [f64; 3] = std::array::from_fn(|i| npa[i] / na_n);
-    let nb: [f64; 3] = std::array::from_fn(|i| npb[i] / nb_n);
+    // Vec3d / double multiplies by the reciprocal
+    let (na_s, nb_s) = (1.0 / na_n, 1.0 / nb_n);
+    let na: [f64; 3] = std::array::from_fn(|i| npa[i] * na_s);
+    let nb: [f64; 3] = std::array::from_fn(|i| npb[i] * nb_s);
     let half_nt = 0.5 * n_t;
     let esii_t_r = esii * r;
     let ta_star: [f64; 3] = std::array::from_fn(|i| half_nt * (esii_t_r * nb[i] - n_t * na[i]));

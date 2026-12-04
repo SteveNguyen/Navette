@@ -255,6 +255,18 @@ impl Nav for RelocLook {
     fn grid_mut(&mut self) -> Option<&mut OccupancyGrid> {
         self.nav.grid_mut()
     }
+    fn with_grid(&self, f: &mut dyn FnMut(Option<&OccupancyGrid>)) {
+        self.nav.with_grid(f)
+    }
+    fn with_grid_mut(&mut self, f: &mut dyn FnMut(Option<&mut OccupancyGrid>)) {
+        self.nav.with_grid_mut(f)
+    }
+    fn frontier_vec(&self) -> Option<Vec<Point2>> {
+        self.nav.frontier_vec()
+    }
+    fn path_vec(&self) -> Option<Vec<Point2>> {
+        self.nav.path_vec()
+    }
     fn target(&self) -> Option<Point2> {
         self.nav.target()
     }

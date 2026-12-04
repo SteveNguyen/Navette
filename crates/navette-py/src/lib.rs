@@ -68,5 +68,9 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let vim = PyModule::new(m.py(), "_vision")?;
     vision::register(&vim)?;
     m.add_submodule(&vim)?;
+    // importable as navette._core._rt (`from navette._core._rt import ...`)
+    let modules = m.py().import("sys")?.getattr("modules")?;
+    modules.set_item("navette._core._rt", &rtm)?;
+    modules.set_item("navette._core._slam", &slm)?;
     Ok(())
 }

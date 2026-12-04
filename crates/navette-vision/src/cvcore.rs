@@ -1,11 +1,12 @@
 //! Ports of the OpenCV core routines the geometry estimators lean on: cv::RNG, the Jacobi eigen solver
-//! (cv::eigen), the one-sided Jacobi SVD (cv::SVD / cv::SVDecomp without a LAPACK HAL), cv::solveCubic and the
+//! (cv::eigen), the one-sided Jacobi SVD (cv::SVD / cv::SVDecomp), cv::solveCubic and the
 //! LU solver (cv::solve(DECOMP_LU)). Written after OpenCV 5.1.0 (modules/core/src/lapack.cpp, matrix_decomp.cpp,
 //! mathfuncs.cpp, include/opencv2/core/operations.hpp), statement for statement, so that the summation order
 //! matches.
 //!
-//! Where OpenCV is built with a LAPACK HAL (the macOS wheels: Apple Accelerate), cv::SVD and cv::solve(LU) go
-//! to LAPACK instead; there the results agree to rounding only (see DIFFERENCES.md).
+//! The LAPACK HAL (the macOS wheels: Accelerate) only takes LU from 100 rows and SVD from 25, so these are what
+//! OpenCV runs at our sizes. Products summed inside one C++ expression are written as fused multiply-adds, in
+//! clang's order, as the wheels are compiled (-ffp-contract=on): see DIFFERENCES.md.
 
 // Index loops and negated float comparisons on purpose: the code follows OpenCV's statement for statement (the
 // same operations in the same order, NaN handled as OpenCV's comparisons handle it).
@@ -67,11 +68,11 @@ pub fn hypot(a: f64, b: f64) -> f64 {
     let b = b.abs();
     if a > b {
         let r = b / a;
-        return a * (1.0 + r * r).sqrt();
+        return a * r.mul_add(r, 1.0).sqrt();
     }
     if b > 0.0 {
         let r = a / b;
-        return b * (1.0 + r * r).sqrt();
+        return b * r.mul_add(r, 1.0).sqrt();
     }
     0.0
 }
@@ -163,8 +164,8 @@ pub fn eigen_sym(src: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
             let rot = |x: &mut [f64], i0: usize, i1: usize| {
                 let a0 = x[i0];
                 let b0 = x[i1];
-                x[i0] = a0 * c - b0 * s;
-                x[i1] = a0 * s + b0 * c;
+                x[i0] = a0.mul_add(c, -(b0 * s));
+                x[i1] = a0.mul_add(s, b0 * c);
             };
             for i in 0..k {
                 rot(&mut a, n * i + k, n * i + l);
@@ -236,7 +237,7 @@ fn jacobi_svd(at: &mut [f64], m: usize, n: usize, n1: usize, mut vt: Option<&mut
         let mut sd = 0.0;
         for k in 0..m {
             let t = at[i * m + k];
-            sd += t * t;
+            sd = t.mul_add(t, sd);
         }
         w[i] = sd;
         if let Some(vt) = vt.as_deref_mut() {
@@ -253,7 +254,7 @@ fn jacobi_svd(at: &mut [f64], m: usize, n: usize, n1: usize, mut vt: Option<&mut
                 let (mut a, mut b) = (w[i], w[j]);
                 let mut p = 0.0;
                 for k in 0..m {
-                    p += at[i * m + k] * at[j * m + k];
+                    p = at[i * m + k].mul_add(at[j * m + k], p);
                 }
                 if p.abs() <= eps * (a * b).sqrt() {
                     continue;
@@ -275,12 +276,12 @@ fn jacobi_svd(at: &mut [f64], m: usize, n: usize, n1: usize, mut vt: Option<&mut
                 for k in 0..m {
                     let ai = at[i * m + k];
                     let aj = at[j * m + k];
-                    let t0 = c * ai + s * aj;
-                    let t1 = -s * ai + c * aj;
+                    let t0 = c.mul_add(ai, s * aj);
+                    let t1 = (-s).mul_add(ai, c * aj);
                     at[i * m + k] = t0;
                     at[j * m + k] = t1;
-                    a += t0 * t0;
-                    b += t1 * t1;
+                    a = t0.mul_add(t0, a);
+                    b = t1.mul_add(t1, b);
                 }
                 w[i] = a;
                 w[j] = b;
@@ -289,8 +290,8 @@ fn jacobi_svd(at: &mut [f64], m: usize, n: usize, n1: usize, mut vt: Option<&mut
                     for k in 0..n {
                         let vi = vt[i * n + k];
                         let vj = vt[j * n + k];
-                        vt[i * n + k] = c * vi + s * vj;
-                        vt[j * n + k] = -s * vi + c * vj;
+                        vt[i * n + k] = vi.mul_add(c, vj * s);
+                        vt[j * n + k] = vi.mul_add(-s, vj * c);
                     }
                 }
             }
@@ -303,7 +304,7 @@ fn jacobi_svd(at: &mut [f64], m: usize, n: usize, n1: usize, mut vt: Option<&mut
         let mut sd = 0.0;
         for k in 0..m {
             let t = at[i * m + k];
-            sd += t * t;
+            sd = t.mul_add(t, sd);
         }
         w[i] = sd.sqrt();
     }
@@ -344,11 +345,11 @@ fn jacobi_svd(at: &mut [f64], m: usize, n: usize, n1: usize, mut vt: Option<&mut
                 for j in 0..i {
                     sd = 0.0;
                     for k in 0..m {
-                        sd += at[i * m + k] * at[j * m + k];
+                        sd = at[i * m + k].mul_add(at[j * m + k], sd);
                     }
                     let mut asum = 0.0;
                     for k in 0..m {
-                        let t = at[i * m + k] - sd * at[j * m + k];
+                        let t = (-sd).mul_add(at[j * m + k], at[i * m + k]);
                         at[i * m + k] = t;
                         asum += t.abs();
                     }
@@ -361,7 +362,7 @@ fn jacobi_svd(at: &mut [f64], m: usize, n: usize, n1: usize, mut vt: Option<&mut
             sd = 0.0;
             for k in 0..m {
                 let t = at[i * m + k];
-                sd += t * t;
+                sd = t.mul_add(t, sd);
             }
             sd = sd.sqrt();
             ii += 1;
@@ -460,9 +461,9 @@ pub fn singular_values(src: &[f64], m0: usize, n0: usize) -> Vec<f64> {
     jacobi_svd(&mut buf, m, n, 0, None)
 }
 
-/// cv::solve(A, b, x, DECOMP_SVD) for a square n x n A and one right-hand side: false when OpenCV's solve
-/// returns false (w[n-1] / w[0] == 0).
-pub fn solve_svd(a: &[f64], n: usize, b: &[f64]) -> Option<Vec<f64>> {
+/// cv::solve(A, b, x, DECOMP_SVD) for a square n x n A and one right-hand side (OpenCV's solve always succeeds
+/// on this path: a singular A gives the least-norm solution).
+pub fn solve_svd(a: &[f64], n: usize, b: &[f64]) -> Vec<f64> {
     let s = svd(a, n, n, false);
     // SVBkSb: x = V diag(1/w) U^T b, singular values <= sum(w) * 2 DBL_EPSILON dropped
     let mut threshold = 0.0;
@@ -479,23 +480,14 @@ pub fn solve_svd(a: &[f64], n: usize, b: &[f64]) -> Option<Vec<f64>> {
         let wi = 1.0 / wi;
         let mut sum = 0.0;
         for j in 0..n {
-            sum += s.u[j * s.ucols + i] * b[j];
+            sum = s.u[j * s.ucols + i].mul_add(b[j], sum);
         }
         sum *= wi;
         for j in 0..n {
-            x[j] += sum * s.vt[i * n + j];
+            x[j] = sum.mul_add(s.vt[i * n + j], x[j]);
         }
     }
-    let ok = if s.w[0] >= f64::EPSILON {
-        s.w[n - 1] / s.w[0]
-    } else {
-        0.0
-    };
-    if ok != 0.0 {
-        Some(x)
-    } else {
-        None
-    }
+    x
 }
 
 /// cv::solve(A, B, X, DECOMP_LU): A n x n, B n x nb (row-major); None when singular (LUImpl, eps 100 DBL_EPSILON).
@@ -525,10 +517,10 @@ pub fn solve_lu(a: &[f64], n: usize, b: &[f64], nb: usize) -> Option<Vec<f64>> {
         for j in i + 1..n {
             let alpha = a[j * n + i] * d;
             for k in i + 1..n {
-                a[j * n + k] += alpha * a[i * n + k];
+                a[j * n + k] = alpha.mul_add(a[i * n + k], a[j * n + k]);
             }
             for k in 0..nb {
-                b[j * nb + k] += alpha * b[i * nb + k];
+                b[j * nb + k] = alpha.mul_add(b[i * nb + k], b[j * nb + k]);
             }
         }
     }
@@ -536,7 +528,7 @@ pub fn solve_lu(a: &[f64], n: usize, b: &[f64], nb: usize) -> Option<Vec<f64>> {
         for j in 0..nb {
             let mut s = b[i * nb + j];
             for k in i + 1..n {
-                s -= a[i * n + k] * b[k * nb + j];
+                s = (-a[i * n + k]).mul_add(b[k * nb + j], s);
             }
             b[i * nb + j] = s / a[i * n + i];
         }
@@ -563,7 +555,7 @@ pub fn solve_cubic(c: [f64; 4]) -> (i32, [f64; 3]) {
                 n = 1;
             }
         } else {
-            let mut d = a2 * a2 - 4.0 * a1 * a3;
+            let mut d = a2.mul_add(a2, -(4.0 * a1 * a3));
             if d >= 0.0 {
                 d = d.sqrt();
                 let q1 = (-a2 + d) * 0.5;
@@ -588,24 +580,24 @@ pub fn solve_cubic(c: [f64; 4]) -> (i32, [f64; 3]) {
         a1 *= a0;
         a2 *= a0;
         a3 *= a0;
-        let q = (a1 * a1 - 3.0 * a2) * (1.0 / 9.0);
-        let r = (a1 * (2.0 * a1 * a1 - 9.0 * a2) + 27.0 * a3) * (1.0 / 54.0);
+        let q = a1.mul_add(a1, -(3.0 * a2)) * (1.0 / 9.0);
+        let r = a1.mul_add((2.0 * a1).mul_add(a1, -(9.0 * a2)), 27.0 * a3) * (1.0 / 54.0);
         let qcubed = q * q * q;
-        let mut d = (a1 * a1 * (a2 * a2 - 4.0 * a1 * a3) + 2.0 * a2 * (9.0 * a1 * a3 - 2.0 * a2 * a2)
-            - 27.0 * a3 * a3)
-            * (1.0 / 108.0);
+        let in1 = a2.mul_add(a2, -(4.0 * a1 * a3));
+        let in2 = (9.0 * a1).mul_add(a3, -(2.0 * a2 * a2));
+        let mut d = (-(27.0 * a3)).mul_add(a3, (a1 * a1).mul_add(in1, 2.0 * a2 * in2)) * (1.0 / 108.0);
         if d > 0.0 {
             let theta = (r / qcubed.sqrt()).acos();
             let sqrt_q = q.sqrt();
             let t0 = -2.0 * sqrt_q;
             let t1 = theta * (1.0 / 3.0);
             let t2 = a1 * (1.0 / 3.0);
-            x0 = t0 * t1.cos() - t2;
-            x1 = t0 * (t1 + (2.0 * std::f64::consts::PI / 3.0)).cos() - t2;
-            x2 = t0 * (t1 + (4.0 * std::f64::consts::PI / 3.0)).cos() - t2;
+            x0 = t0.mul_add(t1.cos(), -t2);
+            x1 = t0.mul_add((t1 + (2.0 * std::f64::consts::PI / 3.0)).cos(), -t2);
+            x2 = t0.mul_add((t1 + (4.0 * std::f64::consts::PI / 3.0)).cos(), -t2);
             n = 3;
         } else if d == 0.0 {
-            x0 = -2.0 * r.cbrt() - a1 / 3.0;
+            x0 = (-2.0f64).mul_add(r.cbrt(), -(a1 / 3.0));
             x1 = r.cbrt() - a1 / 3.0;
             x2 = 0.0;
             n = if x0 == x1 { 1 } else { 2 };
@@ -616,14 +608,15 @@ pub fn solve_cubic(c: [f64; 4]) -> (i32, [f64; 3]) {
             if r > 0.0 {
                 e = -e;
             }
-            x0 = (e + q / e) - a1 * (1.0 / 3.0);
+            x0 = (-a1).mul_add(1.0 / 3.0, e + q / e);
             n = 1;
         }
     }
     (n, [x0, x1, x2])
 }
 
-/// 3 x 3 helpers (row-major [[f64; 3]; 3]), with Matx's summation order (k ascending from 0).
+/// 3 x 3 helpers (row-major [[f64; 3]; 3]). `mul3` is Matx's product (`s += a * b` from 0, contracted); Mat
+/// products go through [`gemm3`].
 pub type M3 = [[f64; 3]; 3];
 
 pub fn mul3(a: &M3, b: &M3) -> M3 {
@@ -632,12 +625,28 @@ pub fn mul3(a: &M3, b: &M3) -> M3 {
         for j in 0..3 {
             let mut s = 0.0;
             for k in 0..3 {
-                s += a[i][k] * b[k][j];
+                s = a[i][k].mul_add(b[k][j], s);
             }
             c[i][j] = s;
         }
     }
     c
+}
+
+/// cv::gemm(A, B) of two 3 x 3 Mat (MatExpr `a * b`): gemmImpl's unrolled 3 x 3 case,
+/// `a0 * b0 + a1 * b1 + a2 * b2` contracted (not Matx's order).
+pub fn gemm3(a: &M3, b: &M3) -> M3 {
+    std::array::from_fn(|i| {
+        std::array::from_fn(|j| a[i][2].mul_add(b[2][j], a[i][0].mul_add(b[0][j], a[i][1] * b[1][j])))
+    })
+}
+
+/// cv::gemm(A, B, GEMM_2_T) of two 3 x 3 Mat (MatExpr `a * b.t()`): GEMMSingleMul's NEON dot product (two
+/// lanes, added, then a contracted tail).
+pub fn gemm3_bt(a: &M3, b: &M3) -> M3 {
+    std::array::from_fn(|i| {
+        std::array::from_fn(|j| a[i][2].mul_add(b[j][2], a[i][0] * b[j][0] + a[i][1] * b[j][1]))
+    })
 }
 
 pub fn transpose3(a: &M3) -> M3 {
@@ -652,8 +661,10 @@ pub fn transpose3(a: &M3) -> M3 {
 
 pub fn det3(a: &M3) -> f64 {
     // cv::determinant(Matx33d): Matx_DetOp for 3 x 3
-    a[0][0] * (a[1][1] * a[2][2] - a[2][1] * a[1][2]) - a[0][1] * (a[1][0] * a[2][2] - a[2][0] * a[1][2])
-        + a[0][2] * (a[1][0] * a[2][1] - a[2][0] * a[1][1])
+    let m0 = a[1][1].mul_add(a[2][2], -(a[2][1] * a[1][2]));
+    let m1 = a[1][0].mul_add(a[2][2], -(a[2][0] * a[1][2]));
+    let m2 = a[1][0].mul_add(a[2][1], -(a[2][0] * a[1][1]));
+    a[0][2].mul_add(m2, a[0][0].mul_add(m0, -(a[0][1] * m1)))
 }
 
 /// Matx33d::inv() (DECOMP_LU, the explicit 3 x 3 formula); the zero matrix when singular, as OpenCV.
@@ -665,19 +676,19 @@ pub fn inv3(a: &M3) -> M3 {
     d = 1.0 / d;
     [
         [
-            (a[1][1] * a[2][2] - a[1][2] * a[2][1]) * d,
-            (a[0][2] * a[2][1] - a[0][1] * a[2][2]) * d,
-            (a[0][1] * a[1][2] - a[0][2] * a[1][1]) * d,
+            a[1][1].mul_add(a[2][2], -(a[1][2] * a[2][1])) * d,
+            a[0][2].mul_add(a[2][1], -(a[0][1] * a[2][2])) * d,
+            a[0][1].mul_add(a[1][2], -(a[0][2] * a[1][1])) * d,
         ],
         [
-            (a[1][2] * a[2][0] - a[1][0] * a[2][2]) * d,
-            (a[0][0] * a[2][2] - a[0][2] * a[2][0]) * d,
-            (a[0][2] * a[1][0] - a[0][0] * a[1][2]) * d,
+            a[1][2].mul_add(a[2][0], -(a[1][0] * a[2][2])) * d,
+            a[0][0].mul_add(a[2][2], -(a[0][2] * a[2][0])) * d,
+            a[0][2].mul_add(a[1][0], -(a[0][0] * a[1][2])) * d,
         ],
         [
-            (a[1][0] * a[2][1] - a[1][1] * a[2][0]) * d,
-            (a[0][1] * a[2][0] - a[0][0] * a[2][1]) * d,
-            (a[0][0] * a[1][1] - a[0][1] * a[1][0]) * d,
+            a[1][0].mul_add(a[2][1], -(a[1][1] * a[2][0])) * d,
+            a[0][1].mul_add(a[2][0], -(a[0][0] * a[2][1])) * d,
+            a[0][0].mul_add(a[1][1], -(a[0][1] * a[1][0])) * d,
         ],
     ]
 }
@@ -752,7 +763,7 @@ mod tests {
         let a = [2.0, 1.0, 1.0, 3.0];
         let x = solve_lu(&a, 2, &[3.0, 5.0], 1).unwrap();
         assert!((x[0] - 0.8).abs() < 1e-12 && (x[1] - 1.4).abs() < 1e-12);
-        let x = solve_svd(&a, 2, &[3.0, 5.0]).unwrap();
+        let x = solve_svd(&a, 2, &[3.0, 5.0]);
         assert!((x[0] - 0.8).abs() < 1e-12 && (x[1] - 1.4).abs() < 1e-12);
     }
 }
