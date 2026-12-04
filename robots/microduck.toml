@@ -131,6 +131,9 @@ robot_socket = "/tmp/duck-robotd.sock"
 media_socket = "/tmp/duck-mediad.sock"
 # Floor looks per second asked of mediad; 0 = its [floor_seg] hz (10 on the navette build).
 floor_hz = 0
+# The camera looks this much further down than the kinematics say (deg). Per duck: this is the DVT
+# cream-dvt-antoine's, from tools/microduck/tof_check.py --fit on a wall at 1 m (2026-12-04: +0.81).
+camera_pitch_deg = 0.81
 # robot.state is stamped this much earlier than the camera and the head IMU for the same motion (measured: 21 ms
 # standing, 22 walking).
 state_lead_s = 0.021
