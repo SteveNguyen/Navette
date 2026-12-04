@@ -344,7 +344,8 @@ def ort_dylib():
     spec = importlib.util.find_spec("onnxruntime")
     if spec is None or not spec.submodule_search_locations:
         pytest.skip("onnxruntime is not installed")
-    libs = glob.glob(os.path.join(spec.submodule_search_locations[0], "capi", "libonnxruntime*"))
+    # "libonnxruntime.": not libonnxruntime_providers_shared.so, which Linux wheels ship beside it
+    libs = sorted(glob.glob(os.path.join(spec.submodule_search_locations[0], "capi", "libonnxruntime.*")))
     if not libs:
         pytest.skip("no libonnxruntime in the onnxruntime package")
     return libs[0]
