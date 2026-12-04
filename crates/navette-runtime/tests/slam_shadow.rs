@@ -41,6 +41,8 @@ use navette_vision::image::Gray;
 use std::sync::OnceLock;
 
 type Logs = Arc<Mutex<Vec<String>>>;
+/// ("geo" or "votes", the views relocalised)
+type KindViews = (&'static str, Vec<View>);
 
 fn slam_cfg(tmp: &Path) -> Config {
     let mut cfg = config::load(robot_toml()).expect("robot config");
@@ -431,7 +433,6 @@ fn test_a_later_save_builds_only_the_images_since_the_last_one() {
 }
 
 #[test]
-#[ignore = "needs navette_vision::draw (re-vision-a, in progress): the map view logs a failure"]
 fn test_a_stop_save_onto_a_saved_map_leaves_the_live_chunk_intact() {
     let tmp = tmp_dir("stop-intact");
     let cfg = slam_cfg(&tmp);
@@ -906,7 +907,7 @@ fn test_geo_relocalisation_keeps_xfeat_features_and_uses_them() {
     let saved = load_map(&home_path(&tmp), &vocab).unwrap().places.unwrap();
     assert!(saved.has_xfeat() && saved.len() == n);
 
-    let calls: Arc<Mutex<Vec<(&'static str, Vec<View>)>>> = Arc::default();
+    let calls: Arc<Mutex<Vec<KindViews>>> = Arc::default();
     let (c2, c3) = (calls.clone(), calls.clone());
     let b = shadow(&cfg, "run2", quiet());
     b.with_core(|c| {
@@ -1568,7 +1569,6 @@ fn colours(jpg: &[u8]) -> (Vec<bool>, Vec<bool>, usize, usize) {
 }
 
 #[test]
-#[ignore = "needs navette_vision::draw (re-vision-a, in progress)"]
 fn test_the_page_picture_shows_the_stretch_on_the_saved_map() {
     let tmp = tmp_dir("picture");
     let cfg = slam_cfg(&tmp);
@@ -1609,7 +1609,6 @@ fn test_the_page_picture_shows_the_stretch_on_the_saved_map() {
 }
 
 #[test]
-#[ignore = "needs navette_vision::draw (re-vision-a, in progress)"]
 fn test_the_saved_map_is_drawn_at_launch() {
     let tmp = tmp_dir("launch-view");
     let cfg = slam_cfg(&tmp);
@@ -1623,7 +1622,6 @@ fn test_the_saved_map_is_drawn_at_launch() {
 }
 
 #[test]
-#[ignore = "needs navette_vision::draw (re-vision-a, in progress)"]
 fn test_the_picture_grows_to_show_a_chunk_off_the_saved_map() {
     use navette_runtime::slam::view::{SlamView, ORANGE, ROBOT};
     let mut v = SlamView::new(vec![[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]]);
@@ -1774,12 +1772,12 @@ fn test_a_goto_navigator_has_its_goal_from_its_first_step() {
     assert!(r.control(Control::Start {
         mode: Some("goto".into())
     }));
+    let goto_steps = || {
+        let n = r.navs.lock().unwrap().len(); // (the guard dropped before steps() locks again)
+        n > 1 && r.steps(n - 1) > 5
+    };
     r.wait(
-        || {
-            r.ctrl().state() == CtrlState::Driving
-                && r.navs.lock().unwrap().len() > 1
-                && r.steps(r.navs.lock().unwrap().len() - 1) > 5
-        },
+        || r.ctrl().state() == CtrlState::Driving && goto_steps(),
         "the goto navigator driving",
         20.0,
     );
