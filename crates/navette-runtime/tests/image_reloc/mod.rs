@@ -1,17 +1,20 @@
 //! Synthetic data of the image relocalisation tests (slam_places.rs, slam_xfeat.rs, slam_georeloc.rs): the
-//! Python tests' generators (tests/test_slam_places.py, test_slam_georeloc.py) rewritten on a seeded PCG64
-//! (the draws are not numpy's: same distributions, other values).
+//! Python tests' generators (tests/test_slam_places.py, test_slam_georeloc.py) on numpy's generator
+//! (numpy::Generator: PCG64, uniform, the ziggurat normal, integers, choice). The georeloc ones (room, project,
+//! features, map_ref, look, drive_views) draw what the Python's draw, in the same order: the same seeds make
+//! the Python tests' scenarios (up to the last bits of the projections, numpy's matrix products).
 #![allow(dead_code)]
 
 use std::f64::consts::PI;
 
-use navette_runtime::numpy::{Generator, Pcg64};
+use navette_runtime::numpy::{pairwise_sum, Generator, Pcg64};
 use navette_runtime::slam::georeloc::GeoSource;
 use navette_runtime::slam::places::{Attitude, Desc, FloorCamera, Rel, View, XDesc, XFeatures};
 use navette_runtime::slam::xfeat::quantise;
 use navette_runtime::slam::Pose3;
 use navette_vision::image::Gray;
 
+#[derive(Clone)]
 pub struct Rng {
     pub g: Generator,
 }
@@ -27,15 +30,14 @@ impl Rng {
     }
     /// numpy's random(): 53 bits.
     pub fn random(&mut self) -> f64 {
-        (self.bits().next_u64() >> 11) as f64 * (1.0 / 9007199254740992.0)
+        self.g.random()
     }
     pub fn uniform(&mut self, lo: f64, hi: f64) -> f64 {
-        lo + (hi - lo) * self.random()
+        self.g.uniform(lo, hi)
     }
-    /// A standard normal (Box-Muller).
+    /// numpy's standard_normal().
     pub fn normal(&mut self) -> f64 {
-        let (u1, u2) = (self.random().max(1e-300), self.random());
-        (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()
+        self.g.standard_normal()
     }
     pub fn int(&mut self, n: usize) -> usize {
         self.g.integers(0, n as i64, 1)[0] as usize
@@ -46,13 +48,17 @@ impl Rng {
     pub fn desc(&mut self) -> Desc {
         std::array::from_fn(|_| self.int(256) as u8)
     }
-    /// A random unit descriptor, quantised.
+    /// A random unit descriptor, quantised (numpy: standard_normal(64) as float32, divided by its float32 norm).
     pub fn xdesc(&mut self) -> XDesc {
-        let d: Vec<f64> = (0..64).map(|_| self.normal()).collect();
-        let n = d.iter().map(|v| v * v).sum::<f64>().sqrt();
-        let f: [f32; 64] = std::array::from_fn(|i| (d[i] / n) as f32);
-        quantise(&[f])[0]
+        unit_xdesc(&std::array::from_fn(|_| self.normal() as f32))
     }
+}
+
+/// `xfeat.quantise(d / np.linalg.norm(d, axis=1, keepdims=True))` of a float32 row.
+pub fn unit_xdesc(d: &[f32; 64]) -> XDesc {
+    let sq: Vec<f32> = d.iter().map(|v| v * v).collect();
+    let n = pairwise_sum(&sq).sqrt();
+    quantise(&[d.map(|v| v / n)])[0]
 }
 
 pub fn camera() -> FloorCamera {
@@ -77,31 +83,34 @@ pub fn att() -> Attitude {
 /// descriptor.
 pub fn room(seed: u64, n: usize, n_clutter: usize) -> (Vec<[f64; 3]>, Vec<XDesc>) {
     let mut r = Rng::new(seed);
-    let mut pts = Vec::new();
-    for _ in 0..n {
-        let s = r.uniform(0.0, 36.0);
-        let xy = if s < 10.0 {
-            [s, 0.0]
-        } else if s < 18.0 {
-            [10.0, s - 10.0]
-        } else if s < 28.0 {
-            [38.0 - s, 8.0]
-        } else {
-            [0.0, 36.0 - s]
-        };
-        pts.push([xy[0], xy[1], r.uniform(0.05, 1.5)]);
-    }
+    let s: Vec<f64> = (0..n).map(|_| r.uniform(0.0, 36.0)).collect();
+    let xy: Vec<[f64; 2]> = s
+        .iter()
+        .map(|&s| {
+            if s < 10.0 {
+                [s, 0.0]
+            } else if s < 18.0 {
+                [10.0, s - 10.0]
+            } else if s < 28.0 {
+                [38.0 - s, 8.0]
+            } else {
+                [0.0, 36.0 - s]
+            }
+        })
+        .collect();
     let boxes: Vec<[f64; 2]> = (0..20)
         .map(|_| [r.uniform(0.5, 9.5), r.uniform(0.5, 7.5)])
         .collect();
-    for _ in 0..n_clutter {
-        let b = boxes[r.int(20)];
-        pts.push([
-            b[0] + r.uniform(-0.3, 0.3),
-            b[1] + r.uniform(-0.3, 0.3),
-            r.uniform(0.05, 0.8),
-        ]);
-    }
+    let which = r.g.integers(0, 20, n_clutter);
+    let clutter: Vec<[f64; 2]> = which
+        .iter()
+        .map(|&b| {
+            let b = boxes[b as usize];
+            [b[0] + r.uniform(-0.3, 0.3), b[1] + r.uniform(-0.3, 0.3)]
+        })
+        .collect();
+    let mut pts: Vec<[f64; 3]> = xy.iter().map(|p| [p[0], p[1], r.uniform(0.05, 1.5)]).collect();
+    pts.extend(clutter.iter().map(|p| [p[0], p[1], r.uniform(0.05, 0.8)]));
     let desc = (0..pts.len()).map(|_| r.xdesc()).collect();
     (pts, desc)
 }
@@ -155,12 +164,13 @@ pub fn features_idx(
         .iter()
         .map(|&i| vis[i])
         .collect();
+    // (px[i] + rng.normal(0, 0.5, (m, 2))).astype(float32): float64 sums
     let kps = pick
         .iter()
         .map(|&i| {
             [
-                px[i][0] + (0.5 * r.normal()) as f32,
-                px[i][1] + (0.5 * r.normal()) as f32,
+                (px[i][0] as f64 + r.g.normal(0.0, 0.5)) as f32,
+                (px[i][1] as f64 + r.g.normal(0.0, 0.5)) as f32,
             ]
         })
         .collect();
