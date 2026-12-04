@@ -27,8 +27,8 @@ mod slam_image;
 mod slamrt;
 mod state_estimation;
 mod velocity_smoother;
-mod vision_b;
 mod vision;
+mod vision_b;
 
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {

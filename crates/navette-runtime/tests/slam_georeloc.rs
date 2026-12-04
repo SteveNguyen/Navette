@@ -191,8 +191,8 @@ fn landmarks_only_build_the_new_images() {
         m.lms[i] = None;
     }
     georeloc::build_landmarks(&mut m, &camera(), &lm_params(), 640, Some(&new));
-    for i in 0..n - 3 {
-        assert!(same_bits(&m.lms[i], &full[i])); // untouched
+    for (a, b) in m.lms.iter().zip(&full).take(n - 3) {
+        assert!(same_bits(a, b)); // untouched
     }
     for &i in &new {
         let (a, b) = (m.lms[i].as_ref().unwrap(), full[i].as_ref().unwrap());

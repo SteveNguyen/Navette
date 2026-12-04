@@ -300,8 +300,8 @@ fn extend_moves_entries_and_keeps_histograms() {
     d2.extend(&db, [1.0, 2.0, std::f64::consts::FRAC_PI_2]);
     let [x, y, h] = db.poses[1]; // (1, 0, 30 deg)
     let want = [1.0 - y, 2.0 + x, h + std::f64::consts::FRAC_PI_2];
-    for i in 0..3 {
-        assert!((d2.poses[1][i] - want[i]).abs() < 1e-12);
+    for (g, w) in d2.poses[1].iter().zip(want) {
+        assert!((g - w).abs() < 1e-12);
     }
     assert!(d2.hists.iter().zip(&db.hists).all(|(a, b)| Arc::ptr_eq(a, b)));
 }
