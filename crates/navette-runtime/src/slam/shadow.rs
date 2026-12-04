@@ -18,7 +18,6 @@
 //! [`ShadowCore::xfeat`] / [`ShadowCore::camera`].
 
 use std::collections::{BTreeMap, HashMap};
-use std::fmt::Write as _;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -30,7 +29,7 @@ use std::time::{Duration, Instant};
 use navette_core::geometry::Point2;
 use navette_core::scan::Scan;
 use navette_vision::image::Gray;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 use super::frontend::{SlamFrontEnd, Submap};
 use super::georeloc::{build_landmarks, GeoParams};
@@ -50,7 +49,7 @@ use crate::config::{Config, Slam as SlamCfg};
 use crate::controller::{panic_message, Log};
 use crate::handling::HandlingDetector;
 use crate::interfaces::ImuSample;
-use crate::numpy::{cos_sin, py_hypot};
+use crate::numpy::py_hypot;
 use crate::slam::data::py_float_repr;
 use crate::slam::metrics::np_mean;
 
@@ -424,6 +423,8 @@ pub struct Hooks {
 // ------------------------------------------------------------------ shared state
 
 type KeyItem = (u64, usize, Pose3);
+/// A chunk's images whose landmarks were built at a save: image index -> landmarks in the image's own frame.
+type BuiltLandmarks = HashMap<usize, Option<Vec<[f32; 3]>>>;
 
 /// A chunk as the loop sees it between the worker's jobs.
 #[derive(Clone, Debug, PartialEq)]
@@ -542,7 +543,7 @@ pub struct ShadowCore {
     /// slam_shadow.TRIM
     pub trim: bool,
     written_key: Vec<KeyItem>,
-    lms: HashMap<usize, HashMap<usize, Option<Vec<[f32; 3]>>>>,
+    lms: HashMap<usize, BuiltLandmarks>,
     check: Option<MapCheck>,
     dropped: HashMap<usize, usize>,
     view: Option<SlamView>,
@@ -1021,9 +1022,8 @@ impl ShadowCore {
             return f(look);
         }
         let use_geo = self.xfeat.is_some();
-        let (r, note, info) = if self.reloc.is_some() {
-            let extras = self.extras();
-            let w = self.reloc.as_mut().expect("a worker");
+        let extras = if self.reloc.is_some() { self.extras() } else { Vec::new() };
+        let (r, note, info) = if let Some(w) = self.reloc.as_mut() {
             match w.relocalise(&look.views, extras, use_geo) {
                 Ok(a) => a,
                 Err(e) => (
@@ -1503,12 +1503,11 @@ impl ShadowCore {
                     o.insert("home".into(), json!(self.home));
                 }
             }
-            if self.xfeat.is_some() && self.camera.is_some() && home.places.is_some() {
+            if let (true, Some(camera), Some(db)) = (self.xfeat.is_some(), self.camera.as_ref(), home.places.as_mut()) {
                 // the 3D points of this run's map images for the PnP relocalisation (see slam_shadow.py): the
                 // saved map's images keep theirs, and a chunk's images built at an earlier save of this run keep
                 // theirs too (kept in the image's own frame, moved to its current pose)
                 let t0 = Instant::now();
-                let db = home.places.as_mut().expect("places");
                 let mut todo = Vec::new();
                 for (k, n0, idx) in &spans {
                     let built = self.lms.entry(*k).or_default();
@@ -1523,7 +1522,7 @@ impl ShadowCore {
                     Some(h) => h(db, self.camera.as_ref(), &todo),
                     None => build_landmarks(
                         db,
-                        self.camera.as_ref().expect("a camera"),
+                        camera,
                         &GeoParams::default(),
                         640,
                         Some(&todo),
@@ -1658,7 +1657,7 @@ pub struct SlamShadow {
 }
 
 /// SlamShadow's construction options (Python's keyword arguments).
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct ShadowOptions {
     /// the run's name (in the map's meta)
     pub run: String,
@@ -1669,18 +1668,6 @@ pub struct ShadowOptions {
     /// relocalisations in the low-priority relocalisation thread (reloc_worker)
     pub reloc_process: bool,
     pub hooks: Hooks,
-}
-
-impl Default for ShadowOptions {
-    fn default() -> Self {
-        Self {
-            run: String::new(),
-            threaded: false,
-            out_dir: None,
-            reloc_process: false,
-            hooks: Hooks::default(),
-        }
-    }
 }
 
 impl SlamShadow {
@@ -2222,18 +2209,6 @@ impl Slam for SlamShadow {
     fn make_live(&mut self) -> Box<dyn SlamLive> {
         Box::new(Live::new(self.sh.live.clone(), self.log.clone()))
     }
-}
-
-/// `cos_sin` is used by the view; re-exported for the bindings' fakes.
-#[doc(hidden)]
-pub fn _cos_sin(x: f64) -> (f64, f64) {
-    cos_sin(x)
-}
-
-/// Unused import guard (fmt::Write for the bindings' formatting helpers).
-#[doc(hidden)]
-pub fn _fmt(s: &mut String, x: f64) {
-    let _ = write!(s, "{x}");
 }
 
 #[cfg(test)]

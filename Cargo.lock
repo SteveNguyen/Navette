@@ -363,6 +363,7 @@ dependencies = [
 name = "navette-runtime"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "nalgebra",
  "navette-core",
  "navette-vision",
