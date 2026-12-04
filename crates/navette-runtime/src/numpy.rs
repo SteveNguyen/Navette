@@ -114,6 +114,553 @@ pub fn dot3(a: &[f64; 3], b: &[f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
+// --- numpy's reductions and sorts, as numpy computes them (the image relocalisation: slam::places, xfeat,
+// georeloc)
+
+/// numpy's pairwise summation (`add.reduce` along a contiguous axis: `pairwise_sum` in loops_utils.h): below 8
+/// values one by one, up to 128 with 8 accumulators, above split in two halves (multiples of 8). Bit for bit
+/// numpy's (checked on its float32 and float64 reductions).
+pub fn pairwise_sum<T>(a: &[T]) -> T
+where
+    T: Copy + std::ops::Add<Output = T> + From<i8>,
+{
+    let n = a.len();
+    if n < 8 {
+        // numpy starts from -0.0 (keeps a sum of -0.0s negative); 0 here: the same for every other input
+        let mut res = T::from(0);
+        for &x in a {
+            res = res + x;
+        }
+        res
+    } else if n <= 128 {
+        let mut r = [a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]];
+        let mut i = 8;
+        while i < n - (n % 8) {
+            for j in 0..8 {
+                r[j] = r[j] + a[i + j];
+            }
+            i += 8;
+        }
+        let mut res = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]));
+        while i < n {
+            res = res + a[i];
+            i += 1;
+        }
+        res
+    } else {
+        let mut n2 = n / 2;
+        n2 -= n2 % 8;
+        pairwise_sum(&a[..n2]) + pairwise_sum(&a[n2..])
+    }
+}
+
+/// numpy's `less` for floats in its sorts: NaN sorts last.
+#[inline]
+pub fn npy_less<T: PartialOrd + Copy>(a: T, b: T) -> bool {
+    #[allow(clippy::eq_op)]
+    let b_nan = b != b;
+    #[allow(clippy::eq_op)]
+    let a_num = a == a;
+    a < b || (b_nan && a_num)
+}
+
+/// `np.argsort(v)` (kind "quicksort", the default) of floats on a machine without x86-simd-sort (arm64: the
+/// robot, a Mac): numpy's introsort `aquicksort_` (npysort/quicksort.cpp) step by step, so that ties come out
+/// in numpy's order (it is not a stable sort). On an x86 numpy with AVX2 / AVX-512 the order of ties differs.
+pub fn argsort_quick<T: PartialOrd + Copy>(v: &[T]) -> Vec<usize> {
+    const SMALL_QUICKSORT: isize = 16;
+    let num = v.len();
+    let mut tosort: Vec<usize> = (0..num).collect();
+    if num < 2 {
+        return tosort;
+    }
+    let less = |a: usize, b: usize| npy_less(v[a], v[b]);
+    let t = &mut tosort;
+    let mut pl: isize = 0;
+    let mut pr: isize = num as isize - 1;
+    let mut stack: Vec<(isize, isize, i32)> = Vec::new();
+    let mut cdepth: i32 = (usize::BITS - 1 - num.leading_zeros()) as i32 * 2; // npy_get_msb(num) * 2
+    loop {
+        if cdepth < 0 {
+            aheapsort(v, &mut t[pl as usize..=pr as usize]);
+        } else {
+            while pr - pl > SMALL_QUICKSORT {
+                let pm = pl + ((pr - pl) >> 1);
+                if less(t[pm as usize], t[pl as usize]) {
+                    t.swap(pm as usize, pl as usize);
+                }
+                if less(t[pr as usize], t[pm as usize]) {
+                    t.swap(pr as usize, pm as usize);
+                }
+                if less(t[pm as usize], t[pl as usize]) {
+                    t.swap(pm as usize, pl as usize);
+                }
+                let vp = v[t[pm as usize]];
+                let mut pi = pl;
+                let mut pj = pr - 1;
+                t.swap(pm as usize, pj as usize);
+                loop {
+                    loop {
+                        pi += 1;
+                        if !npy_less(v[t[pi as usize]], vp) {
+                            break;
+                        }
+                    }
+                    loop {
+                        pj -= 1;
+                        if !npy_less(vp, v[t[pj as usize]]) {
+                            break;
+                        }
+                    }
+                    if pi >= pj {
+                        break;
+                    }
+                    t.swap(pi as usize, pj as usize);
+                }
+                let pk = pr - 1;
+                t.swap(pi as usize, pk as usize);
+                // push the largest partition on the stack
+                cdepth -= 1;
+                if pi - pl < pr - pi {
+                    stack.push((pi + 1, pr, cdepth));
+                    pr = pi - 1;
+                } else {
+                    stack.push((pl, pi - 1, cdepth));
+                    pl = pi + 1;
+                }
+            }
+            // insertion sort
+            let mut pi = pl + 1;
+            while pi <= pr {
+                let vi = t[pi as usize];
+                let vp = v[vi];
+                let mut pj = pi;
+                let mut pk = pi - 1;
+                while pj > pl && npy_less(vp, v[t[pk as usize]]) {
+                    t[pj as usize] = t[pk as usize];
+                    pj -= 1;
+                    pk -= 1;
+                }
+                t[pj as usize] = vi;
+                pi += 1;
+            }
+        }
+        // stack_pop
+        match stack.pop() {
+            None => break,
+            Some((l, r, d)) => {
+                pl = l;
+                pr = r;
+                cdepth = d;
+            }
+        }
+    }
+    tosort
+}
+
+/// numpy's `aheapsort_` (the introsort's fallback) of the indices `a` by v.
+fn aheapsort<T: PartialOrd + Copy>(v: &[T], tosort: &mut [usize]) {
+    let n = tosort.len();
+    // 1-based heap indexing, as numpy (a = tosort - 1)
+    let get = |t: &[usize], i: usize| t[i - 1];
+    let mut nn = n;
+    let mut l = n >> 1;
+    while l > 0 {
+        let tmp = get(tosort, l);
+        let (mut i, mut j) = (l, l << 1);
+        while j <= nn {
+            if j < nn && npy_less(v[get(tosort, j)], v[get(tosort, j + 1)]) {
+                j += 1;
+            }
+            if npy_less(v[tmp], v[get(tosort, j)]) {
+                tosort[i - 1] = get(tosort, j);
+                i = j;
+                j += j;
+            } else {
+                break;
+            }
+        }
+        tosort[i - 1] = tmp;
+        l -= 1;
+    }
+    while nn > 1 {
+        let tmp = get(tosort, nn);
+        tosort[nn - 1] = get(tosort, 1);
+        nn -= 1;
+        let (mut i, mut j) = (1, 2);
+        while j <= nn {
+            if j < nn && npy_less(v[get(tosort, j)], v[get(tosort, j + 1)]) {
+                j += 1;
+            }
+            if npy_less(v[tmp], v[get(tosort, j)]) {
+                tosort[i - 1] = get(tosort, j);
+                i = j;
+                j += j;
+            } else {
+                break;
+            }
+        }
+        tosort[i - 1] = tmp;
+    }
+}
+
+/// `np.argsort(v, kind="stable")`: any stable sort gives numpy's order (NaN last).
+pub fn argsort_stable<T: PartialOrd + Copy>(v: &[T]) -> Vec<usize> {
+    let mut idx: Vec<usize> = (0..v.len()).collect();
+    idx.sort_by(|&a, &b| {
+        if npy_less(v[a], v[b]) {
+            std::cmp::Ordering::Less
+        } else if npy_less(v[b], v[a]) {
+            std::cmp::Ordering::Greater
+        } else {
+            std::cmp::Ordering::Equal
+        }
+    });
+    idx
+}
+
+/// `np.argmax` of floats: the first maximum (the first NaN if any).
+pub fn argmax<T: PartialOrd + Copy>(v: &[T]) -> usize {
+    let mut k = 0;
+    for (i, &x) in v.iter().enumerate() {
+        #[allow(clippy::eq_op)]
+        if x != x {
+            return i;
+        }
+        if x > v[k] {
+            k = i;
+        }
+    }
+    k
+}
+
+/// `np.arange(start, stop, step)` of floats: length ceil((stop - start) / step), values start + i * delta with
+/// delta = (start + step) - start (numpy's DOUBLE_fill).
+pub fn arange(start: f64, stop: f64, step: f64) -> Vec<f64> {
+    let len = ((stop - start) / step).ceil();
+    if len.is_nan() || len <= 0.0 {
+        return Vec::new();
+    }
+    let len = len as usize;
+    let mut out = Vec::with_capacity(len);
+    out.push(start);
+    if len > 1 {
+        out.push(start + step);
+    }
+    let delta = (start + step) - start;
+    for i in 2..len {
+        out.push(start + i as f64 * delta);
+    }
+    out
+}
+
+/// Python's `math.hypot(x, y)` (CPython 3.12 `vector_norm`: exact squares and sums, then a correction step;
+/// libm's `hypot`, which `np.hypot` and `f64::hypot` call, may differ from it by an ulp).
+pub fn py_hypot(x: f64, y: f64) -> f64 {
+    let (x, y) = (x.abs(), y.abs());
+    if x.is_infinite() || y.is_infinite() {
+        return f64::INFINITY;
+    }
+    if x.is_nan() || y.is_nan() {
+        return f64::NAN;
+    }
+    let max = x.max(y);
+    if max == 0.0 {
+        return max;
+    }
+    let max_e = frexp_exp(max);
+    if max_e < -1023 {
+        return f64::MIN_POSITIVE * py_hypot(x / f64::MIN_POSITIVE, y / f64::MIN_POSITIVE);
+    }
+    let scale = 2f64.powi(-max_e);
+    let (mut csum, mut frac1, mut frac2) = (1.0f64, 0.0f64, 0.0f64);
+    for v in [x, y] {
+        let v = v * scale;
+        let (hi, lo) = (v * v, v.mul_add(v, -(v * v)));
+        let s = csum + hi;
+        let slo = (csum - s) + hi;
+        csum = s;
+        frac1 += lo;
+        frac2 += slo;
+    }
+    let mut h = (csum - 1.0 + (frac1 + frac2)).sqrt();
+    let (phi, plo) = (-h * h, (-h).mul_add(h, -(-h * h)));
+    let s = csum + phi;
+    let slo = (csum - s) + phi;
+    csum = s;
+    frac1 += plo;
+    frac2 += slo;
+    let x = csum - 1.0 + (frac1 + frac2);
+    h += x / (2.0 * h);
+    h / scale
+}
+
+/// The exponent of C's frexp: x = m 2^e, 0.5 <= m < 1 (x finite, > 0).
+fn frexp_exp(x: f64) -> i32 {
+    let bits = x.to_bits();
+    let e = ((bits >> 52) & 0x7ff) as i32;
+    if e == 0 {
+        // subnormal
+        frexp_exp(x * 2f64.powi(64)) - 64
+    } else {
+        e - 1022
+    }
+}
+
+// --- numpy's random generator: np.random.default_rng(seed) = Generator(PCG64(SeedSequence(seed)))
+
+/// numpy's `SeedSequence(entropy)` without spawn key (numpy/random/bit_generator.pyx), pool size 4.
+pub struct SeedSequence {
+    pool: [u32; 4],
+}
+
+const INIT_A: u32 = 0x43b0_d7e5;
+const MULT_A: u32 = 0x931e_8875;
+const INIT_B: u32 = 0x8b51_f9dd;
+const MULT_B: u32 = 0x58f3_8ded;
+const MIX_MULT_L: u32 = 0xca01_f9dd;
+const MIX_MULT_R: u32 = 0x4973_f715;
+const XSHIFT: u32 = 16;
+
+fn hashmix(value: u32, hash_const: &mut u32) -> u32 {
+    let mut value = value ^ *hash_const;
+    *hash_const = hash_const.wrapping_mul(MULT_A);
+    value = value.wrapping_mul(*hash_const);
+    value ^ (value >> XSHIFT)
+}
+
+fn mix(x: u32, y: u32) -> u32 {
+    let r = MIX_MULT_L
+        .wrapping_mul(x)
+        .wrapping_sub(MIX_MULT_R.wrapping_mul(y));
+    r ^ (r >> XSHIFT)
+}
+
+impl SeedSequence {
+    /// The entropy of a non-negative integer seed: its 32-bit words, least significant first ([0] for 0).
+    pub fn new(seed: u128) -> Self {
+        let mut entropy = Vec::new();
+        let mut n = seed;
+        if n == 0 {
+            entropy.push(0u32);
+        }
+        while n > 0 {
+            entropy.push((n & 0xffff_ffff) as u32);
+            n >>= 32;
+        }
+        let mut mixer = [0u32; 4];
+        let mut hc = INIT_A;
+        for (i, m) in mixer.iter_mut().enumerate() {
+            *m = hashmix(entropy.get(i).copied().unwrap_or(0), &mut hc);
+        }
+        for i_src in 0..4 {
+            for i_dst in 0..4 {
+                if i_src != i_dst {
+                    let h = hashmix(mixer[i_src], &mut hc);
+                    mixer[i_dst] = mix(mixer[i_dst], h);
+                }
+            }
+        }
+        for &e in entropy.iter().skip(4) {
+            for m in mixer.iter_mut() {
+                let h = hashmix(e, &mut hc);
+                *m = mix(*m, h);
+            }
+        }
+        Self { pool: mixer }
+    }
+
+    /// `generate_state(n_words, np.uint64)`.
+    pub fn generate_state_u64(&self, n_words: usize) -> Vec<u64> {
+        let mut hc = INIT_B;
+        let words: Vec<u32> = (0..2 * n_words)
+            .map(|i| {
+                let mut v = self.pool[i % 4] ^ hc;
+                hc = hc.wrapping_mul(MULT_B);
+                v = v.wrapping_mul(hc);
+                v ^ (v >> XSHIFT)
+            })
+            .collect();
+        (0..n_words)
+            .map(|k| words[2 * k] as u64 | ((words[2 * k + 1] as u64) << 32))
+            .collect()
+    }
+}
+
+/// numpy's PCG64 bit generator (XSL-RR 128/64), with its 32-bit draws buffered as numpy's `pcg64_next32`.
+#[derive(Clone, Debug)]
+pub struct Pcg64 {
+    state: u128,
+    inc: u128,
+    has_uint32: bool,
+    uinteger: u32,
+}
+
+const PCG_MULT: u128 = (0x2360_ED05_1FC6_5DA4u128 << 64) | 0x4385_DF64_9FCC_F645u128;
+
+impl Pcg64 {
+    /// `PCG64(SeedSequence(seed))`.
+    pub fn new(seed: u128) -> Self {
+        let v = SeedSequence::new(seed).generate_state_u64(4);
+        let initstate = ((v[0] as u128) << 64) | v[1] as u128;
+        let initseq = ((v[2] as u128) << 64) | v[3] as u128;
+        let mut r = Self {
+            state: 0,
+            inc: (initseq << 1) | 1,
+            has_uint32: false,
+            uinteger: 0,
+        };
+        r.step();
+        r.state = r.state.wrapping_add(initstate);
+        r.step();
+        r
+    }
+
+    fn step(&mut self) {
+        self.state = self.state.wrapping_mul(PCG_MULT).wrapping_add(self.inc);
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        self.step();
+        let s = self.state;
+        let x = ((s >> 64) as u64) ^ (s as u64);
+        x.rotate_right((s >> 122) as u32)
+    }
+
+    pub fn next_u32(&mut self) -> u32 {
+        if self.has_uint32 {
+            self.has_uint32 = false;
+            return self.uinteger;
+        }
+        let next = self.next_u64();
+        self.has_uint32 = true;
+        self.uinteger = (next >> 32) as u32;
+        next as u32
+    }
+
+    /// numpy's `random_bounded_uint64(state, 0, rng, 0, use_masked=False)`: a uniform integer in [0, rng]
+    /// (Lemire's method; 32-bit draws when rng fits).
+    pub fn bounded_u64(&mut self, rng: u64) -> u64 {
+        if rng == 0 {
+            0
+        } else if rng <= 0xffff_ffff {
+            if rng == 0xffff_ffff {
+                return self.next_u32() as u64;
+            }
+            let rng = rng as u32;
+            let rng_excl = rng + 1;
+            let mut m = self.next_u32() as u64 * rng_excl as u64;
+            let mut leftover = m as u32;
+            if leftover < rng_excl {
+                let threshold = (u32::MAX - rng) % rng_excl;
+                while leftover < threshold {
+                    m = self.next_u32() as u64 * rng_excl as u64;
+                    leftover = m as u32;
+                }
+            }
+            m >> 32
+        } else if rng == u64::MAX {
+            self.next_u64()
+        } else {
+            let rng_excl = rng + 1;
+            let mut m = self.next_u64() as u128 * rng_excl as u128;
+            let mut leftover = m as u64;
+            if leftover < rng_excl {
+                let threshold = (u64::MAX - rng) % rng_excl;
+                while leftover < threshold {
+                    m = self.next_u64() as u128 * rng_excl as u128;
+                    leftover = m as u64;
+                }
+            }
+            (m >> 64) as u64
+        }
+    }
+}
+
+/// `np.random.default_rng(seed)`: the calls the port needs, bit for bit numpy's.
+#[derive(Clone, Debug)]
+pub struct Generator {
+    pub bitgen: Pcg64,
+}
+
+impl Generator {
+    pub fn new(seed: u128) -> Self {
+        Self {
+            bitgen: Pcg64::new(seed),
+        }
+    }
+
+    /// `rng.integers(low, high, size)` (int64, high exclusive): row-major order of the requested shape.
+    pub fn integers(&mut self, low: i64, high: i64, size: usize) -> Vec<i64> {
+        assert!(high > low, "integers: low >= high");
+        let rng = (high - low - 1) as u64;
+        (0..size)
+            .map(|_| low.wrapping_add(self.bitgen.bounded_u64(rng) as i64))
+            .collect()
+    }
+
+    /// `rng.choice(pop_size, size, replace=False)` (shuffle=True, no p): numpy's tail shuffle for a large
+    /// population (> 10000 and size > pop_size / 50), else Floyd's algorithm with its hash set, then a shuffle.
+    pub fn choice_without_replacement(&mut self, pop_size: usize, size: usize) -> Vec<usize> {
+        assert!(
+            size <= pop_size,
+            "choice: Cannot take a larger sample than population"
+        );
+        let cutoff = 50;
+        if pop_size > 10000 && size > pop_size / cutoff {
+            let mut idx: Vec<i64> = (0..pop_size as i64).collect();
+            self.shuffle_int(&mut idx, pop_size, (pop_size - size).max(1));
+            return idx[pop_size - size..].iter().map(|&v| v as usize).collect();
+        }
+        let mut idx = vec![0i64; size];
+        // smallest power of 2 larger than 1.2 * size
+        let set_size = (1.2 * size as f64) as u64;
+        let mask = gen_mask(set_size);
+        let set_size = 1 + mask;
+        let mut hash_set = vec![u64::MAX; set_size as usize];
+        for j in (pop_size - size)..pop_size {
+            let val = self.bitgen.bounded_u64(j as u64);
+            let mut loc = val & mask;
+            while hash_set[loc as usize] != u64::MAX && hash_set[loc as usize] != val {
+                loc = (loc + 1) & mask;
+            }
+            if hash_set[loc as usize] == u64::MAX {
+                hash_set[loc as usize] = val;
+                idx[j - pop_size + size] = val as i64;
+            } else {
+                let mut loc = j as u64 & mask;
+                while hash_set[loc as usize] != u64::MAX {
+                    loc = (loc + 1) & mask;
+                }
+                hash_set[loc as usize] = j as u64;
+                idx[j - pop_size + size] = j as i64;
+            }
+        }
+        self.shuffle_int(&mut idx, size, 1);
+        idx.iter().map(|&v| v as usize).collect()
+    }
+
+    /// numpy's `_shuffle_int(n, first, data)`: Fisher-Yates from n - 1 down to `first`.
+    fn shuffle_int(&mut self, data: &mut [i64], n: usize, first: usize) {
+        for i in (first..n).rev() {
+            let j = self.bitgen.bounded_u64(i as u64) as usize;
+            data.swap(i, j);
+        }
+    }
+}
+
+/// numpy's `_gen_mask(max)`: the smallest all-ones bit mask >= max.
+fn gen_mask(max: u64) -> u64 {
+    let mut mask = max;
+    mask |= mask >> 1;
+    mask |= mask >> 2;
+    mask |= mask >> 4;
+    mask |= mask >> 8;
+    mask |= mask >> 16;
+    mask |= mask >> 32;
+    mask
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,5 +685,26 @@ mod tests {
         assert_eq!(py_mod(-1.0, 360.0), 359.0);
         assert_eq!(py_mod(370.0, 360.0), 10.0);
         assert_eq!(median(&[3.0, 1.0, 2.0, 4.0]), 2.5);
+    }
+
+    #[test]
+    fn pcg64_matches_numpy() {
+        // np.random.default_rng(0).integers(0, 10, 5), .integers(0, 2**40, 2)
+        let mut g = Generator::new(0);
+        assert_eq!(g.integers(0, 10, 5), vec![8, 6, 5, 2, 3]);
+        // np.random.default_rng(0).bit_generator.random_raw(2)
+        let mut p = Pcg64::new(0);
+        assert_eq!(p.next_u64(), 11749869230777074271);
+        assert_eq!(p.next_u64(), 4976686463289251617);
+    }
+
+    #[test]
+    fn arange_and_argsort() {
+        assert_eq!(arange(-180.0, 180.0, 4.0).len(), 90);
+        assert_eq!(arange(0.0, 1.0, 0.25), vec![0.0, 0.25, 0.5, 0.75]);
+        let v = [3.0, 1.0, 2.0, 1.0, f64::NAN, 0.0];
+        assert_eq!(argsort_quick(&v), vec![5, 1, 3, 2, 0, 4]);
+        assert_eq!(argsort_stable(&v), vec![5, 1, 3, 2, 0, 4]);
+        assert_eq!(py_hypot(3.0, 4.0), 5.0);
     }
 }
