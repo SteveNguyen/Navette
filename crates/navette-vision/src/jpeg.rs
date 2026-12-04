@@ -30,9 +30,47 @@ pub fn encode_gray(img: &Gray, quality: u8) -> Vec<u8> {
     encode(&img.data, img.w, img.h, ColorType::Luma, quality)
 }
 
-/// cv2.imencode(".jpg", bgr, [IMWRITE_JPEG_QUALITY, q]).
+/// cv2.imencode(".jpg", bgr, [IMWRITE_JPEG_QUALITY, q]). The colour conversion and the 2x2 chroma
+/// averaging are libjpeg's (`rgb_ycc_convert`, `h2v2_downsample` with its alternating 1/2 bias and edge
+/// replication), done here because `jpeg-encoder` subsamples chroma by taking one pixel of four; the
+/// averaged value is written to all four so that its point sampling picks it.
 pub fn encode_bgr(img: &Bgr, quality: u8) -> Vec<u8> {
-    encode(&img.data, img.w, img.h, ColorType::Bgr, quality)
+    encode(&bgr_to_ycc_420(img), img.w, img.h, ColorType::Ycbcr, quality)
+}
+
+fn bgr_to_ycc_420(img: &Bgr) -> Vec<u8> {
+    let (w, h) = (img.w, img.h);
+    let mut ycc = vec![0u8; w * h * 3];
+    let (mut cb, mut cr) = (vec![0i32; w * h], vec![0i32; w * h]);
+    const HALF: i32 = 1 << 15;
+    for i in 0..w * h {
+        let (b, g, r) = (
+            img.data[i * 3] as i32,
+            img.data[i * 3 + 1] as i32,
+            img.data[i * 3 + 2] as i32,
+        );
+        ycc[i * 3] = ((19595 * r + 38470 * g + 7471 * b + HALF) >> 16) as u8;
+        cb[i] = (-11059 * r - 21709 * g + 32768 * b + (128 << 16) + HALF - 1) >> 16;
+        cr[i] = (32768 * r - 27439 * g - 5329 * b + (128 << 16) + HALF - 1) >> 16;
+    }
+    let at = |p: &[i32], x: usize, y: usize| p[y.min(h - 1) * w + x.min(w - 1)];
+    for by in 0..h.div_ceil(2) {
+        for bx in 0..w.div_ceil(2) {
+            let bias = if bx % 2 == 0 { 1 } else { 2 };
+            let (x, y) = (2 * bx, 2 * by);
+            let avg = |p: &[i32]| {
+                ((at(p, x, y) + at(p, x + 1, y) + at(p, x, y + 1) + at(p, x + 1, y + 1) + bias) >> 2) as u8
+            };
+            let (vb, vr) = (avg(&cb), avg(&cr));
+            for yy in y..(y + 2).min(h) {
+                for xx in x..(x + 2).min(w) {
+                    ycc[(yy * w + xx) * 3 + 1] = vb;
+                    ycc[(yy * w + xx) * 3 + 2] = vr;
+                }
+            }
+        }
+    }
+    ycc
 }
 
 /// cv2.imdecode(bytes, IMREAD_GRAYSCALE): None when the bytes are not a JPEG it can decode.
