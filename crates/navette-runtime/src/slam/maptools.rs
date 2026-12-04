@@ -19,6 +19,7 @@ use super::frontend::Submap;
 use super::mapstore::{PlaceEdit, SavedMap};
 use super::reloc::map_layers;
 use super::Pose3;
+use crate::numpy::cos_sin;
 
 /// A fit's points: one per cell of this size (the submaps' grid resolution); prior_layers' default cell.
 pub const CELL_M: f64 = 0.05;
@@ -94,7 +95,8 @@ pub fn prior_layers<'a>(
 pub fn lm_moved(lm: Option<&[[f32; 3]]>, t: Pose3, back: bool) -> Option<Vec<[f32; 3]>> {
     let lm = lm?;
     let (x, y) = (t[0] as f32, t[1] as f32);
-    let (c, s) = (t[2].cos() as f32, t[2].sin() as f32);
+    let (c, s) = cos_sin(t[2]);
+    let (c, s) = (c as f32, s as f32);
     Some(
         lm.iter()
             .map(|p| {

@@ -9,6 +9,7 @@
 //! (N, k) array a plain sequential sum per column ([`mean_rows`]: numpy reduces the outer axis row by row).
 
 pub use super::{compose, inverse, wrap, Pose3};
+use crate::numpy::cos_sin;
 
 /// numpy's pairwise summation of a 1-D float64 array (`np.sum`, `np.add.reduce`; numpy's loops_utils.h
 /// `pairwise_sum`): 8 partial sums up to 128 values, halves (multiples of 8) above. Checked against numpy 2.5
@@ -139,7 +140,7 @@ pub fn align(est: &[Pose3], ref_: &[Pose3]) -> Pose3 {
         .flat_map(|(a, b)| [a[0] * b[0], a[1] * b[1]])
         .collect();
     let th = np_sum(&cross).atan2(np_sum(&dot));
-    let (c, s) = (th.cos(), th.sin());
+    let (c, s) = cos_sin(th);
     [
         mq[0] - (c * mp[0] - s * mp[1]),
         mq[1] - (s * mp[0] + c * mp[1]),

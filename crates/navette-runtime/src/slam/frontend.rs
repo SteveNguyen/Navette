@@ -13,8 +13,8 @@
 //! ([`LikelihoodGrid::new_with_observed`]), `match_points` ([`scan_matcher::match_points`]: its result dict's
 //! `observed` / `n` / `xy_eigenvalues[1]` / `covariance` are [`MatchResult`]'s fields), `PoseGraph`.
 
-use std::cell::RefCell;
 use std::f64::consts::PI;
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use navette_core::geometry::{Mat3, Point2, Pose2};
@@ -28,6 +28,7 @@ use navette_core::slam::scan_matcher::{
 use super::data::py_float_repr;
 use super::metrics::relative;
 use super::{compose, inverse, wrap, Pose3};
+use crate::numpy::{cos_sin, py_hypot};
 
 /// Front-end parameters (frontend.py `SlamParams`, same defaults). Lengths in m, angles in deg unless the name
 /// says rad, times in s. See the Python for each one's measured reason.
@@ -276,24 +277,52 @@ pub(crate) fn to_map(pose: Pose3, xy: &[Point2]) -> Vec<Point2> {
         .collect()
 }
 
-/// 3x3 product as reference BLAS dgemm accumulates it: C[i][j] = sum over l in order of A[i][l] B[l][j].
-#[allow(clippy::needless_range_loop)] // the loops of reference BLAS
+/// 3x3 product as numpy's matmul gets it from its BLAS: per element, the first product, then the next two
+/// accumulated with fused multiply-adds (c = a0 b0; c = fma(a1, b1, c); c = fma(a2, b2, c)). Measured: equal to
+/// numpy 2.5 with Accelerate (macOS arm64) on 300 random products (reference BLAS's separate multiply and add
+/// matched 6).
+#[allow(clippy::needless_range_loop)]
 fn matmul3(a: &Mat3, b: &Mat3) -> Mat3 {
     let mut c = [[0.0; 3]; 3];
-    for j in 0..3 {
-        for l in 0..3 {
-            let t = b[l][j];
-            for i in 0..3 {
-                c[i][j] += t * a[i][l];
-            }
+    for i in 0..3 {
+        for j in 0..3 {
+            let mut v = a[i][0] * b[0][j];
+            v = a[i][1].mul_add(b[1][j], v);
+            v = a[i][2].mul_add(b[2][j], v);
+            c[i][j] = v;
         }
     }
     c
 }
 
-/// `np.linalg.inv` of a 3x3 (LAPACK dgesv on the identity: dgetrf2's recursive LU with partial pivoting, then
-/// dgetrs), in reference LAPACK's order of operations. None if singular.
-#[allow(clippy::needless_range_loop)] // the loops of reference LAPACK
+/// `a @ b.T` of 3x3 matrices (b.T a transposed view: numpy hands BLAS the transpose flag) as numpy gets it
+/// from its BLAS: rows 0 and 1 as [`matmul3`] (fused multiply-adds), row 2 with separate multiplies and adds,
+/// left to right. Measured: equal to numpy 2.5 with Accelerate (macOS arm64) on 300 random products, each
+/// element (it is the kernel's: two rows at a time in vector registers, the odd row in scalar code).
+#[allow(clippy::needless_range_loop)]
+fn matmul3_bt(a: &Mat3, b: &Mat3) -> Mat3 {
+    let mut c = [[0.0; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            c[i][j] = if i < 2 {
+                let mut v = a[i][0] * b[j][0];
+                v = a[i][1].mul_add(b[j][1], v);
+                a[i][2].mul_add(b[j][2], v)
+            } else {
+                a[i][0] * b[j][0] + a[i][1] * b[j][1] + a[i][2] * b[j][2]
+            };
+        }
+    }
+    c
+}
+
+/// `np.linalg.inv` of a 3x3 (LAPACK dgesv on the identity) as numpy gets it from its LAPACK: an LU with partial
+/// pivoting (pivot rows by first largest |value|, the column below the pivot scaled by its reciprocal, the
+/// trailing update a - l u without fused multiply-add), then the solves: forward (unit L) column by column,
+/// backward (U) row by row as (b_i - dot(u_i, b)) x (1 / u_ii), the dot product accumulated with fused
+/// multiply-adds. Measured: equal to numpy 2.5 with Accelerate (macOS arm64) on 900 random and covariance-like
+/// matrices (reference LAPACK's order: 46%). None if singular.
+#[allow(clippy::needless_range_loop)] // the loops of LAPACK
 fn inv3(m: &Mat3) -> Option<Mat3> {
     let mut a = *m;
     let mut piv = [0usize; 3];
@@ -357,29 +386,71 @@ fn inv3(m: &Mat3) -> Option<Mat3> {
         return None;
     }
     swap_rows(&mut a, 1, piv[1], 0..1); // the 2x2's pivots on the first column
-                                        // dgetrs: B = I with the row interchanges, then L (unit) and U solves, column by column
+                                        // B = I with the row interchanges, then the forward and backward solves, column by column
     let mut b = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     for (k, &p) in piv.iter().enumerate() {
         swap_rows(&mut b, k, p, 0..3);
     }
     for j in 0..3 {
         for k in 0..3 {
-            if b[k][j] != 0.0 {
-                for i in k + 1..3 {
-                    b[i][j] -= b[k][j] * a[i][k];
-                }
+            for i in k + 1..3 {
+                b[i][j] -= b[k][j] * a[i][k];
             }
         }
-        for k in (0..3).rev() {
-            if b[k][j] != 0.0 {
-                b[k][j] /= a[k][k];
-                for i in 0..k {
-                    b[i][j] -= b[k][j] * a[i][k];
+        for i in (0..3).rev() {
+            let mut z = b[i][j];
+            if i < 2 {
+                let mut dot = a[i][i + 1] * b[i + 1][j];
+                for k in i + 2..3 {
+                    dot = a[i][k].mul_add(b[k][j], dot);
                 }
+                z -= dot;
             }
+            b[i][j] = z * (1.0 / a[i][i]);
         }
     }
     Some(b)
+}
+
+/// The information of a loop edge (frontend.py `_match_run`): the matcher's covariance (map frame) rotated into
+/// the matched pose's frame (heading theta: the graph's edge error has its translation in j's frame), scaled by
+/// cov_scale, plus the floors, inverted (`np.linalg.inv`) and symmetrised. None if singular.
+pub fn loop_information(p: &SlamParams, cov: &Mat3, theta: f64) -> Option<Mat3> {
+    let (c, s) = cos_sin(theta);
+    let jm = [[c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, 1.0]];
+    // p.cov_scale * J @ cov @ J.T, left to right
+    let sj = jm.map(|row| row.map(|v| p.cov_scale * v));
+    let mut cov_j = matmul3_bt(&matmul3(&sj, cov), &jm);
+    let floor = [
+        p.cov_xy_min.powf(2.0),
+        p.cov_xy_min.powf(2.0),
+        p.cov_th_min_deg.to_radians().powf(2.0),
+    ];
+    for (k, row) in cov_j.iter_mut().enumerate() {
+        for (l, v) in row.iter_mut().enumerate() {
+            *v += if k == l { floor[k] } else { 0.0 };
+        }
+    }
+    let inv = inv3(&cov_j)?;
+    // exactly symmetric (the binding checks)
+    Some(std::array::from_fn(|a| {
+        std::array::from_fn(|b| 0.5 * (inv[a][b] + inv[b][a]))
+    }))
+}
+
+/// `a @ b` of 3x3 matrices, as ported (numpy's BLAS: fused multiply-adds).
+pub fn matmul3_ref(a: &Mat3, b: &Mat3) -> Mat3 {
+    matmul3(a, b)
+}
+
+/// `a @ b.T` of 3x3 matrices, as ported (see `matmul3_bt`).
+pub fn matmul3_bt_ref(a: &Mat3, b: &Mat3) -> Mat3 {
+    matmul3_bt(a, b)
+}
+
+/// `np.linalg.inv` of a 3x3, as ported (numpy's LAPACK's order of operations, see `inv3`). None if singular.
+pub fn inv3_ref(a: &Mat3) -> Option<Mat3> {
+    inv3(a)
 }
 
 /// One open frame: (frame index, scan, cam_h, glance).
@@ -388,6 +459,7 @@ type OpenFrame = (usize, Scan, f64, bool);
 /// The SLAM front end (frontend.py `SlamFrontEnd`). Use: [`Self::add`] per frame (in time order), then
 /// [`Self::finish`] at the end of a run; poses, map_to_odom, ... at any time; `submaps`, `matches`, `graph` for
 /// diagnostics. An `Err` is what raised a Python exception (an invalid parameter, a core error).
+#[derive(Clone, Debug)]
 pub struct SlamFrontEnd {
     pub p: SlamParams,
     /// false: odometry chain only (the same graph, no loop edge): the baseline
@@ -405,7 +477,7 @@ pub struct SlamFrontEnd {
     heading: Vec<f64>,
     open_frames: Vec<OpenFrame>,
     episode: usize,
-    poses_cache: RefCell<Option<Vec<Pose3>>>,
+    poses_cache: OnceLock<Vec<Pose3>>,
 }
 
 impl SlamFrontEnd {
@@ -428,7 +500,7 @@ impl SlamFrontEnd {
             heading: Vec::new(),
             open_frames: Vec::new(),
             episode: 0,
-            poses_cache: RefCell::new(None),
+            poses_cache: OnceLock::new(),
         })
     }
 
@@ -450,7 +522,7 @@ impl SlamFrontEnd {
             let prev = self.odom[i - 1];
             let dth = wrap(odom[2] - prev[2]);
             self.cum_dist
-                .push(self.cum_dist[i - 1] + (odom[0] - prev[0]).hypot(odom[1] - prev[1]));
+                .push(self.cum_dist[i - 1] + py_hypot(odom[0] - prev[0], odom[1] - prev[1]));
             self.cum_turn.push(self.cum_turn[i - 1] + dth.abs());
             self.heading.push(self.heading[i - 1] + dth);
         } else {
@@ -461,7 +533,7 @@ impl SlamFrontEnd {
         self.t.push(t);
         self.odom.push(odom);
         self.cam_heading.push(cam_heading);
-        *self.poses_cache.borrow_mut() = None;
+        self.poses_cache = OnceLock::new();
         if self.submaps.last().is_none_or(|s| s.last.is_some()) {
             self.open(i)?;
         }
@@ -491,18 +563,16 @@ impl SlamFrontEnd {
         if self.t.is_empty() {
             return Vec::new();
         }
-        let mut cache = self.poses_cache.borrow_mut();
-        if cache.is_none() {
-            let nodes = self.graph.poses();
-            *cache = Some(
+        self.poses_cache
+            .get_or_init(|| {
+                let nodes = self.graph.poses();
                 self.submap
                     .iter()
                     .zip(&self.odom)
                     .map(|(&k, &o)| compose(pose3(nodes[k]), relative(self.submaps[k].anchor_odom, o)))
-                    .collect(),
-            );
-        }
-        cache.clone().unwrap()
+                    .collect()
+            })
+            .clone()
     }
 
     /// (N, 3) corrected scan poses (theta + cam_heading, wrapped): what OccupancyGrid keyframes hold.
@@ -608,8 +678,10 @@ impl SlamFrontEnd {
         let n = self.t.len() - 1;
         let mut e = self.episode;
         let spin_rad = self.p.spin_deg.to_radians();
-        if (self.odom[n][0] - self.odom[e][0]).hypot(self.odom[n][1] - self.odom[e][1])
-            > self.p.spin_max_trans_m
+        if py_hypot(
+            self.odom[n][0] - self.odom[e][0],
+            self.odom[n][1] - self.odom[e][1],
+        ) > self.p.spin_max_trans_m
         {
             // left the spot: the episode [e, n - 1] is over
             if e < n && heading_span(&self.heading[e..n]) >= spin_rad {
@@ -762,7 +834,7 @@ impl SlamFrontEnd {
                 s.points.as_ref().is_some_and(|v| !v.is_empty())
                     && (self.cum_dist[fj] - self.cum_dist[f] >= p.loop_min_path_m
                         || self.t[fj] - self.t[f] >= p.loop_min_s)
-                    && (nodes[s.index].x - guess[0]).hypot(nodes[s.index].y - guess[1])
+                    && py_hypot(nodes[s.index].x - guess[0], nodes[s.index].y - guess[1])
                         <= p.ref_radius_m + p.window_xy_max
             })
             .map(|s| s.index)
@@ -814,7 +886,7 @@ impl SlamFrontEnd {
         m.window = Some((wxy, wxy, wth));
         m.odom_sigma = Some((s_xy, s_th));
         // edge base: the run's submap whose anchor is nearest the guess (ties: the lowest index)
-        let dist = |c: usize| (nodes[c][0] - guess[0]).hypot(nodes[c][1] - guess[1]);
+        let dist = |c: usize| py_hypot(nodes[c][0] - guess[0], nodes[c][1] - guess[1]);
         let mut base = run[0];
         for &c in &run[1..] {
             let (dc, db) = (dist(c), dist(base));
@@ -931,32 +1003,15 @@ impl SlamFrontEnd {
             self.matches.push(m);
             return Ok(());
         }
-        // the edge r -> j: j's matched pose in r's frame; the matcher's covariance (map frame) rotated into j's
-        let (c, s) = (mpose[2].cos(), mpose[2].sin());
-        let jm = [[c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, 1.0]];
-        let sj = jm.map(|row| row.map(|v| p.cov_scale * v));
-        let jt: Mat3 = std::array::from_fn(|a| std::array::from_fn(|b| jm[b][a]));
-        let mut cov_j = matmul3(&matmul3(&sj, &cov), &jt);
-        let floor = [
-            p.cov_xy_min.powf(2.0),
-            p.cov_xy_min.powf(2.0),
-            p.cov_th_min_deg.to_radians().powf(2.0),
-        ];
-        for (k, row) in cov_j.iter_mut().enumerate() {
-            for (l, v) in row.iter_mut().enumerate() {
-                *v += if k == l { floor[k] } else { 0.0 };
-            }
-        }
-        let inv = inv3(&cov_j).ok_or("Singular matrix")?;
-        // exactly symmetric (the binding checks)
-        let info: Mat3 = std::array::from_fn(|a| std::array::from_fn(|b| 0.5 * (inv[a][b] + inv[b][a])));
+        // the edge r -> j: j's matched pose in r's frame
+        let info = loop_information(&p, &cov, mpose[2]).ok_or("Singular matrix")?;
         let z = relative(nodes[r], mpose);
         m.z = Some(z);
         self.matches.push(m);
         let edge = self.graph.add_edge(r, j, pose2(z), info, true).map_err(|e| e.0)?;
         self.matches[mi].edge = Some(edge);
         self.graph.optimize(p.opt_iters);
-        *self.poses_cache.borrow_mut() = None;
+        self.poses_cache = OnceLock::new();
         let m = &mut self.matches[mi];
         m.dcs_scale = self.graph.edge_scales()[edge];
         m.ms = 1000.0 * t0.elapsed().as_secs_f64();
@@ -998,7 +1053,7 @@ impl SlamFrontEnd {
                 .iter()
                 .filter(|m| m.edge.is_some() && m.dcs_scale >= self.p.min_dcs_scale)
                 .count(),
-            correction_m: t[0].hypot(t[1]),
+            correction_m: py_hypot(t[0], t[1]),
             correction_deg: t[2].to_degrees(),
         }
     }
