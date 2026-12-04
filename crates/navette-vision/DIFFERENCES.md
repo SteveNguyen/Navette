@@ -1,4 +1,24 @@
-# navette-vision: where the ports differ from OpenCV
+# navette-vision against OpenCV
+
+Reference: cv2 5.1 (opencv-python 5.1.0.95), aarch64 wheels on macOS (clang, libc++) and Linux (GCC 14, libstdc++), whose HAL chain is KleidiCV 26.09, then carotene, then OpenCV's own code. All measurements use synthetic images (`tests/equivalence/test_vision_a.py`). Anything not listed here is bit-exact on both platforms: resize (area, linear, nearest, linear_exact; 1, 3 and 4 channels), ORB detectAndCompute (keypoints, order, response, angle, octave, size, descriptors), FAST, the ORB blur, BFMatcher match/knnMatch (ties included), dilate 5x5 f32, distanceTransform L2/5, circle, line, polylines (LINE_8 and LINE_AA), putText/getTextSize (ASCII and Latin-1), addWeighted, copyTo with a mask.
+
+The platform-dependent choices are compile-time, following the target the code is built for. `orb::stl::Stl::native()` picks libc++'s or libstdc++'s `nth_element`, which changes which keypoints ORB keeps. FMA contraction in ORB, area resize and carotene's linear resize follows clang on macOS and GCC on Linux. A build for another OS/compiler pair takes the Linux choices.
+
+One line per behaviour that is not bit-exact, or is exact only under a stated condition:
+
+- **JPEG encode bytes**: `jpeg-encoder` is not libjpeg-turbo, because its Huffman tables, header and DCT rounding differ. Files are 0 to +18% larger (median +1.5%). The decoded error against the source is the same as cv2's: median -0.001 and worst +0.06 mean grey levels. Grey images have identical decoded error.
+- **JPEG decode**: `zune-jpeg`'s IDCT and upsampling round differently from libjpeg-turbo's. Every image tested has some pixels off by at most 1 grey level, and never more.
+- **resize INTER_LINEAR with `cv2.setNumThreads(1)`**: the KleidiCV adapter then declines single-channel upsizes above 1.4x (except exactly 2x and 4x) and four-channel upsizes above 1.5x. The port assumes OpenCV's default thread count, so in that mode it takes KleidiCV's result while cv2 takes carotene's. Expect differences of up to 1 grey level. This was not measured, because the app resizes with the default thread count.
+- **resize INTER_LINEAR, carotene `downsample_bilinear_8uc1`**: not ported. It is reachable only in the single-thread case above (one channel, ratio in (1, 2]). In that case the port falls back to OpenCV's generic bilinear, with an expected difference of up to 1 grey level (not measured).
+- **ORB parameters**: only WTA_K = 2, patch size 31, first level 0 and the Harris score are implemented, and they are asserted. Other values panic rather than differ.
+- **putText with combining marks** (for example U+0301 after a letter): mark positioning and `ccmp` are not ported. 10 to 90 pixels differ per string. ASCII and Latin-1 are not affected.
+- **putText with Hebrew or Arabic**: RTL reordering and Arabic joining are not ported. Hundreds of pixels differ per string, and getTextSize differs for Arabic.
+- **putText with scripts other than Latin, Greek and Cyrillic**: the Unicode category table is approximate, so OpenCV's run segmentation may differ. Untested.
+- **putText outline arithmetic**: two multiply-adds are fused as clang fuses them. Text is pixel-identical on both macOS and Linux (1,500 random strings each). A non-FMA build (x86-64) may differ by one float ulp at 2 to 4 outline points per size at weight 600, which would change one coverage level now and then.
+- **addWeighted on fewer than 16 elements**: OpenCV's scalar tail computes `a*alpha + b*beta + gamma` and the compiler chooses the contraction. The port uses `fma(a, alpha, b*beta) + gamma`, which is identical on both test platforms. Arrays of 16 elements or more use the SIMD kernel's `fma(a, alpha, fma(b, beta, gamma))` everywhere.
+
+## Geometry (vision-b)
+
 
 One line per difference: what, why, measured size. The measurements are on synthetic data only; the comparison
 tests print them (`uv run pytest -s tests/equivalence/test_vision_b.py`). Reference: opencv-python 5.1.0 on

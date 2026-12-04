@@ -379,6 +379,7 @@ name = "navette-vision"
 version = "0.1.0"
 dependencies = [
  "jpeg-encoder",
+ "miniz_oxide",
  "nalgebra",
  "zune-jpeg",
 ]
