@@ -41,7 +41,7 @@ fn opt_pose(o: Option<Bound<'_, PyAny>>) -> PyResult<Option<Pose3>> {
 }
 
 /// A places.PlaceResult (or a dict with its fields).
-fn result_of(o: &Bound<'_, PyAny>) -> PyResult<PlaceResult> {
+pub(crate) fn result_of(o: &Bound<'_, PyAny>) -> PyResult<PlaceResult> {
     let get = |k: &str| field(o, k);
     let num = |k: &str| -> PyResult<usize> { get(k)?.map_or(Ok(0), |v| v.extract()) };
     let all_votes = match get("all_votes")? {

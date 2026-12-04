@@ -13,10 +13,14 @@ pub mod data;
 pub mod extract;
 pub mod frontend;
 pub mod georeloc;
+pub mod live;
 pub mod mapstore;
 pub mod metrics;
 pub mod places;
 pub mod reloc;
+pub mod reloc_worker;
+pub mod shadow;
+pub mod view;
 pub mod xfeat;
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -29,5 +33,9 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     xfeat::register(m)?;
     georeloc::register(m)?;
     extract::register(m)?;
+    live::register(m)?;
+    reloc_worker::register(m)?;
+    view::register(m)?;
+    shadow::register(m)?;
     Ok(())
 }

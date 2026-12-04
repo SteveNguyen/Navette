@@ -105,7 +105,7 @@ fn map_of(py: Python<'_>, m: &Bound<'_, PyAny>) -> PyResult<ms::SavedMap<Places>
     Ok(out)
 }
 
-fn saved_py(
+pub(crate) fn saved_py(
     py: Python<'_>,
     submaps: &[Submap],
     poses: &[Pose3],

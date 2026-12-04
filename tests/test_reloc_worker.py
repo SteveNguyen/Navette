@@ -65,20 +65,17 @@ def test_the_worker_gives_the_shadows_result(setup):
 
 
 def test_a_dead_worker_is_restarted_and_a_silent_one_fails_the_request(setup):
-    import signal
-
     cfg, vocab, path, extras, views = setup
     logs = []
     w = RelocWorker(path, cfg.slam.vocab, cfg.adapter["calib"], log=logs.append)
     try:
-        w.proc.kill()
-        w.proc.join(5)
+        w.kill_for_test()                                      # the worker (a thread) ends, as a killed process
         r, _, _ = w.relocalise(views, extras, True)           # dead: restarted for this request
         assert any("restarted" in m for m in logs) and r.reason
-        os.kill(w.proc.pid, signal.SIGSTOP)                    # alive but never answering
+        w.stall_for_test(3.0)                                  # alive but never answering (as SIGSTOP)
         with pytest.raises(RuntimeError, match="silent"):
             w.relocalise(views, extras, True, timeout_s=1.0)
-        assert w.proc is None                                  # stopped; the next request starts a new one
+        assert not w.has_proc()                                # stopped; the next request starts a new one
         r, _, _ = w.relocalise(views, extras, True)
         assert r.reason
     finally:
@@ -105,6 +102,6 @@ def test_the_worker_runs_at_the_lowest_priority(setup):
     w = RelocWorker(path, cfg.slam.vocab, cfg.adapter["calib"], log=lambda m: None)
     try:
         w.relocalise(views, extras, True)  # answered: the worker has set its priority
-        assert os.getpriority(os.PRIO_PROCESS, w.proc.pid) == reloc_worker.NICE
+        assert w.nice() == reloc_worker.NICE  # the worker thread's (os.getpriority of a process before)
     finally:
         w.close()

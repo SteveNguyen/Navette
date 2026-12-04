@@ -955,13 +955,13 @@ pub fn make_filter_from_py(
 /// A bytes object and its copy.
 type JpgCache = (Py<PyAny>, Arc<Vec<u8>>);
 
-/// A Python SLAM shadow (navette.runtime.slam_shadow.SlamShadow) behind the Rust `Slam` trait. The
-/// integrator swaps a Rust shadow in by giving the loop that one instead (see DIFFERENCES.md).
+/// A duck-typed SLAM object (anything with the SlamShadow surface the loop uses: a test's stand-in) behind the
+/// Rust `Slam` trait. The bound SlamShadow is not wrapped: the loop drives its Rust shadow
+/// (slamrt::shadow::slam_of).
 pub struct PySlam {
     pub obj: Py<PyAny>,
     errs: ErrSlot,
     log: Py<PyAny>,
-    ctx: Ctx,
     /// view_jpg: the last bytes object seen and its copy (the worker redraws it now and then)
     jpg: Mutex<Option<JpgCache>>,
 }
@@ -972,7 +972,6 @@ impl PySlam {
             obj: obj.clone().unbind(),
             errs: ctx.errs.clone(),
             log: log.clone().unbind(),
-            ctx,
             jpg: Mutex::new(None),
         }
     }
@@ -1079,23 +1078,10 @@ impl Slam for PySlam {
     ) {
         Python::attach(|py| {
             let r = (|| -> PyResult<()> {
-                // the grey picture from the frame's own image, as Python (cv2.cvtColor)
-                let gray_py = match locked(&self.ctx.last_frame).as_ref() {
-                    Some((_, f)) => {
-                        let img = f.bind(py).getattr_opt("image")?;
-                        match img {
-                            Some(i) if !i.is_none() => py
-                                .import("navette.runtime.loop")?
-                                .getattr("_gray")?
-                                .call1((i,))?
-                                .unbind(),
-                            _ => py.None(),
-                        }
-                    }
-                    None => match gray {
-                        Some((w, h, d)) => PyArray1::from_vec(py, d).reshape([h, w])?.into_any().unbind(),
-                        None => py.None(),
-                    },
+                // the grey picture the loop made of the frame's image (cv2.cvtColor's BGR2GRAY)
+                let gray_py = match gray {
+                    Some((w, h, d)) => PyArray1::from_vec(py, d).reshape([h, w])?.into_any().unbind(),
+                    None => py.None(),
                 };
                 let kw = PyDict::new(py);
                 kw.set_item("up_c", PyArray1::from_slice(py, &up_c))?;
@@ -1224,88 +1210,18 @@ impl Slam for PySlam {
             self.call(py, "request_end_look", PyTuple::empty(py));
         })
     }
+    /// [slam] live over this object: the Rust Live, its state synced from the object's `correction` and
+    /// `chunks` before each START and poll.
     fn make_live(&mut self) -> Box<dyn SlamLive> {
         Python::attach(|py| {
-            let r = py
-                .import("navette.runtime.slam_live")
-                .and_then(|m| m.getattr("SlamLive"))
-                .and_then(|c| c.call1((self.obj.bind(py), self.log.bind(py))));
-            let obj = match r {
-                Ok(o) => o.unbind(),
+            let log = super::py_log(self.log.bind(py), Some(self.errs.clone()));
+            match crate::slamrt::live::SyncedLive::duck(py, self.obj.bind(py), log.clone()) {
+                Ok(l) => Box::new(l) as Box<dyn SlamLive>,
                 Err(e) => {
                     self.errs.set(e);
-                    py.None()
-                }
-            };
-            Box::new(PySlamLive {
-                obj,
-                errs: self.errs.clone(),
-            }) as Box<dyn SlamLive>
-        })
-    }
-}
-
-/// A Python SlamLive (navette.runtime.slam_live) behind the Rust trait.
-pub struct PySlamLive {
-    pub obj: Py<PyAny>,
-    errs: ErrSlot,
-}
-
-impl SlamLive for PySlamLive {
-    fn start(&mut self, keep: bool) {
-        Python::attach(|py| {
-            let kw = PyDict::new(py);
-            let r = kw
-                .set_item("keep", keep)
-                .and_then(|_| self.obj.bind(py).call_method("start", (), Some(&kw)));
-            if let Err(e) = r {
-                self.errs.set(e);
-            }
-        })
-    }
-    fn pose(&mut self, t: f64, pose: (f64, f64, f64)) -> (f64, f64, f64) {
-        Python::attach(|py| {
-            match self
-                .obj
-                .bind(py)
-                .call_method1("pose", (t, pose))
-                .and_then(|p| p.extract::<(f64, f64, f64)>())
-            {
-                Ok(p) => p,
-                Err(e) => {
-                    self.errs.set(e);
-                    pose
+                    Box::new(navette_runtime::slam::live::Live::new(Default::default(), log))
                 }
             }
-        })
-    }
-    fn poll(&mut self, nav: &mut dyn Nav) {
-        Python::attach(|py| {
-            let n = nav_py_object(py, nav).unwrap_or_else(|| py.None());
-            if let Err(e) = self.obj.bind(py).call_method1("poll", (n,)) {
-                self.errs.set(e);
-            }
-        })
-    }
-    fn status(&self) -> String {
-        Python::attach(|py| {
-            self.obj
-                .bind(py)
-                .getattr("status")
-                .and_then(|s| s.str().map(|s| s.to_string()))
-                .unwrap_or_default()
-        })
-    }
-    fn held(&self) -> Pose3 {
-        Python::attach(|py| {
-            self.obj
-                .bind(py)
-                .getattr("held")
-                .and_then(|h| h.getattr("T"))
-                .and_then(|t| t.get_item(-1))
-                .ok()
-                .and_then(|p| pose3(&p))
-                .unwrap_or([0.0, 0.0, 0.0])
         })
     }
 }

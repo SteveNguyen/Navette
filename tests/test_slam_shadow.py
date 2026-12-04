@@ -80,8 +80,7 @@ def test_first_run_makes_the_map_second_relocalises_and_merges(tmp_path, seq, mo
     b.begin_look(anchor)
     feed(b, seq, 0, 40, offset=inverse(T[None])[0])
     truth = compose(T[None], anchor[None])[0]   # = (1.1, 2.0, 0): the anchor in the map
-    monkeypatch.setattr(places, "relocalise_views",
-                        lambda *a, **k: places.PlaceResult(True, "ok", tuple(truth), votes=6, cluster=6))
+    b.set_votes(lambda *a, **k: places.PlaceResult(True, "ok", tuple(truth), votes=6, cluster=6))
     r = b.end_look()
     assert r.accepted and not b.needs_reloc() and b.status.startswith("relocalised")
     assert np.allclose(b.chunk.T, T, atol=1e-9)
@@ -279,12 +278,12 @@ def test_each_run_trims_the_map_the_previous_one_kept(tmp_path, seq, monkeypatch
     """Three runs over the same place (T = 0): the second keeps the first's submaps (the previous run is
     protected), the third drops them (its walls confirm them) and keeps the second's. The file as it was before
     the first trimming is copied once to <home>.before-trim.npz. (TRIM on for this test.)"""
-    monkeypatch.setattr(slam_shadow, "TRIM", True)
     cfg = slam_cfg(tmp_path)
     path, backup = str(tmp_path / "maps" / "flat.npz"), str(tmp_path / "maps" / "flat.before-trim.npz")
     counts, logs = [], []
     for run in ("run1", "run2", "run3"):
         s = SlamShadow(cfg, "flat", run, log=logs.append)
+        s.set_trim(True)
         if s.saved is not None:
             s.chunk.T, s.chunk.confirmed = (0.0, 0.0, 0.0), True  # placed (the scenario's frame)
         feed(s, seq)
@@ -308,8 +307,6 @@ def test_a_later_save_builds_only_the_images_since_the_last_one(tmp_path, seq, m
     """Robot 1, 2026-11-28: each STOP rebuilt the landmarks of the run's images from its start (71, 83, 95, ...
     images, 28-44 s each). Now only those since the last save; the others keep theirs, moved with their image when
     its pose changed since (here: the chunk's place refined)."""
-    from navette.slam import georeloc
-
     calls = []
 
     def fake_build(db, camera, p=None, image_width=640, only=None):
@@ -320,9 +317,9 @@ def test_a_later_save_builds_only_the_images_since_the_last_one(tmp_path, seq, m
             db.lms[i] = np.array([[db.poses[i][0], db.poses[i][1], 0.5]], np.float32)
         return len(only)
 
-    monkeypatch.setattr(georeloc, "build_landmarks", fake_build)
     a = SlamShadow(slam_cfg(tmp_path, reloc="geo"), "flat", "run1", log=lambda m: None)
-    a.xfeat, a.camera = FakeXFeat(), object()  # the camera: only its presence matters here
+    a.set_build_landmarks(fake_build)
+    a.xfeat, a.camera = FakeXFeat(), places.FloorCamera(np.eye(3), np.zeros(5), 640)  # only its presence matters
     gray = np.full((36, 64), 128, np.uint8)
 
     def drive(lo, hi):  # with images (keyframes)
@@ -354,8 +351,7 @@ def test_a_stop_save_onto_a_saved_map_leaves_the_live_chunk_intact(tmp_path, seq
     anchor = np.array([1.1, 2.0, 0.0])   # the same frame as the map's (T = 0)
     b.begin_look(anchor)
     feed(b, seq, 0, 40)
-    monkeypatch.setattr(places, "relocalise_views",
-                        lambda *a, **k: places.PlaceResult(True, "ok", tuple(anchor), votes=6, cluster=6))
+    b.set_votes(lambda *a, **k: places.PlaceResult(True, "ok", tuple(anchor), votes=6, cluster=6))
     assert b.end_look().accepted
     feed(b, seq, 40, 150)
     b.chunk.confirmed = True              # merged at the checkpoint (only confirmed chunks are)
@@ -398,7 +394,7 @@ def test_a_full_look_refines_the_placement_when_it_agrees(tmp_path, seq, fix_off
         pose = compose(np.asarray(fix_off, float)[None], compose(T_true[None], anchor[None]))[0]
         return places.PlaceResult(True, "ok", tuple(pose), votes=6, cluster=6)
 
-    b._locate = locate
+    b.set_locate(locate)
     full_look(b, seq, 100.0, 12)
     assert len(seen) == 1 and len(seen[0]["views"]) == 12  # one fix, its views the look's keyframes
     rel = np.array([v[2] for v in seen[0]["views"]])
@@ -421,7 +417,7 @@ def test_a_short_look_or_an_unplaced_chunk_gives_no_fix(tmp_path, seq):
     a.save()
     b = SlamShadow(cfg, "flat", "run2", log=lambda m: None)
     calls = []
-    b._locate = lambda look: calls.append(look)
+    b.set_locate(lambda look: calls.append(look))
     full_look(b, seq, 100.0, 12)               # not placed yet: nothing to refine
     b.chunk.T = (0.0, 0.0, 0.0)
     full_look(b, seq, 200.0, slam_shadow.FIX_MIN_VIEWS - 1)  # placed, but the look stopped early
@@ -458,8 +454,7 @@ def test_an_accepted_vote_is_refined_by_the_floor_scan_after_a_metre(tmp_path, s
     vote = (truth[0] + 0.3, truth[1] - 0.18, truth[2] + math.radians(12))
     b.begin_look(anchor)
     feed(b, seq, s0, s1, offset=odom2)
-    monkeypatch.setattr(places, "relocalise_views", lambda *a, **k: places.PlaceResult(
-        True, "ok", vote, votes=6, cluster=6, entries=[], all_votes=[]))
+    b.set_votes(lambda *a, **k: places.PlaceResult(True, "ok", vote, votes=6, cluster=6, entries=[], all_votes=[]))
     assert b.end_look().accepted and b.chunk.refine is not None
     T_vote = np.array(b.chunk.T)
     i = s1
@@ -484,11 +479,11 @@ def test_only_confirmed_chunks_are_merged(tmp_path, seq, monkeypatch):
     a.save()
     n1 = len(mapstore.load(str(tmp_path / "maps" / "flat.npz")).submaps)
     s0, s1 = seq.meta["spins"][0]
-    monkeypatch.setattr(places, "relocalise_views", lambda *a, **k: places.PlaceResult(
-        True, "ok", tuple(seq.odom[s0]), votes=6, cluster=6, entries=[], all_votes=[]))
     for trusted in (False, True):
-        monkeypatch.setattr(slam_shadow, "refine_agree", lambda *a, ok=trusted: (ok, "ok" if ok else "disagree"))
         b = SlamShadow(cfg, "flat", "run2", log=lambda m: None)
+        b.set_votes(lambda *a, **k: places.PlaceResult(
+            True, "ok", tuple(seq.odom[s0]), votes=6, cluster=6, entries=[], all_votes=[]))
+        b.set_refine_agree(lambda *a, ok=trusted: (ok, "ok" if ok else "disagree"))
         b.begin_look(tuple(seq.odom[s0]))
         feed(b, seq, s0, s1)
         b.end_look()
@@ -519,7 +514,7 @@ def test_a_failed_look_is_retried_while_driving(tmp_path, seq, monkeypatch):
         return places.PlaceResult(ok, "ok" if ok else "1 agreeing views < 4", (1.0, 2.0, 0.5) if ok else None,
                                   votes=6, cluster=6 if ok else 1, entries=[], all_votes=[])
 
-    monkeypatch.setattr(places, "relocalise_views", vote)
+    b.set_votes(vote)
     b.begin_look(tuple(seq.odom[0]))
     feed(b, seq, 0, 30)
     b.end_look()
@@ -535,7 +530,7 @@ def test_a_failed_look_is_retried_while_driving(tmp_path, seq, monkeypatch):
     assert b.chunk.refine is not None and not b.chunk.confirmed and b.chunk.refine["retry"]
     assert b.chunk.cum[-1] >= 2 * slam_shadow.RETRY_M
     fits = []
-    monkeypatch.setattr(SlamShadow, "_refine", lambda self, c, f, s1, s2: fits.append((list(s1), list(s2))))
+    b.set_refine(lambda c, f, s1, s2: fits.append((list(s1), list(s2))))
     n = len(calls)
     feed(b, seq, i + 1, min(i + 200, len(seq)))
     assert len(calls) == n                                                       # placed: no more retries
@@ -559,8 +554,6 @@ class FakeXFeat:
 def test_with_reloc_process_the_worker_relocalises_and_a_failure_is_clean(tmp_path, seq, monkeypatch):
     """reloc_process: the look goes to the worker (runtime.reloc_worker) with this run's placed stretches; a worker
     failure is a failed relocalisation (logged reason), nothing else."""
-    from navette.runtime import reloc_worker
-
     calls = []
 
     class FakeWorker:
@@ -576,13 +569,12 @@ def test_with_reloc_process_the_worker_relocalises_and_a_failure_is_clean(tmp_pa
         def close(self):
             calls.append("closed")
 
-    monkeypatch.setattr(reloc_worker, "RelocWorker", FakeWorker)
     cfg = slam_cfg(tmp_path)
     a = SlamShadow(cfg, "flat", "run1", log=lambda m: None)
     feed(a, seq, 0, 200)
     a.save()
     logs = []
-    b = SlamShadow(cfg, "flat", "run2", log=logs.append, reloc_process=True)
+    b = SlamShadow(cfg, "flat", "run2", log=logs.append, reloc_process=True, reloc_worker=FakeWorker)
     assert b.reloc.map_path == str(tmp_path / "maps" / "flat.npz")
     gray = np.full((36, 64), 128, np.uint8)
     for _ in range(2):
@@ -600,8 +592,6 @@ def test_with_reloc_process_the_worker_relocalises_and_a_failure_is_clean(tmp_pa
 def test_the_camera_attitude_goes_with_keyframes_and_views_and_is_saved(tmp_path, seq, monkeypatch):
     """step(up_c, cam_offset): every keyframe and look view keeps (up, height, offset) (the PnP relocalisation levels
     each image with its own); saved with the map."""
-    from navette.slam import georeloc
-
     cfg = slam_cfg(tmp_path, reloc="geo")
     a = SlamShadow(cfg, "flat", "run1", log=lambda m: None)
     a.xfeat = FakeXFeat()
@@ -617,9 +607,8 @@ def test_the_camera_attitude_goes_with_keyframes_and_views_and_is_saved(tmp_path
     assert all(np.allclose(x, y) for x, y in zip(saved.atts, a.chunk.db.atts))
 
     calls = []
-    monkeypatch.setattr(georeloc, "relocalise_geo", lambda db, views, cam, *x, **k: calls.append(views)
-                        or places.PlaceResult(False, "no", votes=0))
     b = SlamShadow(cfg, "flat", "run2", log=lambda m: None)
+    b.set_geo(lambda db, views, cam, *x, **k: calls.append(views) or places.PlaceResult(False, "no", votes=0))
     b.xfeat = FakeXFeat()
     b.begin_look(tuple(seq.odom[0]))
     for i in range(0, 30):
@@ -631,8 +620,6 @@ def test_the_camera_attitude_goes_with_keyframes_and_views_and_is_saved(tmp_path
 def test_geo_relocalisation_keeps_xfeat_features_and_uses_them(tmp_path, seq, monkeypatch):
     """[slam] reloc = "geo": every keyframe and view gets XFeat features (saved with the map); a reference with them
     relocalises with georeloc, one without (an older map) with the ORB votes."""
-    from navette.slam import georeloc
-
     cfg = slam_cfg(tmp_path, reloc="geo")
     logs = []
     a = SlamShadow(cfg, "flat", "run1", log=logs.append)
@@ -647,11 +634,9 @@ def test_geo_relocalisation_keeps_xfeat_features_and_uses_them(tmp_path, seq, mo
     assert saved.has_xfeat and len(saved) == len(a.chunk.db)
 
     calls = []
-    monkeypatch.setattr(georeloc, "relocalise_geo", lambda db, views, cam, *x, **k: calls.append(("geo", views))
-                        or places.PlaceResult(False, "no", votes=0))
-    monkeypatch.setattr(places, "relocalise_views", lambda db, views, *x, **k: calls.append(("votes", views))
-                        or places.PlaceResult(False, "no", votes=0))
     b = SlamShadow(cfg, "flat", "run2", log=lambda m: None)
+    b.set_geo(lambda db, views, cam, *x, **k: calls.append(("geo", views)) or places.PlaceResult(False, "no", votes=0))
+    b.set_votes(lambda db, views, *x, **k: calls.append(("votes", views)) or places.PlaceResult(False, "no", votes=0))
     b.xfeat = FakeXFeat()
     b.begin_look(tuple(seq.odom[0]))
     for i in range(0, 30):
@@ -693,7 +678,7 @@ def test_the_page_picture_shows_the_stretch_on_the_saved_map(tmp_path, seq, monk
 
     grey, orange = colours(b.view_jpg)
     assert grey.sum() > 100 and orange.sum() < 10                   # not placed: the saved map only
-    monkeypatch.setattr(places, "relocalise_views", lambda *a, **k: places.PlaceResult(
+    b.set_votes(lambda *a, **k: places.PlaceResult(
         True, "ok", tuple(seq.odom[0]), votes=6, cluster=6, entries=[], all_votes=[]))
     b.begin_look(tuple(seq.odom[0]))
     feed(b, seq, 0, 200)
@@ -732,8 +717,7 @@ def test_saved_images_follow_the_loop_corrections(tmp_path, seq):
     n = len(c.fe.times())
     corr = np.zeros((n, 3))
     corr[:, 1] = np.arange(n) * 0.01          # a correction growing along the path (as a loop bends it)
-    c.fe.corrections = lambda: corr
-    m = c.as_map((0.0, 0.0, 0.0))
+    m = c.as_map((0.0, 0.0, 0.0), corrections=corr)  # the front end's corrections replaced
     for k in range(len(c.db)):
         d = np.asarray(m.places.poses[k]) - np.asarray(c.db.poses[k]) - [0, 0.01 * c.kf_frames[k], 0]
         d[2] = wrap(d[2])
@@ -759,8 +743,7 @@ def test_not_relocalised_is_saved_apart(tmp_path, seq, monkeypatch):
     a.save()
     b = SlamShadow(cfg, "flat", "run2", log=lambda m: None)
     b.begin_look((0.0, 0.0, 0.0))
-    monkeypatch.setattr(places, "relocalise_views",
-                        lambda *a, **k: places.PlaceResult(False, "1 agreeing views < 4", votes=1, cluster=1))
+    b.set_votes(lambda *a, **k: places.PlaceResult(False, "1 agreeing views < 4", votes=1, cluster=1))
     b.end_look()
     assert b.needs_reloc() and b.status.startswith("not relocalised")
     feed(b, seq, 0, 100)
@@ -1039,7 +1022,7 @@ def test_reference_has_every_located_chunk_and_inspection_files(tmp_path, seq, m
     gray = np.full((36, 64), 128, np.uint8)
     for k in range(3):
         sh.step(200.0 + k, (0.0, 0.0, math.radians(40 * k)), seq.scan(0), seq.cam_h[0], 0.0, gray, True)
-    monkeypatch.setattr(places, "relocalise_views", lambda *a, **k: places.PlaceResult(
+    sh.set_votes(lambda *a, **k: places.PlaceResult(
         True, "ok", T1, votes=1, cluster=1, entries=[0], all_votes=[(0.5, 0.0, math.pi / 2, 40.0, 0, 1)]))
     assert sh.end_look().accepted and np.allclose(sh.chunk.T, T1)
     look = out / "slam" / "look_1"

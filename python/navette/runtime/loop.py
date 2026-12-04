@@ -8,6 +8,7 @@ from navette._core._rt import (ATT_COLS, FRONTIER_GAIN_K, GIVE_UP_BANS, LIVE_COL
                                default_up_filter, finite_odometry, free_space, keep_live_map, keep_map,
                                nav_behaviour, navigator_params, new_navigator, pitch_down_deg, roll_deg,
                                run_modes, step_row, target_row, usable_camera_pose, write_meta)
+from navette._core._rt import _gray  # noqa: F401  (BGR -> grey as cv2.cvtColor: the SLAM's picture)
 from navette._core._rt import run as _run
 from navette.runtime import controller as ctl  # noqa: F401
 from navette.runtime.glance import Glance  # noqa: F401
@@ -38,15 +39,6 @@ def run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter=default_
     run (the base stopped) and is raised here."""
     _run(robot, cfg, out_dir, stop_event, make_navigator, make_up_filter, behaviour, forward_v, dry_run, web_app,
          on_controller, log, session, on_joystick, keyframes, slam)
-
-
-def _gray(image):
-    """Grayscale of a BGR frame image for the place features, or None."""
-    if image is None:
-        return None
-    import cv2
-
-    return cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
 
 
 def _preview_or_none(log):

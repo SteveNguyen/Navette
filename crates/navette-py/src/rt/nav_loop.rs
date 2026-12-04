@@ -27,7 +27,7 @@ use super::helpers::PyKeyframeSelector;
 use super::interfaces::{mat4, odometry_from_py};
 use super::wrappers::{
     json_from_py, make_filter_from_py, nav_from_py, nav_out_from_py, nav_py_object, Ctx, ObjNav, PyBase,
-    PyCamera, PyHead, PyHooks, PyImu, PySlam,
+    PyCamera, PyHead, PyHooks, PyImu,
 };
 use super::{locked, py_clock, py_log, ErrSlot};
 
@@ -418,12 +418,13 @@ pub struct PyGoto {
 }
 
 impl PyGoto {
-    fn slam(&self, py: Python<'_>) -> PySlam {
+    /// The goto's SLAM: the bound SlamShadow's own, or a wrapper of the Python object.
+    fn slam(&self, py: Python<'_>) -> Box<dyn Slam> {
         let ctx = Ctx {
             errs: self.errs.clone(),
             ..Default::default()
         };
-        PySlam::new(self.slam.bind(py), self.log.bind(py), ctx)
+        crate::slamrt::shadow::slam_of(self.slam.bind(py), self.log.bind(py), ctx)
     }
     fn held_value(&self, py: Python<'_>) -> PyResult<Option<Pose3>> {
         let h = self.held.bind(py);
@@ -504,7 +505,9 @@ impl PyGoto {
     fn map_from_nav<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyArray1<f64>>>> {
         let held = self.held_value(py)?;
         let s = self.slam(py);
-        let r = self.inner.map_from_nav(&s, held);
+        let inner = &self.inner;
+        // without the GIL: a bound shadow's locks are taken (its worker may be calling Python)
+        let r = py.detach(move || inner.map_from_nav(s.as_ref(), held));
         self.raise()?;
         Ok(r.map(|t| PyArray1::from_slice(py, &t)))
     }
@@ -522,9 +525,16 @@ impl PyGoto {
         let held = self.held_value(py)?;
         let s = self.slam(py);
         let mut n = nav_from_py(nav, self.errs.clone());
-        let r = self
-            .inner
-            .update(n.as_mut(), &s, relocalising, pose.map(|p| [p.0, p.1, p.2]), held);
+        let inner = &mut self.inner;
+        let r = py.detach(move || {
+            inner.update(
+                n.as_mut(),
+                s.as_ref(),
+                relocalising,
+                pose.map(|p| [p.0, p.1, p.2]),
+                held,
+            )
+        });
         self.raise()?;
         Ok(r)
     }
@@ -554,7 +564,8 @@ impl PyGoto {
         let held = self.held_value(py)?;
         let s = self.slam(py);
         let n = nav_from_py(nav, self.errs.clone());
-        let r = self.inner.path_map(n.as_ref(), &s, held, max_points);
+        let inner = &self.inner;
+        let r = py.detach(move || inner.path_map(n.as_ref(), s.as_ref(), held, max_points));
         self.raise()?;
         Ok(r)
     }
@@ -573,6 +584,22 @@ fn arr3(o: &Bound<'_, PyAny>) -> PyResult<[f64; 3]> {
         return Err(PyValueError::new_err("expected 3 values"));
     }
     Ok([v[0], v[1], v[2]])
+}
+
+/// Grayscale (h, w) uint8 of a BGR frame image (cv2.cvtColor's COLOR_BGR2GRAY, the loop's own for the SLAM
+/// shadow), or None.
+#[pyfunction]
+#[pyo3(name = "_gray")]
+fn gray<'py>(py: Python<'py>, image: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let Some(img) = super::interfaces::image_from_py(image)? else {
+        return Ok(None);
+    };
+    let g = navette_runtime::stuck_check::bgr_to_gray(&img);
+    Ok(Some(
+        numpy::PyArray1::from_vec(py, g)
+            .reshape([img.height, img.width])?
+            .into_any(),
+    ))
 }
 
 /// (camera height m, camera heading rad in the base frame) from the camera pose in the base frame.
@@ -1004,10 +1031,14 @@ fn run(
         Some(k) if !k.is_none() => Some(k.cast::<PyKeyframeSelector>()?.borrow().inner.clone()),
         _ => None,
     };
+    // the bound SlamShadow: its Rust shadow (the loop hands it the grey picture, [slam] live is the Rust Live);
+    // any other object: wrapped (PySlam)
     let slam_shared = match slam {
-        Some(s) if !s.is_none() => Some(Arc::new(Mutex::new(
-            Box::new(PySlam::new(s, &log_obj, ctx.clone())) as Box<dyn Slam>,
-        ))),
+        Some(s) if !s.is_none() => Some(Arc::new(Mutex::new(crate::slamrt::shadow::slam_of(
+            s,
+            &log_obj,
+            ctx.clone(),
+        )))),
         _ => None,
     };
     // the preview picture, drawn by Python's preview module (OpenCV) when the frame has a picture
@@ -1128,6 +1159,7 @@ fn make_up_filter_fn(py: Python<'_>, f: &Bound<'_, PyAny>, errs: ErrSlot) -> PyR
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = m.py();
     m.add_class::<PyLoopNavOut>()?;
+    m.add_function(wrap_pyfunction!(gray, m)?)?;
     m.add_class::<PyStatus>()?;
     m.add_class::<PyJoystick>()?;
     m.add_class::<PyBaseMotion>()?;
