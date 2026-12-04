@@ -33,7 +33,7 @@ use navette_core::scan::Scan;
 use crate::config::Slam as SlamCfg;
 use crate::interfaces::ImuSample;
 use crate::nav_loop::{Nav, NavOut};
-use crate::numpy::py_mod;
+use crate::numpy::{cos_sin, py_mod};
 
 /// A pose (x, y, theta) as slam/metrics.py's arrays (..., 3).
 pub type Pose3 = [f64; 3];
@@ -45,7 +45,7 @@ pub fn wrap(a: f64) -> f64 {
 
 /// a o b: b expressed in a's frame, put in a's parent frame (slam/metrics.py `compose`).
 pub fn compose(a: Pose3, b: Pose3) -> Pose3 {
-    let (c, s) = (a[2].cos(), a[2].sin());
+    let (c, s) = cos_sin(a[2]);
     [
         a[0] + c * b[0] - s * b[1],
         a[1] + s * b[0] + c * b[1],
@@ -55,7 +55,7 @@ pub fn compose(a: Pose3, b: Pose3) -> Pose3 {
 
 /// slam/metrics.py `inverse`.
 pub fn inverse(a: Pose3) -> Pose3 {
-    let (c, s) = (a[2].cos(), a[2].sin());
+    let (c, s) = cos_sin(a[2]);
     [-c * a[0] - s * a[1], s * a[0] - c * a[1], wrap(-a[2])]
 }
 

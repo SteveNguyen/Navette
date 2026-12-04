@@ -14,7 +14,7 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 # XFeat (slam::xfeat): onnxruntime loaded at run time (libonnxruntime, as the microduck's daemon)
 ort = { version = "=2.0.0-rc.11", default-features = false, features = ["load-dynamic", "ndarray"], optional = true }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }  # float_roundtrip: maps' JSON meta reads back exact
 toml = { version = "0.8", features = ["preserve_order"] }
 
 [features]

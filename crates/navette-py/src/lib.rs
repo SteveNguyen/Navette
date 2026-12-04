@@ -23,9 +23,11 @@ mod pose_graph;
 mod rt;
 mod scan;
 mod scan_matcher;
+mod slam_scan;
 mod slamrt;
 mod state_estimation;
 mod velocity_smoother;
+mod vision;
 
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -48,5 +50,13 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let slm = PyModule::new(m.py(), "_slam")?;
     slamrt::register(&slm)?;
     m.add_submodule(&slm)?;
+    // hidden: the floor-scan SLAM port's equivalence-test bindings (tests/equivalence/test_scan_slam.py)
+    let ssm = PyModule::new(m.py(), "_slam_scan")?;
+    slam_scan::register(&ssm)?;
+    m.add_submodule(&ssm)?;
+    // navette-vision, hidden: for the equivalence tests against cv2 (tests/equivalence/test_vision_a.py)
+    let vim = PyModule::new(m.py(), "_vision")?;
+    vision::register(&vim)?;
+    m.add_submodule(&vim)?;
     Ok(())
 }
