@@ -23,6 +23,7 @@ mod pose_graph;
 mod rt;
 mod scan;
 mod scan_matcher;
+mod slam_image;
 mod slamrt;
 mod state_estimation;
 mod velocity_smoother;
@@ -49,6 +50,10 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let slm = PyModule::new(m.py(), "_slam")?;
     slamrt::register(&slm)?;
     m.add_submodule(&slm)?;
+    // hidden: the image relocalisation's port, for its equivalence tests (tests/equivalence/test_image_reloc.py)
+    let sim = PyModule::new(m.py(), "_slam_image")?;
+    slam_image::register(&sim)?;
+    m.add_submodule(&sim)?;
     // hidden: navette-vision's geometry estimators, for the equivalence tests against cv2
     let vbm = PyModule::new(m.py(), "_vision_b")?;
     vision_b::register(&vbm)?;
