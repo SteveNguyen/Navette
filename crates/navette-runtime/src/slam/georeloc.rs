@@ -754,16 +754,9 @@ fn project(centre: &[f64; 3], h: f64, x: &[[f64; 3]]) -> (Vec<[f64; 2]>, Vec<f64
         .unzip()
 }
 
-/// The landmarks (lms) of the images with XFeat features and an attitude (only: of these indices, the others'
-/// kept as they are; None: all): each keypoint's 3D point, triangulated with the lm_partners nearest such
-/// images; see georeloc.py. Returns the number of landmarks built.
-pub fn build_landmarks(
-    db: &mut dyn GeoSource,
-    camera: &FloorCamera,
-    p: &GeoParams,
-    image_width: usize,
-    only: Option<&[usize]>,
-) -> usize {
+/// The images build_landmarks uses (XFeat features and an attitude), and of those the ones it builds (only:
+/// these indices; None: all).
+fn landmark_images(db: &dyn GeoSource, only: Option<&[usize]>) -> (Vec<usize>, BTreeSet<usize>) {
     let use_: Vec<usize> = (0..db.len())
         .filter(|&i| db.xf(i).is_some() && db.att(i).is_some())
         .collect();
@@ -774,22 +767,24 @@ pub fn build_landmarks(
             use_.iter().copied().filter(|i| o.contains(i)).collect()
         }
     };
-    let f_px = camera.k[0][0] * image_width as f64 / camera.calib_width as f64;
+    (use_, todo)
+}
+
+/// The image pairs (i, j), i < j, build_landmarks matches: each image to build with its lm_partners nearest
+/// usable images (baseline lm_min_b-lm_max_b, turned < lm_max_dh), each pair once (additive: what the Python
+/// test counted by patching mutual_matches).
+pub fn landmark_pairs(db: &dyn GeoSource, p: &GeoParams, only: Option<&[usize]>) -> Vec<(usize, usize)> {
+    let (use_, todo) = landmark_images(db, only);
     let poses: Vec<Pose3> = use_.iter().map(|&i| db.pose(i)).collect();
-    let mut lev: HashMap<usize, Vec<[f64; 2]>> = HashMap::new();
-    let mut ctr: HashMap<usize, [f64; 3]> = HashMap::new();
-    for &i in &use_ {
-        let att = db.att(i).expect("use");
-        lev.insert(
-            i,
-            level_points_att(&db.xf(i).expect("use").kps, camera, image_width, &att),
-        );
-        ctr.insert(i, camera_centre(&db.pose(i), &att));
-    }
-    let mut tri: HashMap<usize, Vec<Vec<[f64; 3]>>> = todo
-        .iter()
-        .map(|&i| (i, vec![Vec::new(); db.xf(i).expect("use").len()]))
-        .collect();
+    pairs_of(&use_, &todo, &poses, p).into_iter().collect()
+}
+
+fn pairs_of(
+    use_: &[usize],
+    todo: &BTreeSet<usize>,
+    poses: &[Pose3],
+    p: &GeoParams,
+) -> BTreeSet<(usize, usize)> {
     let mut pairs: BTreeSet<(usize, usize)> = BTreeSet::new(); // (i, j), i < j
     for (a, &i) in use_.iter().enumerate() {
         if !todo.contains(&i) {
@@ -812,6 +807,37 @@ pub fn build_landmarks(
             pairs.insert((i.min(j), i.max(j)));
         }
     }
+    pairs
+}
+
+/// The landmarks (lms) of the images with XFeat features and an attitude (only: of these indices, the others'
+/// kept as they are; None: all): each keypoint's 3D point, triangulated with the lm_partners nearest such
+/// images; see georeloc.py. Returns the number of landmarks built.
+pub fn build_landmarks(
+    db: &mut dyn GeoSource,
+    camera: &FloorCamera,
+    p: &GeoParams,
+    image_width: usize,
+    only: Option<&[usize]>,
+) -> usize {
+    let (use_, todo) = landmark_images(db, only);
+    let f_px = camera.k[0][0] * image_width as f64 / camera.calib_width as f64;
+    let poses: Vec<Pose3> = use_.iter().map(|&i| db.pose(i)).collect();
+    let mut lev: HashMap<usize, Vec<[f64; 2]>> = HashMap::new();
+    let mut ctr: HashMap<usize, [f64; 3]> = HashMap::new();
+    for &i in &use_ {
+        let att = db.att(i).expect("use");
+        lev.insert(
+            i,
+            level_points_att(&db.xf(i).expect("use").kps, camera, image_width, &att),
+        );
+        ctr.insert(i, camera_centre(&db.pose(i), &att));
+    }
+    let mut tri: HashMap<usize, Vec<Vec<[f64; 3]>>> = todo
+        .iter()
+        .map(|&i| (i, vec![Vec::new(); db.xf(i).expect("use").len()]))
+        .collect();
+    let pairs = pairs_of(&use_, &todo, &poses, p);
     for &(i, j) in &pairs {
         let (xi, xj) = (db.xf(i).expect("use"), db.xf(j).expect("use"));
         let (i1, i2) = mutual_matches(&xi.descs, &xj.descs, p.min_cos);

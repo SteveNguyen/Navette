@@ -9,6 +9,7 @@
 //! `loop.Goto` uses.
 
 pub mod data;
+pub mod extract;
 pub mod frontend;
 pub mod georeloc;
 pub mod live;

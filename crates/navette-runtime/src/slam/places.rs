@@ -354,6 +354,12 @@ impl PlaceDB {
         self.poses.is_empty()
     }
 
+    /// Drop the TF-IDF index (rebuilt at the next query): after the entries' descriptors or histograms were
+    /// changed in place (the Python bindings write through to `hists` / `descs`).
+    pub fn invalidate_index(&mut self) {
+        self.index = OnceLock::new();
+    }
+
     /// Every entry has its XFeat features (a map saved before them has none).
     pub fn has_xfeat(&self) -> bool {
         !self.is_empty() && self.xfs.iter().all(Option::is_some)
