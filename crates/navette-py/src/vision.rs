@@ -99,7 +99,7 @@ fn fast<'py>(
 /// float32, descriptors (n, 32) uint8, details (n, 4) float32: response, angle, octave, size).
 #[pyfunction]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-#[pyo3(signature = (img, n_features=500, scale_factor=1.2, n_levels=8, fast_threshold=20, edge_threshold=31, patch_size=31, first_level=0))]
+#[pyo3(signature = (img, n_features=500, scale_factor=1.2, n_levels=8, fast_threshold=20, edge_threshold=31, patch_size=31, first_level=0, stl="native"))]
 fn orb_detect<'py>(
     py: Python<'py>,
     img: PyReadonlyArrayDyn<'py, u8>,
@@ -110,6 +110,7 @@ fn orb_detect<'py>(
     edge_threshold: i32,
     patch_size: i32,
     first_level: i32,
+    stl: &str,
 ) -> PyResult<(
     Bound<'py, PyArray2<f32>>,
     Bound<'py, PyArray2<u8>>,
@@ -126,7 +127,13 @@ fn orb_detect<'py>(
         patch_size,
         fast_threshold,
     };
-    let kps = orb::detect_and_compute_full(&g, &p);
+    let stl = match stl {
+        "native" => orb::stl::Stl::native(),
+        "libcxx" => orb::stl::Stl::LibCxx,
+        "libstdcxx" => orb::stl::Stl::LibStdCxx,
+        _ => return Err(PyValueError::new_err("stl: native, libcxx or libstdcxx")),
+    };
+    let kps = orb::detect_and_compute_with(&g, &p, stl);
     let n = kps.len();
     let pts: Vec<f32> = kps.iter().flat_map(|k| [k.x, k.y]).collect();
     let desc: Vec<u8> = kps.iter().flat_map(|k| k.desc).collect();

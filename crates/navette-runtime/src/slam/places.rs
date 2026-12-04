@@ -8,7 +8,6 @@
 //! and rounded: a few float32 ulps from numpy's (DIFFERENCES.md, "Image relocalisation").
 
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
@@ -16,8 +15,10 @@ use navette_vision::image::Gray;
 use navette_vision::matcher::{bf_match, knn_match2};
 use navette_vision::orb::{detect_and_compute, OrbParams};
 
-use crate::numpy::{argsort_quick, median, pairwise_sum, py_hypot, Generator};
+use crate::numpy::{argsort_quick, cos_sin, median, pairwise_sum, py_hypot, Generator};
 use crate::rays::{undistort_points, DEFAULT_CRITERIA};
+use crate::slam::mapstore::{MapPlaces, PlaceEdit};
+use crate::slam::npz::{load_npz, save_npz, NpyArray, NpyData};
 use crate::slam::{wrap, Pose3};
 
 pub use navette_vision::orb::{Desc, Kp};
@@ -209,8 +210,11 @@ impl Vocabulary {
 
     /// np.load(path)["words"].
     pub fn load(path: impl AsRef<Path>) -> Result<Self, String> {
-        let a = npy::read_npz_array(path.as_ref(), "words")?;
-        let (shape, data) = a.to_u8()?;
+        let mut arrays = load_npz(path.as_ref())?;
+        let a = arrays
+            .remove("words")
+            .ok_or_else(|| format!("{}: no array words", path.as_ref().display()))?;
+        let (shape, data) = (a.shape.clone(), npy_u8(&a)?);
         if shape.len() != 2 || shape[1] != DESC_BYTES {
             return Err(format!(
                 "{}: words of shape {shape:?}, not (k, 32)",
@@ -227,8 +231,8 @@ impl Vocabulary {
     /// np.savez_compressed(path, words=words).
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), String> {
         let data: Vec<u8> = self.words.iter().flatten().copied().collect();
-        let a = NdArray::new(vec![self.k, DESC_BYTES], ArrayData::U8(data));
-        npy::write_npz(path.as_ref(), &[("words", &a)], true)
+        let a = NpyArray::new(vec![self.k, DESC_BYTES], NpyData::U8(data));
+        save_npz(path.as_ref(), [("words", &a)], true)
     }
 
     /// Word counts (k,) float32 of the descriptors (nearest word by Hamming distance).
@@ -378,7 +382,7 @@ impl PlaceDB {
     /// Append another database's entries, their poses and landmarks moved by T (map <- its frame); histograms
     /// reused.
     pub fn extend(&mut self, other: &PlaceDB, t: Pose3) {
-        let (c, s) = (t[2].cos(), t[2].sin());
+        let (c, s) = cos_sin(t[2]); // math.cos, math.sin: kept apart (numpy::cos_sin)
         for i in 0..other.len() {
             let [x, y, h] = other.poses[i];
             let lm = other.lms[i].as_ref().map(|lm| {
@@ -494,76 +498,76 @@ impl PlaceDB {
     /// place_counts (n,) i64, place_kps (sum, 2) f32, place_descs (sum, 32) u8, place_tags (n,) f64; with XFeat
     /// features place_xcounts (n,) i64 (-1: none), place_xkps f32, place_xdescs i8, with landmarks place_xlms
     /// (one row per XFeat keypoint, NaN: none) f32; with attitudes place_atts (n, 6) f64 (NaN rows: unknown).
-    pub fn arrays(&self) -> BTreeMap<String, NdArray> {
+    pub fn arrays(&self) -> Vec<(String, NpyArray)> {
         let n = self.len();
-        let mut out = BTreeMap::new();
-        out.insert(
+        let mut out = Vec::new();
+        out.push((
             "place_poses".into(),
-            NdArray::new(
+            NpyArray::new(
                 vec![n, 3],
-                ArrayData::F64(self.poses.iter().flatten().copied().collect()),
+                NpyData::F64(self.poses.iter().flatten().copied().collect()),
             ),
-        );
-        out.insert(
+        ));
+        out.push((
             "place_counts".into(),
-            NdArray::new(
+            NpyArray::new(
                 vec![n],
-                ArrayData::I64(self.kps.iter().map(|k| k.len() as i64).collect()),
+                NpyData::I64(self.kps.iter().map(|k| k.len() as i64).collect()),
             ),
-        );
+        ));
         let nk: usize = self.kps.iter().map(Vec::len).sum();
-        out.insert(
+        out.push((
             "place_kps".into(),
-            NdArray::new(
+            NpyArray::new(
                 vec![nk, 2],
-                ArrayData::F32(self.kps.iter().flatten().flatten().copied().collect()),
+                NpyData::F32(self.kps.iter().flatten().flatten().copied().collect()),
             ),
-        );
-        out.insert(
+        ));
+        out.push((
             "place_descs".into(),
-            NdArray::new(
+            NpyArray::new(
                 vec![nk, DESC_BYTES],
-                ArrayData::U8(self.descs.iter().flatten().flatten().copied().collect()),
+                NpyData::U8(self.descs.iter().flatten().flatten().copied().collect()),
             ),
-        );
-        out.insert(
+        ));
+        out.push((
             "place_tags".into(),
-            NdArray::new(vec![n], ArrayData::F64(self.tags.clone())),
-        );
+            NpyArray::new(vec![n], NpyData::F64(self.tags.clone())),
+        ));
         if self.xfs.iter().any(Option::is_some) {
             let xs: Vec<&XFeatures> = self.xfs.iter().flatten().collect();
             let nx: usize = xs.iter().map(|x| x.len()).sum();
-            out.insert(
+            out.push((
                 "place_xcounts".into(),
-                NdArray::new(
+                NpyArray::new(
                     vec![n],
-                    ArrayData::I64(
+                    NpyData::I64(
                         self.xfs
                             .iter()
                             .map(|x| x.as_ref().map_or(-1, |x| x.len() as i64))
                             .collect(),
                     ),
                 ),
-            );
-            out.insert(
+            ));
+            out.push((
                 "place_xkps".into(),
-                NdArray::new(
+                NpyArray::new(
                     vec![nx, 2],
-                    ArrayData::F32(xs.iter().flat_map(|x| x.kps.iter().flatten()).copied().collect()),
+                    NpyData::F32(xs.iter().flat_map(|x| x.kps.iter().flatten()).copied().collect()),
                 ),
-            );
-            out.insert(
+            ));
+            out.push((
                 "place_xdescs".into(),
-                NdArray::new(
+                NpyArray::new(
                     vec![nx, XDESC_DIM],
-                    ArrayData::I8(
+                    NpyData::I8(
                         xs.iter()
                             .flat_map(|x| x.descs.iter().flatten())
                             .copied()
                             .collect(),
                     ),
                 ),
-            );
+            ));
             if self.has_landmarks() {
                 let mut lms = Vec::with_capacity(3 * nx);
                 for (x, lm) in self.xfs.iter().zip(&self.lms) {
@@ -573,58 +577,55 @@ impl PlaceDB {
                         None => lms.extend(std::iter::repeat_n(f32::NAN, 3 * x.len())),
                     }
                 }
-                out.insert(
-                    "place_xlms".into(),
-                    NdArray::new(vec![nx, 3], ArrayData::F32(lms)),
-                );
+                out.push(("place_xlms".into(), NpyArray::new(vec![nx, 3], NpyData::F32(lms))));
             }
         }
         if self.atts.iter().any(Option::is_some) {
-            out.insert(
+            out.push((
                 "place_atts".into(),
-                NdArray::new(
+                NpyArray::new(
                     vec![n, 6],
-                    ArrayData::F64(
+                    NpyData::F64(
                         self.atts
                             .iter()
                             .flat_map(|a| a.unwrap_or([f64::NAN; 6]))
                             .collect(),
                     ),
                 ),
-            );
+            ));
         }
         out
     }
 
     /// The database of a map's arrays (`arrays`' names; any numeric dtype; histograms recomputed with vocab).
-    pub fn from_arrays(vocab: Arc<Vocabulary>, a: &BTreeMap<String, NdArray>) -> Result<Self, String> {
+    pub fn from_arrays(vocab: Arc<Vocabulary>, a: &BTreeMap<String, NpyArray>) -> Result<Self, String> {
         let get = |k: &str| a.get(k).ok_or_else(|| format!("map arrays: no {k}"));
-        let poses = get("place_poses")?.to_f64()?;
+        let poses = npy_f64(get("place_poses")?)?;
         let n_img = poses.len() / 3;
-        let counts = get("place_counts")?.to_i64()?;
-        let kps = get("place_kps")?.to_f32()?;
-        let (_, descs) = get("place_descs")?.to_u8()?;
+        let counts = npy_i64(get("place_counts")?)?;
+        let kps = npy_f32(get("place_kps")?)?;
+        let descs = npy_u8(get("place_descs")?)?;
         let tags = match a.get("place_tags") {
-            Some(t) => t.to_f64()?,
+            Some(t) => npy_f64(t)?,
             None => vec![f64::NAN; n_img],
         };
         let has_x = a.contains_key("place_xcounts");
         let xcounts = if has_x {
-            get("place_xcounts")?.to_i64()?
+            npy_i64(get("place_xcounts")?)?
         } else {
             vec![-1; n_img]
         };
         let (xkps, xdescs) = if has_x {
-            (get("place_xkps")?.to_f32()?, get("place_xdescs")?.to_i8()?)
+            (npy_f32(get("place_xkps")?)?, npy_i8(get("place_xdescs")?)?)
         } else {
             (Vec::new(), Vec::new())
         };
         let xlms = match a.get("place_xlms") {
-            Some(x) => Some(x.to_f32()?),
+            Some(x) => Some(npy_f32(x)?),
             None => None,
         };
         let atts = match a.get("place_atts") {
-            Some(x) => x.to_f64()?,
+            Some(x) => npy_f64(x)?,
             None => vec![f64::NAN; 6 * n_img],
         };
         let mut db = Self::new(vocab);
@@ -687,6 +688,45 @@ pub trait VoteSource {
     fn pose(&self, e: usize) -> Pose3;
     /// The entry's ORB keypoints and descriptors (floor_relpose).
     fn orb(&self, e: usize) -> (&[Kp], &[Desc]);
+}
+
+/// A saved map's place database (slam::mapstore): `arrays` in places.py's order, so the file is numpy's.
+impl MapPlaces for PlaceDB {
+    fn len(&self) -> usize {
+        PlaceDB::len(self)
+    }
+
+    fn arrays(&self) -> Vec<(String, NpyArray)> {
+        PlaceDB::arrays(self)
+    }
+
+    fn vocab_k(&self) -> i64 {
+        self.vocab.k as i64
+    }
+}
+
+/// slam_shadow's edits of a map's database (merge, MapCheck.consistent_part).
+impl PlaceEdit for PlaceDB {
+    fn empty_like(&self) -> Self {
+        PlaceDB::new(self.vocab.clone())
+    }
+
+    fn extend_from(&mut self, other: &Self) {
+        self.extend(other, [0.0; 3]);
+    }
+
+    fn push_entry(&mut self, src: &Self, j: usize) {
+        self.add(Entry {
+            pose: src.poses[j],
+            kp: src.kps[j].clone(),
+            desc: src.descs[j].clone(),
+            tag: src.tags[j],
+            hist: Some(src.hists[j].clone()),
+            xf: src.xfs[j].clone(),
+            att: src.atts[j],
+            lm: src.lms[j].clone(),
+        });
+    }
 }
 
 impl VoteSource for PlaceDB {
@@ -998,210 +1038,37 @@ pub(crate) fn fmt_g(x: f64) -> String {
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
-// --- the map file's place arrays: a simple n-d array until the map store's npz type is merged
+// --- the map file's place arrays (slam::npz's arrays, any numeric dtype read as numpy's astype would)
 
-/// The data of an n-d array (the numpy dtypes of the place arrays).
-#[derive(Clone, Debug, PartialEq)]
-pub enum ArrayData {
-    F64(Vec<f64>),
-    F32(Vec<f32>),
-    I64(Vec<i64>),
-    U8(Vec<u8>),
-    I8(Vec<i8>),
+fn npy_f64(a: &NpyArray) -> Result<Vec<f64>, String> {
+    a.to_f64()
+        .ok_or_else(|| format!("expected numbers, got {}", a.data.descr()))
 }
 
-/// A row-major n-d array.
-#[derive(Clone, Debug, PartialEq)]
-pub struct NdArray {
-    pub shape: Vec<usize>,
-    pub data: ArrayData,
-}
-
-macro_rules! convert {
-    ($name:ident, $t:ty) => {
-        /// The values converted to this type (numpy's astype).
-        pub fn $name(&self) -> Result<Vec<$t>, String> {
-            Ok(match &self.data {
-                ArrayData::F64(v) => v.iter().map(|&x| x as $t).collect(),
-                ArrayData::F32(v) => v.iter().map(|&x| x as $t).collect(),
-                ArrayData::I64(v) => v.iter().map(|&x| x as $t).collect(),
-                ArrayData::U8(v) => v.iter().map(|&x| x as $t).collect(),
-                ArrayData::I8(v) => v.iter().map(|&x| x as $t).collect(),
-            })
-        }
-    };
-}
-
-impl NdArray {
-    pub fn new(shape: Vec<usize>, data: ArrayData) -> Self {
-        Self { shape, data }
-    }
-
-    pub fn len(&self) -> usize {
-        match &self.data {
-            ArrayData::F64(v) => v.len(),
-            ArrayData::F32(v) => v.len(),
-            ArrayData::I64(v) => v.len(),
-            ArrayData::U8(v) => v.len(),
-            ArrayData::I8(v) => v.len(),
-        }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    convert!(to_f64, f64);
-    convert!(to_f32, f32);
-    convert!(to_i64, i64);
-    convert!(to_i8, i8);
-
-    /// (shape, bytes) of a uint8 array.
-    pub fn to_u8(&self) -> Result<(Vec<usize>, Vec<u8>), String> {
-        match &self.data {
-            ArrayData::U8(v) => Ok((self.shape.clone(), v.clone())),
-            _ => Err("expected a uint8 array".into()),
-        }
+fn npy_f32(a: &NpyArray) -> Result<Vec<f32>, String> {
+    match &a.data {
+        NpyData::F32(v) => Ok(v.clone()),
+        _ => Ok(npy_f64(a)?.into_iter().map(|x| x as f32).collect()),
     }
 }
 
-/// The .npy / .npz reading and writing of the vocabulary file (np.load / np.savez_compressed).
-pub mod npy {
-    use super::*;
-
-    fn descr(a: &ArrayData) -> &'static str {
-        match a {
-            ArrayData::F64(_) => "<f8",
-            ArrayData::F32(_) => "<f4",
-            ArrayData::I64(_) => "<i8",
-            ArrayData::U8(_) => "|u1",
-            ArrayData::I8(_) => "|i1",
-        }
+fn npy_i64(a: &NpyArray) -> Result<Vec<i64>, String> {
+    match a.to_i64() {
+        Some(v) => Ok(v),
+        None => Ok(npy_f64(a)?.into_iter().map(|x| x as i64).collect()),
     }
+}
 
-    /// The .npy bytes of an array (format 1.0, header padded to 64 bytes as numpy).
-    pub fn to_npy(a: &NdArray) -> Vec<u8> {
-        let shape = match a.shape.len() {
-            1 => format!("({},)", a.shape[0]),
-            _ => format!(
-                "({})",
-                a.shape
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        };
-        let mut header = format!(
-            "{{'descr': '{}', 'fortran_order': False, 'shape': {}, }}",
-            descr(&a.data),
-            shape
-        );
-        let total = 10 + header.len() + 1;
-        header.push_str(&" ".repeat((64 - total % 64) % 64));
-        header.push('\n');
-        let mut out = b"\x93NUMPY\x01\x00".to_vec();
-        out.extend((header.len() as u16).to_le_bytes());
-        out.extend(header.as_bytes());
-        match &a.data {
-            ArrayData::F64(v) => v.iter().for_each(|x| out.extend(x.to_le_bytes())),
-            ArrayData::F32(v) => v.iter().for_each(|x| out.extend(x.to_le_bytes())),
-            ArrayData::I64(v) => v.iter().for_each(|x| out.extend(x.to_le_bytes())),
-            ArrayData::U8(v) => out.extend(v),
-            ArrayData::I8(v) => out.extend(v.iter().map(|&x| x as u8)),
-        }
-        out
+fn npy_i8(a: &NpyArray) -> Result<Vec<i8>, String> {
+    match &a.data {
+        NpyData::I8(v) => Ok(v.clone()),
+        _ => Ok(npy_i64(a)?.into_iter().map(|x| x as i8).collect()),
     }
+}
 
-    /// An array of .npy bytes (format 1.0 / 2.0, little-endian, C order).
-    pub fn from_npy(b: &[u8]) -> Result<NdArray, String> {
-        if b.len() < 10 || &b[..6] != b"\x93NUMPY" {
-            return Err("not a .npy array".into());
-        }
-        let (hlen, start) = if b[6] == 1 {
-            (u16::from_le_bytes([b[8], b[9]]) as usize, 10)
-        } else {
-            (u32::from_le_bytes([b[8], b[9], b[10], b[11]]) as usize, 12)
-        };
-        let header = std::str::from_utf8(&b[start..start + hlen]).map_err(|e| e.to_string())?;
-        let field = |name: &str| -> Result<&str, String> {
-            let i = header
-                .find(&format!("'{name}'"))
-                .ok_or_else(|| format!(".npy header without {name}"))?;
-            Ok(header[i + name.len() + 2..].trim_start_matches([':', ' ']))
-        };
-        let d = field("descr")?;
-        let d = &d[1..d[1..].find('\'').ok_or("bad descr")? + 1];
-        if field("fortran_order")?.starts_with("True") {
-            return Err("fortran order arrays are not supported".into());
-        }
-        let s = field("shape")?;
-        let s = &s[1..s.find(')').ok_or("bad shape")?];
-        let shape: Vec<usize> = s
-            .split(',')
-            .map(str::trim)
-            .filter(|x| !x.is_empty())
-            .map(|x| x.parse::<usize>().map_err(|e| e.to_string()))
-            .collect::<Result<_, _>>()?;
-        let n: usize = shape.iter().product();
-        let raw = &b[start + hlen..];
-        let take = |w: usize| -> Result<&[u8], String> {
-            raw.get(..n * w).ok_or_else(|| "truncated .npy".to_string())
-        };
-        let data = match d {
-            "<f8" => ArrayData::F64(
-                take(8)?
-                    .chunks(8)
-                    .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
-                    .collect(),
-            ),
-            "<f4" => ArrayData::F32(
-                take(4)?
-                    .chunks(4)
-                    .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-                    .collect(),
-            ),
-            "<i8" => ArrayData::I64(
-                take(8)?
-                    .chunks(8)
-                    .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
-                    .collect(),
-            ),
-            "|u1" | "<u1" => ArrayData::U8(take(1)?.to_vec()),
-            "|i1" | "<i1" => ArrayData::I8(take(1)?.iter().map(|&x| x as i8).collect()),
-            other => return Err(format!("unsupported dtype {other}")),
-        };
-        Ok(NdArray::new(shape, data))
-    }
-
-    /// One array of an .npz file (stored or deflated).
-    pub fn read_npz_array(path: &Path, name: &str) -> Result<NdArray, String> {
-        let f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let mut z = zip::ZipArchive::new(f).map_err(|e| format!("{}: {e}", path.display()))?;
-        let mut entry = z
-            .by_name(&format!("{name}.npy"))
-            .map_err(|_| format!("{}: no array {name}", path.display()))?;
-        let mut b = Vec::new();
-        entry.read_to_end(&mut b).map_err(|e| e.to_string())?;
-        from_npy(&b)
-    }
-
-    /// np.savez / np.savez_compressed of named arrays.
-    pub fn write_npz(path: &Path, arrays: &[(&str, &NdArray)], compressed: bool) -> Result<(), String> {
-        let f = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let mut z = zip::ZipWriter::new(f);
-        let method = if compressed {
-            zip::CompressionMethod::Deflated
-        } else {
-            zip::CompressionMethod::Stored
-        };
-        let opts = zip::write::SimpleFileOptions::default().compression_method(method);
-        for (name, a) in arrays {
-            z.start_file(format!("{name}.npy"), opts)
-                .map_err(|e| e.to_string())?;
-            z.write_all(&to_npy(a)).map_err(|e| e.to_string())?;
-        }
-        z.finish().map_err(|e| e.to_string())?;
-        Ok(())
+fn npy_u8(a: &NpyArray) -> Result<Vec<u8>, String> {
+    match &a.data {
+        NpyData::U8(v) => Ok(v.clone()),
+        _ => Err(format!("expected uint8, got {}", a.data.descr())),
     }
 }

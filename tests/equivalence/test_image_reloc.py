@@ -231,7 +231,7 @@ def test_place_arrays_match_both_ways():
         for db in (py, rs):
             db.add((1.0, 2.0, 0.5), entries[k][1], entries[k][2], tag=10.0 + k, xf=xf, att=att, lm=lm)
     a, b = py.arrays(), rs.arrays()
-    assert sorted(a) == sorted(b)
+    assert list(a) == list(b)  # the same order: the map file (np.savez of them) is the same bytes
     for name in a:
         assert a[name].dtype == b[name].dtype and a[name].shape == b[name].shape, name
         np.testing.assert_array_equal(a[name], b[name], err_msg=name)

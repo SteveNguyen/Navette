@@ -137,7 +137,7 @@ fn cluster_votes_and_ambiguity() {
 #[test]
 fn place_db_arrays_round_trip() {
     let db = db();
-    let db2 = PlaceDB::from_arrays(vocab(), &db.arrays()).unwrap();
+    let db2 = PlaceDB::from_arrays(vocab(), &db.arrays().into_iter().collect()).unwrap();
     assert_eq!(db2.len(), db.len());
     assert_eq!(db2.poses, db.poses);
     assert_eq!(db2.descs, db.descs);

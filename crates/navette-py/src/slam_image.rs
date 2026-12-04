@@ -20,9 +20,9 @@ use pyo3::types::{PyDict, PyTuple};
 
 use navette_runtime::numpy as rnp;
 use navette_runtime::slam::georeloc::{self, GeoParams, GeoSource, Ray, Solver};
+use navette_runtime::slam::npz::{NpyArray, NpyData};
 use navette_runtime::slam::places::{
-    self, ArrayData, Desc, Entry, FloorCamera, NdArray, PlaceDB, PlaceParams, PlaceResult, Rel, View,
-    Vocabulary, XFeatures,
+    self, Desc, Entry, FloorCamera, PlaceDB, PlaceParams, PlaceResult, Rel, View, Vocabulary, XFeatures,
 };
 use navette_runtime::slam::xfeat;
 use navette_vision::image::Gray;
@@ -256,42 +256,48 @@ fn words_of(obj: &Bound<'_, PyAny>) -> PyResult<Arc<Vocabulary>> {
     Ok(Arc::new(Vocabulary::new(rows::<u8, 32>(obj, "uint8")?)))
 }
 
-fn nd_py<'py>(py: Python<'py>, a: &NdArray) -> PyResult<Bound<'py, PyAny>> {
+fn nd_py<'py>(py: Python<'py>, a: &NpyArray) -> PyResult<Bound<'py, PyAny>> {
     Ok(match &a.data {
-        ArrayData::F64(v) => to_py(py, &a.shape, v)?.into_any(),
-        ArrayData::F32(v) => to_py(py, &a.shape, v)?.into_any(),
-        ArrayData::I64(v) => to_py(py, &a.shape, v)?.into_any(),
-        ArrayData::U8(v) => to_py(py, &a.shape, v)?.into_any(),
-        ArrayData::I8(v) => to_py(py, &a.shape, v)?.into_any(),
+        NpyData::F64(v) => to_py(py, &a.shape, v)?.into_any(),
+        NpyData::F32(v) => to_py(py, &a.shape, v)?.into_any(),
+        NpyData::I64(v) => to_py(py, &a.shape, v)?.into_any(),
+        NpyData::U8(v) => to_py(py, &a.shape, v)?.into_any(),
+        NpyData::I8(v) => to_py(py, &a.shape, v)?.into_any(),
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "unsupported dtype {}",
+                other.descr()
+            )))
+        }
     })
 }
 
-fn nd_of(obj: &Bound<'_, PyAny>) -> PyResult<NdArray> {
+fn nd_of(obj: &Bound<'_, PyAny>) -> PyResult<NpyArray> {
     let dt: String = obj.getattr("dtype")?.getattr("name")?.extract()?;
     let (shape, data) = match dt.as_str() {
         "float64" => {
             let (s, v) = arr::<f64>(obj, "float64")?;
-            (s, ArrayData::F64(v))
+            (s, NpyData::F64(v))
         }
         "float32" => {
             let (s, v) = arr::<f32>(obj, "float32")?;
-            (s, ArrayData::F32(v))
+            (s, NpyData::F32(v))
         }
         "int64" => {
             let (s, v) = arr::<i64>(obj, "int64")?;
-            (s, ArrayData::I64(v))
+            (s, NpyData::I64(v))
         }
         "uint8" => {
             let (s, v) = arr::<u8>(obj, "uint8")?;
-            (s, ArrayData::U8(v))
+            (s, NpyData::U8(v))
         }
         "int8" => {
             let (s, v) = arr::<i8>(obj, "int8")?;
-            (s, ArrayData::I8(v))
+            (s, NpyData::I8(v))
         }
         other => return Err(PyValueError::new_err(format!("unsupported dtype {other}"))),
     };
-    Ok(NdArray::new(shape, data))
+    Ok(NpyArray::new(shape, data))
 }
 
 // --- numpy's generator and sorts

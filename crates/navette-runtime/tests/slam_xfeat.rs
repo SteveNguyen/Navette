@@ -139,7 +139,7 @@ fn map_keeps_the_xfeat_features() {
         ..entry(2.0)
     });
     assert!(!db.has_xfeat());
-    let back = PlaceDB::from_arrays(vocab(), &db.arrays()).unwrap();
+    let back = PlaceDB::from_arrays(vocab(), &db.arrays().into_iter().collect()).unwrap();
     assert!(back.xfs[1].is_none());
     assert_eq!(back.xfs[0], db.xfs[0]);
     assert_eq!(back.xfs[2], db.xfs[2]);
@@ -153,7 +153,7 @@ fn map_keeps_the_xfeat_features() {
 fn old_map_without_xfeat_loads() {
     let mut db = PlaceDB::new(vocab());
     db.add(entry(0.0));
-    let a = db.arrays();
+    let a: std::collections::BTreeMap<_, _> = db.arrays().into_iter().collect();
     assert!(!a.contains_key("place_xcounts"));
     assert_eq!(PlaceDB::from_arrays(vocab(), &a).unwrap().xfs, vec![None]);
 }
@@ -173,7 +173,7 @@ fn map_keeps_attitudes_and_landmarks_and_moves_them() {
         ..entry(1.0)
     }); // no attitude, no landmarks
     db.add(entry(2.0)); // no features at all
-    let a = db.arrays();
+    let a: std::collections::BTreeMap<_, _> = db.arrays().into_iter().collect();
     assert_eq!(a["place_xlms"].shape, vec![5, 3]);
     let back = PlaceDB::from_arrays(vocab(), &a).unwrap();
     assert_eq!(back.atts[0], Some(att()));
@@ -225,4 +225,51 @@ fn add_to_map_from_recorded_frames() {
     assert_eq!(db.xfs[1].as_ref().unwrap().kps[0][0], 101.0);
     assert!(db.xfs[2].is_none());
     std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn map_file_keeps_the_place_database() {
+    // the map store writes PlaceDB.arrays() and hands back raw arrays; the database is rebuilt from them
+    use navette_runtime::slam::mapstore::{self, SavedMap};
+    let mut db = PlaceDB::new(vocab());
+    db.add(Entry {
+        tag: 1.5,
+        xf: Some(xf_of(4, 0)),
+        att: Some(att()),
+        lm: Some(vec![
+            [1.0, 2.0, 0.5],
+            [f32::NAN; 3],
+            [0.0, 1.0, 0.2],
+            [3.0, 3.0, 0.1],
+        ]),
+        ..entry(0.0)
+    });
+    db.add(entry(1.0));
+    let path = std::env::temp_dir().join(format!("navette-places-map-{}.npz", std::process::id()));
+    mapstore::save(
+        &path,
+        &SavedMap::new(Vec::new(), Vec::new(), Some(db.clone()), serde_json::json!({})),
+    )
+    .unwrap();
+    let raw = mapstore::load(&path).unwrap();
+    std::fs::remove_file(&path).ok();
+    assert_eq!(raw.places.as_ref().unwrap().stored_vocab_k(), Some(16));
+    let back = raw
+        .map_places(|r| PlaceDB::from_arrays(vocab(), &r.arrays))
+        .unwrap()
+        .places
+        .unwrap();
+    assert_eq!(
+        (&back.poses, &back.kps, &back.descs),
+        (&db.poses, &db.kps, &db.descs)
+    );
+    let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    assert_eq!(bits(&back.tags), bits(&db.tags)); // NaN: no tag
+    assert_eq!((&back.xfs, &back.atts), (&db.xfs, &db.atts));
+    let (l0, w0) = (back.lms[0].as_ref().unwrap(), db.lms[0].as_ref().unwrap());
+    assert!(l0
+        .iter()
+        .zip(w0)
+        .all(|(a, b)| a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())));
+    assert!(back.lms[1].is_none());
 }
