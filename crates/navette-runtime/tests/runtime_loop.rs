@@ -1063,3 +1063,99 @@ fn test_loop_glance_at_start_holds_and_feeds_the_map() {
     // zeros during the glance
     assert!(i_first_go > 5 && cmds[..i_first_go].iter().all(|c| f(c, "v") == 0.0));
 }
+
+/// A FakeNavigator that panics in step() once `armed` is set (a bug in the core navigator, an index error).
+struct PanicNav {
+    inner: FakeNavigator,
+    armed: Arc<AtomicBool>,
+}
+
+impl Nav for PanicNav {
+    fn step(
+        &mut self,
+        t: f64,
+        dt: f64,
+        pose: [f64; 3],
+        scan: &navette_core::scan::Scan,
+        cam_h: f64,
+        a: f64,
+        v: f64,
+        w: f64,
+        v_prev: f64,
+    ) -> nav_loop::NavOut {
+        assert!(!self.armed.load(Ordering::SeqCst), "navigator bug");
+        Nav::step(&mut self.inner, t, dt, pose, scan, cam_h, a, v, w, v_prev)
+    }
+    fn observe(&mut self, t: f64, pose: [f64; 3], scan: &navette_core::scan::Scan, cam_h: f64) {
+        Nav::observe(&mut self.inner, t, pose, scan, cam_h)
+    }
+    fn set_request(&mut self, v: f64, w: f64, t: f64) {
+        Nav::set_request(&mut self.inner, v, w, t)
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// A panic in the loop's body while driving still runs the exit path (Python's `finally`): the run returns
+/// an error, the base is stopped and parked, meta.json gets its end fields.
+#[test]
+fn test_a_panic_in_the_loop_still_stops_parks_and_writes_meta() {
+    let world = FakeWorld::realtime(Some(3.0), None, (0.0, 0.0, 0.0));
+    let fake = FakeRobot::new(&world, CameraOptions::default());
+    let mut robot = fake.robot();
+    let out = tmp_dir("panic");
+    std::fs::create_dir_all(&out).unwrap();
+    let armed = Arc::new(AtomicBool::new(false));
+    let ctrl: Arc<Mutex<Option<Arc<Controller>>>> = Arc::default();
+    let (armed2, ctrl2, out2) = (armed.clone(), ctrl.clone(), out.clone());
+    let stop = Arc::new(AtomicBool::new(false));
+    let handle = thread::spawn(move || {
+        let make_navigator = Box::new(move |odometry: bool, _behaviour: &str| {
+            Box::new(PanicNav {
+                inner: FakeNavigator::new(odometry, 0.1, 0.6),
+                armed: armed2.clone(),
+            }) as Box<dyn Nav>
+        });
+        let args = RunArgs {
+            on_controller: Some(Box::new(move |c| *ctrl2.lock().unwrap() = Some(c))),
+            ..Default::default()
+        };
+        nav_loop::run(
+            &mut robot,
+            &fake_config(),
+            &out2,
+            &stop,
+            make_navigator,
+            Box::new(FakeUpFilter::make),
+            args,
+        )
+    });
+    let wait = |cond: &dyn Fn() -> bool, what: &str| {
+        let t_end = Instant::now() + Duration::from_secs(5);
+        while !cond() {
+            assert!(Instant::now() < t_end, "timeout waiting for {what}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait(&|| ctrl.lock().unwrap().is_some(), "the controller");
+    let c = ctrl.lock().unwrap().clone().unwrap();
+    assert!(c.start().0);
+    wait(
+        &|| c.state() == CtrlState::Driving && c.sent().0 > 0.0,
+        "driving",
+    );
+    armed.store(true, Ordering::SeqCst);
+    let r = handle.join().expect("run() returns, it does not panic");
+    assert!(
+        matches!(r, Err(nav_loop::RunError::Panic(ref m)) if m.contains("navigator bug")),
+        "{r:?}"
+    );
+    assert_eq!(c.state(), CtrlState::Idle); // stopped, then parked by the exit path
+    let calls = fake.fake_base().calls();
+    let i_stop = calls.iter().rposition(|k| matches!(k, Call::Stop)).expect("a Stop");
+    assert!(calls[i_stop..].iter().any(|k| matches!(k, Call::Park)), "{calls:?}");
+    let meta: Value =
+        serde_json::from_str(&std::fs::read_to_string(out.join("meta.json")).unwrap()).unwrap();
+    assert!(meta.get("steps").is_some() && meta.get("frames").is_some());
+}

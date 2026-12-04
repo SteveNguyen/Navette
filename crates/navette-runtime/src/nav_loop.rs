@@ -24,6 +24,7 @@
 use std::any::Any;
 use std::fs::File;
 use std::io::{BufWriter, Write};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -1330,6 +1331,8 @@ pub enum RunError {
     Camera(itf::CameraError),
     Io(std::io::Error),
     Setup(String),
+    /// a panic in the loop's body (its message), caught so the exit path still ran
+    Panic(String),
 }
 
 impl std::fmt::Display for RunError {
@@ -1338,6 +1341,7 @@ impl std::fmt::Display for RunError {
             RunError::Camera(e) => write!(f, "camera: {e}"),
             RunError::Io(e) => write!(f, "{e}"),
             RunError::Setup(e) => f.write_str(e),
+            RunError::Panic(m) => write!(f, "panic in the loop: {m}"),
         }
     }
 }
@@ -1426,7 +1430,9 @@ pub fn run(
     let mut ctrl: Option<Arc<Controller>> = None;
     let mut n_steps: u64 = 0;
     let mut command_handle = None;
-    let result = (|| -> Result<(), RunError> {
+    // A panic in the body (core navigator, inline SLAM, an index error) must still run the exit path below:
+    // stop + park, the command thread, the map save, meta.json (Python's `finally` ran on any exception).
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<(), RunError> {
         let mut cmd_f = CsvFile::create(&out_dir.join("commands.csv"))?;
         cmd_f.row(&["t", "ctrl", "cmd", "v", "w", "seq", "dry", "reason"]);
         let cmd_f = Arc::new(Mutex::new(cmd_f));
@@ -2104,8 +2110,12 @@ pub fn run(
             }
         }
         Ok(())
-    })();
+    }))
+    .unwrap_or_else(|p| Err(RunError::Panic(ctl::panic_message(&p))));
     // finally
+    if let Err(RunError::Panic(m)) = &result {
+        log(&format!("loop panicked: {m}"));
+    }
     log("exit: stopping");
     if let Some(c) = &ctrl {
         c.stop("exit");

@@ -852,6 +852,7 @@ pub fn run_err(py: Python<'_>, e: RunError) -> PyErr {
         RunError::Camera(CameraError::Failed(m)) => PyRuntimeError::new_err(m),
         RunError::Io(e) => PyOSError::new_err(e.to_string()),
         RunError::Setup(m) => PyValueError::new_err(m),
+        RunError::Panic(m) => PyRuntimeError::new_err(format!("panic in the loop: {m}")),
     }
 }
 
