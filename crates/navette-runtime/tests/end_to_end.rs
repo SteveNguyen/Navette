@@ -208,6 +208,7 @@ struct Live {
     navs: Arc<Mutex<Vec<Probes>>>,
     logs: Arc<Mutex<Vec<String>>>,
     ctrl: Arc<Mutex<Option<Arc<Controller>>>>,
+    page_status: Arc<Mutex<Option<nav_loop::SharedStatus>>>,
     stop: Arc<AtomicBool>,
     thread: Mutex<Option<thread::JoinHandle<()>>>,
 }
@@ -232,6 +233,8 @@ impl Live {
         let ctrl: Arc<Mutex<Option<Arc<Controller>>>> = Arc::default();
         let stop = Arc::new(AtomicBool::new(false));
         let (navs2, logs2, ctrl2, stop2) = (navs.clone(), logs.clone(), ctrl.clone(), stop.clone());
+        let page_status: Arc<Mutex<Option<nav_loop::SharedStatus>>> = Arc::default();
+        let status2 = page_status.clone();
         let (cfg2, out2) = (cfg.clone(), out.to_path_buf());
         let thread = thread::spawn(move || {
             let cfg_nav = cfg2.clone();
@@ -247,6 +250,9 @@ impl Live {
             let args = RunArgs {
                 behaviour: Some(behaviour),
                 on_controller: Some(Box::new(move |c| *ctrl2.lock().unwrap() = Some(c))),
+                on_page: Some(Box::new(move |_, status, _| {
+                    *status2.lock().unwrap() = Some(status)
+                })),
                 log: Arc::new(move |m: &str| logs2.lock().unwrap().push(m.to_owned())),
                 ..Default::default()
             };
@@ -269,6 +275,7 @@ impl Live {
             navs,
             logs,
             ctrl,
+            page_status,
             stop,
             thread: Mutex::new(Some(thread)),
         };
@@ -278,6 +285,12 @@ impl Live {
 
     fn ctrl(&self) -> Arc<Controller> {
         self.ctrl.lock().unwrap().clone().expect("the controller")
+    }
+
+    /// Change the loop's status, as the page sets its goal and mode.
+    fn with_status(&self, f: impl FnOnce(&mut nav_loop::Status)) {
+        let s = self.page_status.lock().unwrap().clone().expect("the status");
+        f(&mut s.lock().unwrap());
     }
 
     fn logs(&self) -> Vec<String> {
@@ -842,4 +855,71 @@ fn test_exploration_runs_to_its_end() {
             "{pts:?}"
         );
     }
+}
+
+/// `[survey]` (Rust runtime only): after START the robot holds still and maps before its first move; while it
+/// drives, frames are not added to the map; it surveys again after every_m. The fake robot has no head, so a
+/// survey looks straight ahead only.
+#[test]
+fn test_survey_maps_standing_still_and_holds_while_it_looks() {
+    let world = realtime(Some(room()), None);
+    let mut cfg = fake_config(None, 0.0);
+    cfg.survey = config::Survey {
+        enabled: true,
+        still_s: 0.3,
+        still_v: 0.02,
+        still_w: 0.05,
+        every_m: 0.3,
+        every_deg: 45.0,
+        yaw_deg: 0.0,
+        n_frames: 3,
+        settle_s: 0.0,
+    };
+    let r = Live::new(&tmp_dir("e2e-survey"), &world, cfg, LiveOpts::default());
+    r.start();
+    r.wait(|| r.moving(), "the first motion", 10.0);
+    sleep(6.0);
+    let ctrl = r.ctrl();
+    assert_eq!(ctrl.state(), CtrlState::Driving, "{}", ctrl.reason());
+    let steps = r.end();
+    let states: Vec<&str> = steps.iter().map(|s| s["state"].as_str()).collect();
+    let first_drive = states.iter().position(|s| *s != "SURVEY").expect("it drove");
+    assert!(first_drive >= 3, "the START survey's frames first: {states:?}");
+    assert!(steps[..first_drive]
+        .iter()
+        .all(|s| f(s, "v") == 0.0 && f(s, "w") == 0.0));
+    // surveyed again on the way: a SURVEY row after a driving one
+    assert!(
+        states[first_drive..].contains(&"SURVEY"),
+        "no survey after every_m / every_deg: {states:?}"
+    );
+    assert!(world.min_clearance() > r.cfg.footprint.radius); // no collision
+}
+
+/// Goto without a SLAM shadow (Rust runtime only): the goal in the navigator's odometry frame, reached.
+#[test]
+fn test_goto_without_slam_reaches_an_odometry_goal() {
+    let world = realtime(Some(box_ahead()), None);
+    let r = Live::new(
+        &tmp_dir("e2e-goto"),
+        &world,
+        fake_config(None, 0.0),
+        LiveOpts::default(),
+    );
+    let modes = nav_loop::run_modes("explore", false);
+    assert!(modes.contains(&"goto".to_owned()) && !modes.contains(&"relocalise".to_owned()));
+    // the page's goal, then START in the goto mode
+    r.with_status(|st| {
+        st.goal = Some([0.5, 0.0, 0.0]);
+        st.behaviour = "goto".into();
+    });
+    r.start();
+    r.wait(|| (world.x() - 0.5).hypot(world.y()) < 0.15, "the goal", 30.0);
+    let steps = r.end();
+    assert!(steps.iter().any(|s| s["mode"] == "goto"));
+    assert!(
+        r.logs().iter().any(|m| m.starts_with("goto: going")),
+        "{:?}",
+        r.logs()
+    );
 }

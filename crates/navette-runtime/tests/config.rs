@@ -463,3 +463,27 @@ fn test_replace_and_command_line_overrides() {
     assert_eq!(plain, config::load(robot_toml()).unwrap());
     assert_eq!(cfg.as_dict()["safety"]["decel"], 0.64);
 }
+
+/// `[survey]` (Rust runtime only): optional, off when absent; every key required when present; parse() reads a
+/// config's text as load() reads its file.
+#[test]
+fn test_survey_is_optional_and_checked() {
+    let text = std::fs::read_to_string(robot_toml()).unwrap();
+    let cfg = config::parse(&text, robot_toml()).unwrap();
+    assert_eq!(cfg, config::load(robot_toml()).unwrap());
+    assert!(!cfg.survey.enabled, "absent: off");
+    let survey = "\n[survey]\nenabled = true\nstill_s = 1.0\nstill_v = 0.02\nstill_w = 0.05\nevery_m = 0.5\n\
+                  every_deg = 60.0\nyaw_deg = 50.0\nn_frames = 3\nsettle_s = 0.4\n";
+    let cfg = config::parse(&format!("{text}{survey}"), robot_toml()).unwrap();
+    assert!(cfg.survey.enabled && cfg.survey.n_frames == 3 && cfg.survey.yaw_deg == 50.0);
+    let missing = survey.replace("settle_s = 0.4\n", "");
+    let e = config::parse(&format!("{text}{missing}"), robot_toml())
+        .unwrap_err()
+        .0;
+    assert!(e.contains("[survey]: missing ['settle_s']"), "{e}");
+    let wide = survey.replace("yaw_deg = 50.0", "yaw_deg = 120.0");
+    let e = config::parse(&format!("{text}{wide}"), robot_toml())
+        .unwrap_err()
+        .0;
+    assert!(e.contains("yaw_deg"), "{e}");
+}

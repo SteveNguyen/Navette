@@ -161,6 +161,47 @@ pub fn slam_off() -> Slam {
     }
 }
 
+/// Map only standing still, looking around with the head (`[survey]`; Rust runtime only, the Python runtime
+/// has no such table). For a robot whose camera shakes while it moves (a legged robot): its frames are only put
+/// into the map while the base has been still for `still_s`; while it drives it plans and checks its commands
+/// against that map and its current scan. Every `every_m` driven or `every_deg` turned (and at each START) it
+/// stops, waits to be still, and looks straight ahead, then to `yaw_deg` left and right with the head, `n_frames`
+/// frames each, into the map. Optional table: absent = off ([`survey_off`]), and nothing changes.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Survey {
+    pub enabled: bool,
+    /// s the base must have been still (no command sent, odometry under still_v and still_w) for its frames
+    /// to be mapped
+    pub still_s: f64,
+    /// m/s and rad/s: odometry speeds that count as still
+    pub still_v: f64,
+    pub still_w: f64,
+    /// m driven or deg turned since the last survey that start the next one (0: never on that count)
+    pub every_m: f64,
+    pub every_deg: f64,
+    /// deg of head yaw each side (0: straight ahead only, no head move)
+    pub yaw_deg: f64,
+    /// frames into the map at each head pose
+    pub n_frames: i64,
+    /// s after each head move, on top of the head's move_s
+    pub settle_s: f64,
+}
+
+/// `[survey]` absent: off.
+pub fn survey_off() -> Survey {
+    Survey {
+        enabled: false,
+        still_s: 0.0,
+        still_v: 0.02,
+        still_w: 0.05,
+        every_m: 0.0,
+        every_deg: 0.0,
+        yaw_deg: 0.0,
+        n_frames: 1,
+        settle_s: 0.0,
+    }
+}
+
 pub const RELOC_METHODS: [&str; 2] = ["votes", "geo"];
 pub const BEHAVIOURS: [&str; 3] = ["explore", "forward", "teleop"];
 
@@ -178,6 +219,8 @@ pub struct Config {
     pub controller: ControllerCfg,
     pub page: Page,
     pub glance: Glance,
+    /// Optional table, Rust runtime only: absent = off.
+    pub survey: Survey,
     /// The adapter's own table (Python: a dict), `paths` resolved.
     pub adapter: toml::Table,
     pub slam: Slam,
@@ -341,6 +384,19 @@ const SLAM_FIELDS: &[(&str, Kind)] = &[
     ("xfeat_width", Int),
 ];
 
+/// `[survey]`, optional (Rust runtime only).
+const SURVEY_FIELDS: &[(&str, Kind)] = &[
+    ("enabled", Bool),
+    ("still_s", Float),
+    ("still_v", Float),
+    ("still_w", Float),
+    ("every_m", Float),
+    ("every_deg", Float),
+    ("yaw_deg", Float),
+    ("n_frames", Int),
+    ("settle_s", Float),
+];
+
 /// Ranges: every number is finite and >= 0; these are > 0 (`_POSITIVE`).
 fn positive(section: &str, key: &str) -> bool {
     let keys: &[&str] = match section {
@@ -353,6 +409,7 @@ fn positive(section: &str, key: &str) -> bool {
         "controller" => &["v_max", "w_max", "cmd_hz", "start_timeout_s"],
         "page" => &["port"],
         "glance" => &["n_frames"],
+        "survey" => &["still_v", "still_w", "n_frames"],
         _ => &[],
     };
     keys.contains(&key)
@@ -562,13 +619,20 @@ fn path_string(p: &Path) -> String {
 /// Read and check a robot config (Python: `config.load`).
 pub fn load(path: impl AsRef<Path>) -> Result<Config, ConfigError> {
     let path = path.as_ref();
+    let text = std::fs::read_to_string(path).map_err(|e| ConfigError(format!("{}: {e}", path.display())))?;
+    parse(&text, path)
+}
+
+/// [`load`] of a config's text, as if read from `path` (its messages name it, and the adapter's files resolve
+/// against its folder): for a daemon that carries its robot config in its binary.
+pub fn parse(text: &str, path: impl AsRef<Path>) -> Result<Config, ConfigError> {
+    let path = path.as_ref();
     let shown = path.display().to_string();
-    let text = std::fs::read_to_string(path).map_err(|e| ConfigError(format!("{shown}: {e}")))?;
     let raw: toml::Table = text.parse().map_err(|e| ConfigError(format!("{shown}: {e}")))?;
     let known: Vec<&str> = SECTIONS.iter().map(|(n, _)| *n).collect();
     let mut unknown: Vec<String> = raw
         .keys()
-        .filter(|k| !known.contains(&k.as_str()) && k.as_str() != "slam" && k.as_str() != "adapter")
+        .filter(|k| !known.contains(&k.as_str()) && !["slam", "survey", "adapter"].contains(&k.as_str()))
         .cloned()
         .collect();
     let mut absent: Vec<String> = known
@@ -590,6 +654,29 @@ pub fn load(path: impl AsRef<Path>) -> Result<Config, ConfigError> {
     let mut tables = Vec::new();
     for (name, fields) in SECTIONS {
         tables.push(section(name, fields, &raw[name]).map_err(err)?);
+    }
+    let survey = match raw.get("survey") {
+        Some(v) => {
+            let t = section("survey", SURVEY_FIELDS, v).map_err(err)?;
+            Survey {
+                enabled: b(t, "enabled"),
+                still_s: f(t, "still_s"),
+                still_v: f(t, "still_v"),
+                still_w: f(t, "still_w"),
+                every_m: f(t, "every_m"),
+                every_deg: f(t, "every_deg"),
+                yaw_deg: f(t, "yaw_deg"),
+                n_frames: i(t, "n_frames"),
+                settle_s: f(t, "settle_s"),
+            }
+        }
+        None => survey_off(),
+    };
+    if survey.yaw_deg > 90.0 {
+        return Err(ConfigError(format!(
+            "{shown}: [survey] yaw_deg = {}: must be at most 90",
+            survey.yaw_deg
+        )));
     }
     let slam_table = match raw.get("slam") {
         Some(v) => Some(section("slam", SLAM_FIELDS, v).map_err(err)?),
@@ -746,6 +833,7 @@ pub fn load(path: impl AsRef<Path>) -> Result<Config, ConfigError> {
             turned_deg: f(glance, "turned_deg"),
             retries: i(glance, "retries"),
         },
+        survey,
         adapter,
         slam,
     })

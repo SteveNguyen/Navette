@@ -18,6 +18,7 @@ pub mod replay;
 pub mod runtime;
 pub mod slam;
 pub mod stuck_check;
+pub mod survey;
 pub mod testing;
 pub mod up;
 pub mod wall;

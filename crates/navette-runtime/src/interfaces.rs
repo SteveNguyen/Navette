@@ -330,6 +330,17 @@ pub trait Head: Send {
     fn look_back(&mut self);
     /// Measured: the head is at the navigation pose.
     fn is_back(&mut self) -> bool;
+    /// Whether the runtime may glance with this head (`[glance]`). Rust runtime only: a head that is there for
+    /// `[survey]` alone says false (Python: an adapter without a glance gives no head at all).
+    fn glances(&self) -> bool {
+        true
+    }
+    /// Rust runtime only, for `[survey]`: start turning the camera to `yaw` (rad, counter-clockwise seen from
+    /// above, 0 = the navigation pose), at the navigation pitch. Must not block; the runtime waits move_s plus
+    /// a settling time, as for a glance. False: this head cannot (the survey then looks straight ahead only).
+    fn look_yaw(&mut self, _yaw: f64) -> bool {
+        false
+    }
 }
 
 /// The robot's own stop control's callback (`Robot.on_stop(stop)`): call it with a reason, from any thread.

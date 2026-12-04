@@ -50,6 +50,7 @@ use crate::numpy::{self, clip, dot3, matvec3, remainder};
 use crate::pitch_check::{zone_ahead, PitchCheck, ZONE_RES};
 use crate::slam::{compose, inverse, Pose3, RelocLook, SharedSlam, Slam, SlamLive};
 use crate::stuck_check::{small_gray, StuckCheck};
+use crate::survey::{Still, Survey, SurveyFrame};
 use crate::up::{LiveUp, MakeFilter};
 
 /// steps.csv columns shared by the robot run and the replay (step_row)
@@ -167,6 +168,9 @@ pub trait Nav: Send {
     ) -> NavOut;
     /// A head-glance frame: into the map only.
     fn observe(&mut self, t: f64, pose: [f64; 3], scan: &Scan, cam_h: f64);
+    /// `[survey]`: whether the next steps add their frame to the map (navette_core's
+    /// `Navigator::set_mapping`). A navigator without the switch ignores it.
+    fn set_mapping(&mut self, _on: bool) {}
     /// Teleop: the operator's request, set at t.
     fn set_request(&mut self, v: f64, w: f64, t: f64);
     /// Goto: the goal in the navigator's frame.
@@ -228,6 +232,9 @@ impl Nav for Navigator {
     }
     fn observe(&mut self, t: f64, pose: [f64; 3], scan: &Scan, cam_h: f64) {
         Navigator::observe(self, t, pose2(pose), scan, cam_h)
+    }
+    fn set_mapping(&mut self, on: bool) {
+        Navigator::set_mapping(self, on)
     }
     fn set_request(&mut self, v: f64, w: f64, t: f64) {
         Navigator::set_request(self, v, w, t)
@@ -788,13 +795,15 @@ pub fn default_navigator(cfg: &Config, behaviour: &str, forward_v: f64) -> Resul
     }))
 }
 
-/// The modes a START may choose in a run launched with behaviour: MODES (relocalise and goto only with a
-/// SLAM shadow), the launch behaviour first.
+/// The modes a START may choose in a run launched with behaviour: MODES (relocalise only with a SLAM shadow),
+/// the launch behaviour first. Goto is always offered: with a SLAM shadow its goal is in the saved map's frame,
+/// without one in the navigator's odometry frame ([`Goto::update_odometry`]; Rust runtime only, Python offers
+/// goto with a SLAM shadow only).
 pub fn run_modes(behaviour: &str, slam: bool) -> Vec<String> {
     let modes: Vec<&str> = MODES
         .iter()
         .copied()
-        .filter(|m| !SLAM_MODES.contains(m) || slam)
+        .filter(|m| *m != "relocalise" || slam)
         .collect();
     let mut out = vec![behaviour.to_owned()];
     out.extend(modes.into_iter().filter(|m| *m != behaviour).map(str::to_owned));
@@ -898,6 +907,20 @@ impl Goto {
                 g[0], g[1]
             ));
         }
+        self.track(nav, pose, g);
+        None
+    }
+
+    /// Before a navigator step, without a SLAM shadow (Rust runtime only): the goal is in the navigator's own
+    /// odometry frame, given as is. No prior walls: there is no saved map.
+    pub fn update_odometry(&mut self, nav: &mut dyn Nav, pose: Option<[f64; 3]>) {
+        let g = self.goal;
+        nav.set_goal(g[0], g[1], g[2]);
+        self.track(nav, pose, g);
+    }
+
+    /// The goal's state, logged when it changes; why, when it becomes unreachable.
+    fn track(&mut self, nav: &mut dyn Nav, pose: Option<[f64; 3]>, g: Pose3) {
         let state = nav.goal_state();
         if state != self.state {
             self.state = state.clone();
@@ -910,7 +933,25 @@ impl Goto {
                 }
             }
         }
-        None
+    }
+
+    /// [`Self::path_map`] without a SLAM shadow: the path in the navigator's (odometry) frame, the goal's.
+    pub fn path_odometry(nav: &dyn Nav, max_points: usize) -> Option<Vec<[f64; 2]>> {
+        let path = nav.path()?;
+        if path.is_empty() {
+            return None;
+        }
+        let len = path.len();
+        let step = 1usize.max(len.div_ceil(max_points));
+        let mut idx: Vec<usize> = (0..len).step_by(step).collect();
+        idx.push(len - 1);
+        idx.sort_unstable();
+        idx.dedup();
+        Some(
+            idx.into_iter()
+                .map(|k| [np_round(path[k][0], 3), np_round(path[k][1], 3)])
+                .collect(),
+        )
     }
 
     /// Why no path: the obstacle cells near the robot and the goal, logged. (Python also saves the grid to
@@ -1375,7 +1416,7 @@ pub fn run(
         }
         let mut glance: Option<Glance> = None;
         let mut glance_pending = false;
-        if let Some(head) = &robot.head {
+        if let Some(head) = robot.head.as_ref().filter(|h| h.glances()) {
             let g = &cfg.glance;
             glance = Some(Glance::new(
                 head.as_ref(),
@@ -1388,6 +1429,16 @@ pub fn run(
             ));
         }
         let hold = NavOut::new(0.0, 0.0, 0.0, 0.0, "GLANCE", false); // zero velocity while the head glances
+                                                                     // [survey] (Rust runtime only): map standing still, and stop to look around now and then
+        let mut survey: Option<Survey> = cfg
+            .survey
+            .enabled
+            .then(|| Survey::new(&cfg.survey, robot.head.as_deref_mut()));
+        let mut survey_pending = false;
+        let mut still = Still::default();
+        // seconds spent surveying: the navigator's clock leaves them out (survey.rs)
+        let (mut paused, mut pause_from): (f64, Option<f64>) = (0.0, None);
+        let survey_hold = NavOut::new(0.0, 0.0, 0.0, 0.0, "SURVEY", false);
         let (mut t0, mut t_prev): (Option<f64>, Option<f64>) = (None, None);
         let (mut t_preview, mut preview_ms) = (0.0, 0.0);
         let mut w0: Option<f64> = None;
@@ -1520,6 +1571,7 @@ pub fn run(
                 }
                 nav_chunk = slam.as_ref().map(|s| locked(s).chunk_id());
                 glance_pending = glance.is_some(); // the map is empty: look at the blind zone before moving
+                survey_pending = survey.is_some(); // and look around before the first move
                                                    // turn in place and relocalise first: always in the relocalise mode (then stop), when the pose
                                                    // is unsure when exploring; never in teleop
                 if let Some(s) = &slam {
@@ -1590,7 +1642,7 @@ pub fn run(
                     let c1 = time.perf_counter();
                     let scan = fs.scan(&floor, &up_c, cam_h).map_err(|e| RunError::Setup(e.0))?;
                     let c2 = time.perf_counter();
-                    nav.observe(t, pose, &scan, cam_h);
+                    nav.observe(t - paused, pose, &scan, cam_h);
                     let mut row = step_row(
                         t - t0.expect("set"),
                         frame.index,
@@ -1618,6 +1670,85 @@ pub fn run(
                 locked(&status).nav_state = "GLANCE".into();
                 continue;
             }
+            // [survey]: is the base still (for the map), is a survey due, and this frame's part in one
+            let is_still = match &survey {
+                Some(_) => {
+                    let (ov, ow) = odom.map_or((f64::NAN, f64::NAN), |o| (o.v, o.w));
+                    still.update(
+                        t,
+                        Still::now(&cfg.survey, ctrl.sent(), ov, ow),
+                        cfg.survey.still_s,
+                    )
+                }
+                None => false,
+            };
+            if let Some(sv) = survey.as_mut() {
+                let state = ctrl.state();
+                if !sv.active() && state == CtrlState::Driving && (survey_pending || sv.due([x, y, th])) {
+                    sv.begin(t);
+                    survey_pending = false;
+                    pause_from = Some(t);
+                } else if survey_pending && !matches!(state, CtrlState::Starting | CtrlState::Driving) {
+                    survey_pending = false; // stopped meanwhile
+                }
+                let f = if sv.active() {
+                    let f = sv.frame(robot.head.as_deref_mut(), t, is_still, [x, y, th]);
+                    if f.is_none() {
+                        // ended on this frame: the navigator's clock skips it, its dt starts afresh
+                        paused += t - pause_from.take().unwrap_or(t);
+                        t_prev = None;
+                        if sv.failed {
+                            log("survey: head not back at the navigation pose");
+                            sv.failed = false;
+                        }
+                    }
+                    f
+                } else if survey_pending {
+                    Some(SurveyFrame::Hold) // waiting for the base to be ready
+                } else {
+                    None
+                };
+                if let Some(f) = f {
+                    t0.get_or_insert(t);
+                    if f == SurveyFrame::Look {
+                        let c0 = time.perf_counter();
+                        let floor = robot.camera.segment(&mut frame)?;
+                        let c1 = time.perf_counter();
+                        let scan = fs.scan(&floor, &up_c, cam_h).map_err(|e| RunError::Setup(e.0))?;
+                        let c2 = time.perf_counter();
+                        nav.observe(t - paused, pose, &scan, cam_h);
+                        let mut row = step_row(
+                            t - t0.expect("set"),
+                            frame.index,
+                            pose,
+                            cam_h,
+                            pitch_down_deg(&up_c),
+                            &survey_hold,
+                            ((c1 - c0) * 1e3, (c2 - c1) * 1e3, (time.perf_counter() - c2) * 1e3),
+                        );
+                        row.extend([
+                            ctrl.state().as_str().to_owned(),
+                            nav_run.to_string(),
+                            "0.0000".to_owned(),
+                            imu_name.clone(),
+                            String::new(),
+                        ]);
+                        row.extend(ms_tail.iter().cloned());
+                        row.push(String::new());
+                        row.extend(attitude_row(&up_c));
+                        row.push(mode.clone());
+                        row.extend(target_row(nav.as_ref()));
+                        steps_f.row(&row);
+                        let mut st = locked(&status);
+                        st.pose = Some(pose);
+                        st.scan = Some(scan);
+                    }
+                    ctrl.set_nav(&survey_hold, t, nav_run);
+                    locked(&status).nav_state = "SURVEY".into();
+                    continue;
+                }
+                nav.set_mapping(is_still); // driving: plan on the map, add to it only standing still
+            }
             let c0 = time.perf_counter();
             let floor = robot.camera.segment(&mut frame)?;
             let c1 = time.perf_counter();
@@ -1635,7 +1766,7 @@ pub fn run(
             let v_prev = ctrl.sent().0;
             let req = if mode == "teleop" { joystick.get() } else { None };
             if let Some((rv, rw, rt)) = req {
-                nav.set_request(rv, rw, rt); // teleop: the operator's last request, aged by the navigator
+                nav.set_request(rv, rw, rt - paused); // teleop: the operator's last request, aged by the navigator
             }
             // the goal in this navigator's frame, from its first step: while STARTING too
             let state = ctrl.state();
@@ -1657,6 +1788,14 @@ pub fn run(
                         log(&why);
                         ctrl.stop(&why);
                     }
+                }
+            } else if let (Some(gt), None) = (goto.as_mut(), slam.as_ref()) {
+                // no SLAM shadow: the goal is in the navigator's odometry frame (Rust runtime only)
+                if matches!(state, CtrlState::Starting | CtrlState::Driving) {
+                    gt.update_odometry(nav.as_mut(), Some(pose));
+                    let mut st = locked(&status);
+                    st.goal_state = gt.state.clone();
+                    st.goal_path = Goto::path_odometry(nav.as_ref(), 100);
                 }
             }
             // a step the base cannot climb (runtime.pitch_check): the strip ahead costly before this step
@@ -1703,7 +1842,7 @@ pub fn run(
                     locked(s).mark_stuck(t);
                 }
             }
-            let out = nav.step(t, dt, pose, &scan, cam_h, a, v, w, v_prev);
+            let out = nav.step(t - paused, dt, pose, &scan, cam_h, a, v, w, v_prev);
             if let Some(l) = live.as_mut() {
                 l.poll(nav.as_mut()); // between navigator calls: a corrected map swapped in, or its rebuild
             }
