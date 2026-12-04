@@ -49,7 +49,12 @@ pub struct Relocalisers {
 }
 
 impl Relocalisers {
-    fn votes(&self, r: &PlaceDB, views: &[View], camera: Option<&FloorCamera>) -> Result<PlaceResult, String> {
+    fn votes(
+        &self,
+        r: &PlaceDB,
+        views: &[View],
+        camera: Option<&FloorCamera>,
+    ) -> Result<PlaceResult, String> {
         match &self.votes {
             Some(f) => f(r, views, camera),
             None => Ok(relocalise_views(r, views, &PlaceParams::default(), None, camera)),

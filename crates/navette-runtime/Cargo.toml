@@ -26,3 +26,5 @@ xfeat = ["dep:ort"]
 [dev-dependencies]
 # tests/config.rs: the Python test edits the TOML and matches messages with regular expressions
 regex = "1"
+# tests/slam_shadow.rs: the page picture decoded in colour (cv2.imdecode)
+zune-jpeg = "0.5"

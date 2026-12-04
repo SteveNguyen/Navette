@@ -139,6 +139,32 @@ impl Live {
         s
     }
 
+    /// (chunk, version) of the correction applied last, None: none (Python: `applied`).
+    pub fn applied(&self) -> Option<(Option<usize>, usize)> {
+        self.applied
+    }
+
+    /// The correction the navigator's keyframes hold, per frame (Python: `held`).
+    pub fn held_correction(&self) -> Arc<Correction> {
+        self.held.clone()
+    }
+
+    /// A map rebuild is under way (Python: `job is not None`).
+    pub fn rebuilding(&self) -> bool {
+        self.job.is_some()
+    }
+
+    /// Wait for the rebuild under way, if any, to finish (10 s at most; tests: Python's
+    /// `job["thread"].join(10)`). The swap is still the next poll's.
+    pub fn wait_rebuild(&self) {
+        if let Some(j) = &self.job {
+            let t_end = Instant::now() + std::time::Duration::from_secs(10);
+            while !j.thread.is_finished() && Instant::now() < t_end {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+    }
+
     fn snapshot(&self) -> (Option<Arc<Correction>>, usize) {
         let g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         (g.correction.clone(), g.n_chunks)

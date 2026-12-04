@@ -36,11 +36,13 @@ use super::georeloc::{build_landmarks, GeoParams};
 use super::live::{Correction, Live, LiveShared, SharedLive};
 use super::mapstore::{self, SavedMap};
 use super::maptools::{self, lm_moved, merge, prior_layers, trim, MapCheck, PRIOR_WALL_FRAC};
-use super::places::{orb_features, Entry, FloorCamera, PlaceDB, PlaceResult, Rel, View, Vocabulary, N_FEATURES};
+use super::places::{
+    orb_features, Entry, FloorCamera, PlaceDB, PlaceResult, Rel, View, Vocabulary, N_FEATURES,
+};
 use super::reloc::{local, map_layers, RelocParams};
 use super::reloc_worker::{
-    entries_info, load_map, relocalise_reference, EntriesInfo, Extras, RelocWorker, Relocaliser, Relocalisers,
-    WorkerFactory, WorkerPaths,
+    entries_info, load_map, relocalise_reference, EntriesInfo, Extras, RelocWorker, Relocaliser,
+    Relocalisers, WorkerFactory, WorkerPaths,
 };
 use super::view::{jpeg, SlamView};
 use super::xfeat::FeatureExtractor;
@@ -120,7 +122,11 @@ pub fn pyf(x: f64, prec: usize, plus: bool) -> String {
         return format!("{sign}nan");
     }
     if x.is_infinite() {
-        return if x > 0.0 { format!("{sign}inf") } else { "-inf".into() };
+        return if x > 0.0 {
+            format!("{sign}inf")
+        } else {
+            "-inf".into()
+        };
     }
     format!("{sign}{x:.prec$}")
 }
@@ -233,7 +239,14 @@ fn csv_row(fields: &[String]) -> String {
 // ------------------------------------------------------------------ module functions
 
 /// A new place keyframe at (t, x, y, camera heading)? last: the previous one (t, x, y, cam) or None.
-pub fn place_keyframe(last: Option<(f64, f64, f64, f64)>, t: f64, x: f64, y: f64, cam: f64, view_deg: f64) -> bool {
+pub fn place_keyframe(
+    last: Option<(f64, f64, f64, f64)>,
+    t: f64,
+    x: f64,
+    y: f64,
+    cam: f64,
+    view_deg: f64,
+) -> bool {
     let Some(last) = last else { return true };
     if t - last.0 < KF_GAP_S {
         return false;
@@ -701,7 +714,10 @@ impl ShadowCore {
             let look = self.look.as_ref().expect("a look");
             let rel = wrap(cam - look.anchor[2]);
             if let Some(gray) = &a.gray {
-                if look.last.is_none_or(|l| wrap(rel - l).to_degrees().abs() >= self.cfg.view_deg) {
+                if look
+                    .last
+                    .is_none_or(|l| wrap(rel - l).to_degrees().abs() >= self.cfg.view_deg)
+                {
                     let (kp, desc) = orb_features(gray, N_FEATURES);
                     let xf = self.xfeat_of(gray)?;
                     let look = self.look.as_mut().expect("a look");
@@ -718,7 +734,14 @@ impl ShadowCore {
             }
         } else if a.driving
             && a.gray.is_some()
-            && place_keyframe(self.chunk().last_kf, a.t, odom[0], odom[1], cam, self.cfg.view_deg)
+            && place_keyframe(
+                self.chunk().last_kf,
+                a.t,
+                odom[0],
+                odom[1],
+                cam,
+                self.cfg.view_deg,
+            )
         {
             let gray = a.gray.as_ref().expect("a frame");
             let (kp, desc) = orb_features(gray, N_FEATURES);
@@ -1022,7 +1045,11 @@ impl ShadowCore {
             return f(look);
         }
         let use_geo = self.xfeat.is_some();
-        let extras = if self.reloc.is_some() { self.extras() } else { Vec::new() };
+        let extras = if self.reloc.is_some() {
+            self.extras()
+        } else {
+            Vec::new()
+        };
         let (r, note, info) = if let Some(w) = self.reloc.as_mut() {
             match w.relocalise(&look.views, extras, use_geo) {
                 Ok(a) => a,
@@ -1037,8 +1064,13 @@ impl ShadowCore {
             }
         } else {
             let r = self.reference();
-            let (res, note) =
-                relocalise_reference(&r, &look.views, self.camera.as_ref(), use_geo, &self.hooks.relocalisers)?;
+            let (res, note) = relocalise_reference(
+                &r,
+                &look.views,
+                self.camera.as_ref(),
+                use_geo,
+                &self.hooks.relocalisers,
+            )?;
             let info = entries_info(&r, &res)?;
             (res, note, info)
         };
@@ -1081,7 +1113,10 @@ impl ShadowCore {
         let c = self.chunk();
         let tk = Self::placement(c, pose, look.anchor, look.anchor_frame);
         let t = c.t.ok_or("a full look of an unplaced chunk")?;
-        let (d, dth) = (py_hypot(tk[0] - t[0], tk[1] - t[1]), wrap(tk[2] - t[2]).to_degrees());
+        let (d, dth) = (
+            py_hypot(tk[0] - t[0], tk[1] - t[1]),
+            wrap(tk[2] - t[2]).to_degrees(),
+        );
         if d > FIX_GATE_M || dth.abs() > FIX_GATE_DEG {
             self.log(&format!(
                 "slam: full look placed {} m {} deg from the placement: not used",
@@ -1193,7 +1228,8 @@ impl ShadowCore {
         std::fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", ps(&d)))?;
         for (k, g) in look.grays.iter().enumerate() {
             let p = d.join(format!("view_{k:02}.jpg"));
-            std::fs::write(&p, navette_vision::jpeg::encode_gray(g, 85)).map_err(|e| format!("{}: {e}", ps(&p)))?;
+            std::fs::write(&p, navette_vision::jpeg::encode_gray(g, 85))
+                .map_err(|e| format!("{}: {e}", ps(&p)))?;
         }
         let mut votes = Vec::new();
         for v in &r.all_votes {
@@ -1243,13 +1279,16 @@ impl ShadowCore {
             return Ok(()); // not driven yet after the look
         }
         let at_end = c.cum[f.end - 1];
-        let closed: Vec<&Submap> = c
-            .fe
-            .submaps
+        let closed: Vec<&Submap> =
+            c.fe.submaps
+                .iter()
+                .filter(|s| s.points.is_some() && s.first >= f.start)
+                .collect();
+        let look: Vec<&Submap> = closed
             .iter()
-            .filter(|s| s.points.is_some() && s.first >= f.start)
+            .copied()
+            .filter(|s| s.first < f.end as i64)
             .collect();
-        let look: Vec<&Submap> = closed.iter().copied().filter(|s| s.first < f.end as i64).collect();
         let after: Vec<&Submap> = closed
             .iter()
             .copied()
@@ -1258,7 +1297,9 @@ impl ShadowCore {
         let covered = after
             .iter()
             .map(|s| c.cum[s.last.expect("closed") as usize])
-            .fold(None, |m: Option<f64>, x| Some(m.map_or(x, |m| if x > m { x } else { m })))
+            .fold(None, |m: Option<f64>, x| {
+                Some(m.map_or(x, |m| if x > m { x } else { m }))
+            })
             .unwrap_or(at_end)
             - at_end;
         if covered < REFINE_M && c.cum.last().expect("frames") - at_end < REFINE_MAX_M {
@@ -1282,7 +1323,11 @@ impl ShadowCore {
             (first, second)
         } else {
             let l: Vec<Submap> = look.iter().map(|s| (*s).clone()).collect();
-            let d = l.iter().cloned().chain(after.iter().map(|s| (*s).clone())).collect();
+            let d = l
+                .iter()
+                .cloned()
+                .chain(after.iter().map(|s| (*s).clone()))
+                .collect();
             (l, d)
         };
         self.chunk_mut().refine = None;
@@ -1366,7 +1411,10 @@ impl ShadowCore {
             let j = PyJson::Dict(vec![
                 ("vote".into(), PyJson::floats(&vote)),
                 ("look_fit".into(), PyJson::opt_floats(a.as_ref().map(|p| &p[..]))),
-                ("driven_fit".into(), PyJson::opt_floats(b.as_ref().map(|p| &p[..]))),
+                (
+                    "driven_fit".into(),
+                    PyJson::opt_floats(b.as_ref().map(|p| &p[..])),
+                ),
                 ("used".into(), PyJson::Bool(ok)),
                 ("reason".into(), PyJson::Str(why)),
                 ("look_submaps".into(), PyJson::Int(look_subs.len() as i64)),
@@ -1450,7 +1498,9 @@ impl ShadowCore {
                 mapstore::save(dir.join(format!("chunk_{k}.npz")), &own)?;
             }
             if !confirmed {
-                let p = self.maps_dir.join(format!("{}.unmerged-{stamp}-{k}.npz", self.home));
+                let p = self
+                    .maps_dir
+                    .join(format!("{}.unmerged-{stamp}-{k}.npz", self.home));
                 // placed by an image vote alone, or not
                 m.meta.as_object_mut().expect("a dict").insert("T".into(), t_json);
                 mapstore::save(&p, &m)?;
@@ -1503,7 +1553,9 @@ impl ShadowCore {
                     o.insert("home".into(), json!(self.home));
                 }
             }
-            if let (true, Some(camera), Some(db)) = (self.xfeat.is_some(), self.camera.as_ref(), home.places.as_mut()) {
+            if let (true, Some(camera), Some(db)) =
+                (self.xfeat.is_some(), self.camera.as_ref(), home.places.as_mut())
+            {
                 // the 3D points of this run's map images for the PnP relocalisation (see slam_shadow.py): the
                 // saved map's images keep theirs, and a chunk's images built at an earlier save of this run keep
                 // theirs too (kept in the image's own frame, moved to its current pose)
@@ -1520,20 +1572,17 @@ impl ShadowCore {
                 }
                 let n_lm = match &self.hooks.build_landmarks {
                     Some(h) => h(db, self.camera.as_ref(), &todo),
-                    None => build_landmarks(
-                        db,
-                        camera,
-                        &GeoParams::default(),
-                        640,
-                        Some(&todo),
-                    ),
+                    None => build_landmarks(db, camera, &GeoParams::default(), 640, Some(&todo)),
                 };
                 for (k, n0, idx) in &spans {
                     // the ones just built, kept for the next save
                     let built = self.lms.entry(*k).or_default();
                     for (pos, j) in idx.iter().enumerate() {
                         if !built.contains_key(j) {
-                            built.insert(*j, lm_moved(db.lms[n0 + pos].as_deref(), db.poses[n0 + pos], true));
+                            built.insert(
+                                *j,
+                                lm_moved(db.lms[n0 + pos].as_deref(), db.poses[n0 + pos], true),
+                            );
                         }
                     }
                 }
@@ -1567,10 +1616,19 @@ impl ShadowCore {
 
     /// The saved map without the submaps this run's cover (trim); the previous run's kept; None: unchanged.
     /// The first time a home loses submaps, its file as it was is copied to <home>.before-trim.npz.
-    fn trimmed(&self, merged: &[(usize, SavedMap<PlaceDB>, Vec<usize>)]) -> Result<Option<SavedMap<PlaceDB>>, String> {
+    fn trimmed(
+        &self,
+        merged: &[(usize, SavedMap<PlaceDB>, Vec<usize>)],
+    ) -> Result<Option<SavedMap<PlaceDB>>, String> {
         let saved = self.saved.as_deref().expect("a saved map");
-        let subs: Vec<Submap> = merged.iter().flat_map(|(_, m, _)| m.submaps.iter().cloned()).collect();
-        let poses: Vec<Pose3> = merged.iter().flat_map(|(_, m, _)| m.poses.iter().copied()).collect();
+        let subs: Vec<Submap> = merged
+            .iter()
+            .flat_map(|(_, m, _)| m.submaps.iter().cloned())
+            .collect();
+        let poses: Vec<Pose3> = merged
+            .iter()
+            .flat_map(|(_, m, _)| m.poses.iter().copied())
+            .collect();
         let runs_meta: Vec<String> = saved
             .meta
             .get("runs")
@@ -1687,8 +1745,10 @@ impl SlamShadow {
         // or onnxruntime, the ORB votes as before
         let mut xfeat: Option<Box<dyn FeatureExtractor + Send>> = None;
         if scfg.reloc == "geo" {
-            let missing =
-                format!("slam: reloc 'geo' needs {} and the camera calibration: ORB votes instead", scfg.xfeat_model);
+            let missing = format!(
+                "slam: reloc 'geo' needs {} and the camera calibration: ORB votes instead",
+                scfg.xfeat_model
+            );
             if camera.is_some() && Path::new(&scfg.xfeat_model).exists() {
                 match make_xfeat(&scfg.xfeat_model, scfg.xfeat_width.max(0) as usize) {
                     Ok(x) => xfeat = Some(x),

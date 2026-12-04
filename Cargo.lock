@@ -373,6 +373,7 @@ dependencies = [
  "serde_json",
  "toml",
  "zip",
+ "zune-jpeg",
 ]
 
 [[package]]
