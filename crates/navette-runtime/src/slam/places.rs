@@ -179,8 +179,8 @@ pub fn train_from_images(
                 .unwrap_or_default();
             let stem = base.rsplit_once('.').map(|(a, _)| a).unwrap_or(&base);
             let last = stem.rsplit('_').next().unwrap_or(stem);
-            // Python's str.isalpha(): not empty, letters only
-            !(!last.is_empty() && last.chars().all(char::is_alphabetic))
+            // kept unless Python's str.isalpha() (not empty, letters only)
+            last.is_empty() || !last.chars().all(char::is_alphabetic)
         })
         .collect();
     let mut rng = Generator::new(0);

@@ -1141,10 +1141,7 @@ fn test_a_panic_in_the_loop_still_stops_parks_and_writes_meta() {
     wait(&|| ctrl.lock().unwrap().is_some(), "the controller");
     let c = ctrl.lock().unwrap().clone().unwrap();
     assert!(c.start().0);
-    wait(
-        &|| c.state() == CtrlState::Driving && c.sent().0 > 0.0,
-        "driving",
-    );
+    wait(&|| c.state() == CtrlState::Driving && c.sent().0 > 0.0, "driving");
     armed.store(true, Ordering::SeqCst);
     let r = handle.join().expect("run() returns, it does not panic");
     assert!(
@@ -1153,9 +1150,14 @@ fn test_a_panic_in_the_loop_still_stops_parks_and_writes_meta() {
     );
     assert_eq!(c.state(), CtrlState::Idle); // stopped, then parked by the exit path
     let calls = fake.fake_base().calls();
-    let i_stop = calls.iter().rposition(|k| matches!(k, Call::Stop)).expect("a Stop");
-    assert!(calls[i_stop..].iter().any(|k| matches!(k, Call::Park)), "{calls:?}");
-    let meta: Value =
-        serde_json::from_str(&std::fs::read_to_string(out.join("meta.json")).unwrap()).unwrap();
+    let i_stop = calls
+        .iter()
+        .rposition(|k| matches!(k, Call::Stop))
+        .expect("a Stop");
+    assert!(
+        calls[i_stop..].iter().any(|k| matches!(k, Call::Park)),
+        "{calls:?}"
+    );
+    let meta: Value = serde_json::from_str(&std::fs::read_to_string(out.join("meta.json")).unwrap()).unwrap();
     assert!(meta.get("steps").is_some() && meta.get("frames").is_some());
 }
