@@ -43,6 +43,15 @@ impl PyController {
         })
     }
 
+    /// Forget an exception left by an earlier base call: in a run the Rust command thread ticks (not
+    /// PyController.tick, which clears it), and START / STOP must raise only what their own call raised
+    /// (Python's controller logged a tick's exception, halted and forgot it).
+    fn clear_other(&self) {
+        if let Some(b) = &self.base {
+            b.take_other();
+        }
+    }
+
     fn raise_other(&self) -> PyResult<()> {
         match self.base.as_ref().and_then(|b| b.take_other()) {
             Some(e) => Err(e),
@@ -222,6 +231,7 @@ impl PyController {
 
     /// START: (ok, message).
     fn start(&self, py: Python<'_>) -> PyResult<(bool, String)> {
+        self.clear_other();
         let r = py.detach(|| self.inner.start());
         self.raise_other()?;
         Ok(r)
@@ -230,6 +240,7 @@ impl PyController {
     /// STOP (page, stop button, exploration finished, exit): Base.stop() now, park once it has stopped.
     #[pyo3(signature = (reason="STOP"))]
     fn stop(&self, py: Python<'_>, reason: &str) -> PyResult<()> {
+        self.clear_other();
         py.detach(|| self.inner.stop(reason));
         self.raise_other()
     }
