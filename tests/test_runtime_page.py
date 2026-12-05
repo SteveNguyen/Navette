@@ -60,6 +60,30 @@ def test_poll_period_follows_the_page_timeout():
     assert "setInterval(poll, 200)" in TestClient(app).get("/").text
 
 
+# sha256 of page_html(timeout_s, preview_s) as page.py served it before the page moved to the Rust runtime
+# (crates/navette-runtime assets/page.html, src/page.rs): the page served stays byte-identical. Covers the
+# rounding ties (round half to even: a preview every 1.5 or 2.5 polls is every 2nd; a 0.5 ms poll is 0), the
+# microduck's preview_s 0.08 (under a poll: every poll) and a page dead-man off (0) or negative.
+PAGE_SHA256 = [
+    (2.0, 2.0, "813d24475e74d57afbee7628ef7bdf321db0b7a2b0bc0d8e2603165dbf5c7023"),
+    (0.4, 2.0, "fffe7c5cc11470a68b808d213489a59ed787238330865a803836b06434ab6bd9"),
+    (0.8, 1.0, "44d2271b4b83f07ed390d7e203e4a7d5a4761c665e06b637b1a7879b09d4517c"),
+    (0.0, 2.0, "813d24475e74d57afbee7628ef7bdf321db0b7a2b0bc0d8e2603165dbf5c7023"),
+    (30.0, 0.08, "2ddd8c413c336f168cdfa1ffe3cb32a0dc3234b36fa2468963a489abbb526909"),
+    (2.0, 0.08, "2ddd8c413c336f168cdfa1ffe3cb32a0dc3234b36fa2468963a489abbb526909"),
+    (2.0, 0.75, "77fbf4b787a3f400e1eea3568f2cc81445072e51d4d7ecf67ad17e8b4d6b1bc7"),
+    (2.0, 1.25, "77fbf4b787a3f400e1eea3568f2cc81445072e51d4d7ecf67ad17e8b4d6b1bc7"),
+    (0.002, 1.0, "eb0ef9532b05ea06865480e0bc76baad7945e49aab73fb101a2da6513651882d"),
+    (-1.0, 3.0, "a6db42a4d7798974b89a05db0117b39fc9f51bb40d82a651400dbb55cd730993"),
+]
+
+
+@pytest.mark.parametrize("timeout_s,preview_s,sha", PAGE_SHA256)
+def test_the_page_served_is_byte_identical_to_the_python_one(timeout_s, preview_s, sha):
+    import hashlib
+
+    assert hashlib.sha256(page.page_html(timeout_s, preview_s).encode()).hexdigest() == sha
+
 ZOOM_SCENARIOS = """
 const v0 = {s: 2, tx: 10, ty: -20};
 const pic = (v, px, py) => [(px - v.tx) / v.s, (py - v.ty) / v.s];  // the picture's point under a screen point

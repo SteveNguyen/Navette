@@ -1,12 +1,14 @@
 //! Running the loop on a robot and controlling it: the Rust form of `python/navette/runtime/cli.py`
 //! (`run_robot`, `load_config`, its options) and of the status page's API (`page.py` `add_routes`), without
-//! the HTTP server and the page itself (not ported: an embedding daemon serves its own).
+//! the HTTP server: an embedding daemon serves the page from its own, answering each request with
+//! [`RuntimeHandle::serve`] (the page, its routes and the preview picture: [`crate::page`]).
 //!
 //! ```text
 //! let handle = Runtime::spawn(robot, &cfg, options)?;   // the loop in its perception thread, nothing moves
 //! handle.control(Control::Start { mode: None });        // POST /api/start
 //! let s = handle.poll();                                // GET /api/status: the page's heartbeat + status
 //! handle.control(Control::Stop);                        // POST /api/stop
+//! let r = handle.serve(&page::Request { method, path, content_type, body }); // any page route
 //! handle.shutdown()?;                                   // stop, park, close: the end of run_robot
 //! ```
 //!
@@ -30,6 +32,7 @@ use crate::controller::{Controller, CtrlState, Log, Snapshot};
 use crate::interfaces::Robot;
 use crate::keyframes::KeyframeSelector;
 use crate::nav_loop::{self, locked, Joystick, RunArgs, RunError, SharedStatus, StatusSnapshot, View};
+use crate::page::{self, PageServer};
 use crate::slam::shadow::{ShadowOptions, SlamShadow};
 use crate::slam::SharedSlam;
 use crate::up::default_up_filter;
@@ -442,6 +445,7 @@ impl Runtime {
         }
         let stop = Arc::new(AtomicBool::new(false));
         let (page_tx, page_rx) = mpsc::channel::<Page>();
+        let page_cfg = cfg.page.clone();
         let cfg = cfg.clone();
         let (stop2, out2, log2) = (stop.clone(), out_dir.clone(), log.clone());
         let keyframes = (options.record == Record::Keyframes).then(KeyframeSelector::default);
@@ -487,7 +491,7 @@ impl Runtime {
             .map_err(RuntimeError::Io)?;
         match page_rx.recv() {
             Ok(page) => Ok(RuntimeHandle {
-                page,
+                server: PageServer::new(page, &page_cfg),
                 stop,
                 thread: Mutex::new(Some(thread)),
                 out_dir,
@@ -504,7 +508,7 @@ impl Runtime {
 
 /// The running loop: control it, read its status, stop it.
 pub struct RuntimeHandle {
-    page: Page,
+    server: PageServer,
     stop: Arc<AtomicBool>,
     thread: Mutex<Option<JoinHandle<Result<(), RunError>>>>,
     out_dir: PathBuf,
@@ -513,27 +517,39 @@ pub struct RuntimeHandle {
 impl RuntimeHandle {
     /// A control (the page's POSTs).
     pub fn control(&self, c: Control) -> ControlReply {
-        self.page.control(c)
+        self.server.page().control(c)
     }
 
     /// GET /api/status: heartbeat (page dead-man) + status.
     pub fn poll(&self) -> StatusReply {
-        self.page.poll()
+        self.server.page().poll()
     }
 
     /// The status, without counting as a heartbeat.
     pub fn snapshot(&self) -> StatusReply {
-        self.page.snapshot()
+        self.server.page().snapshot()
     }
 
     /// The data of the page's preview picture (every page.preview_s), None before the first.
     pub fn view(&self) -> Option<Arc<View>> {
-        locked(&self.page.status).view.clone()
+        locked(&self.server.page().status).view.clone()
+    }
+
+    /// One request of the status page (any route: [`crate::page`] lists them), answered: the embedding
+    /// daemon's HTTP server sends back the response's status, headers and body.
+    pub fn serve(&self, req: &page::Request) -> page::Response {
+        self.server.handle(req)
+    }
+
+    /// The preview picture (JPEG) of the latest [`View`] (GET /api/preview.jpg), drawn once per View; None
+    /// before the first.
+    pub fn preview_jpeg(&self) -> Option<Arc<Vec<u8>>> {
+        self.server.preview_jpeg()
     }
 
     /// The controller, the loop's status and the joystick, for another START / STOP source.
     pub fn page(&self) -> &Page {
-        &self.page
+        self.server.page()
     }
 
     /// The run folder.
