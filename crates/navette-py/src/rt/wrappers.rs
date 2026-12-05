@@ -463,7 +463,8 @@ impl Head for PyHead {
                 return false;
             }
             match o.call_method1("look_yaw", (yaw,)) {
-                Ok(v) => v.is_truthy().unwrap_or(false),
+                // Python's Head.look_yaw returns None: done (an explicit False: cannot)
+                Ok(v) => v.is_none() || v.is_truthy().unwrap_or(false),
                 Err(e) => {
                     self.errs.set(e);
                     false

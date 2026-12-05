@@ -187,3 +187,24 @@ def test_replace_and_command_line_overrides():
     plain = cli.load_config(cli.build_parser().parse_args(["--robot", str(ROBOT_TOML), "--out", "x"]))
     assert plain == config.load(ROBOT_TOML)
     assert cfg.as_dict()["safety"]["decel"] == 0.64
+
+
+SURVEY = ("\n[survey]\nenabled = true\nstill_s = 1.0\nstill_v = 0.02\nstill_w = 0.05\nevery_m = 1.5\n"
+          "every_deg = 0.0\nyaw_deg = 90.0\nsettle_s = 0.5\n")
+
+
+def test_survey_table_parses_with_its_optional_keys(tmp_path):
+    """[survey] (the runtime's): n_frames and the new keys may be left out (the discrete survey of before); the
+    microduck's sweep, half turn and map_moving parse; read back through as_dict (no attribute in Python)."""
+    p = tmp_path / "robot.toml"
+    text = ROBOT_TOML.read_text()
+    p.write_text(text + SURVEY)
+    s = config.load(p).as_dict()["survey"]
+    assert (s["n_frames"], s["yaw_rate_dps"], s["turn_deg"], s["turn_w"], s["map_moving"]) == (1, 0.0, 0.0, 0.5, False)
+    p.write_text(text + SURVEY + "yaw_rate_dps = 60.0\nturn_deg = 180.0\nturn_w = 0.6\nmap_moving = true\n")
+    s = config.load(p).as_dict()["survey"]
+    assert (s["yaw_rate_dps"], s["turn_deg"], s["turn_w"], s["map_moving"]) == (60.0, 180.0, 0.6, True)
+    p.write_text(text + SURVEY + "turn_w = 0.0\n")
+    with pytest.raises(ValueError, match="turn_w"):
+        config.load(p)
+    assert "survey" not in config.load(ROBOT_TOML).as_dict(), "absent: off, as before"

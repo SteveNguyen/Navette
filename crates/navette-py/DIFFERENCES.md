@@ -39,7 +39,10 @@ Config (`navette.config`)
 - The sections and `Config` are frozen value classes, not dataclasses: `dataclasses.fields / asdict / replace`
   do not take them. They have `_fields`, equality, repr, pickling; `Config.replace(section, **values)` and
   `Config.as_dict()` as before. Sections are not hashable.
-- A `[survey]` table (the Rust runtime's head survey) is accepted; Python refused it as an unknown table.
+- A `[survey]` table (the Rust runtime's head survey, with its optional `yaw_rate_dps`, `turn_deg`, `turn_w`,
+  `map_moving`) is accepted and kept; Python refused it as an unknown table. It is not shown as an attribute.
+- `Head.look_yaw` returning None counts as done (the microduck's `DuckHead`); only an explicit False, or no
+  `look_yaw` at all, says the head cannot turn.
 - The messages are Python's, syntax errors included (the file is read with `tomllib` first); the suite's 70+
   broken configs give the same text (equivalence test).
 

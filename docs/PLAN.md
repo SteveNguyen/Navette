@@ -245,10 +245,22 @@ robots that run it without Python. Each is off unless a robot's config asks for 
   enabled`, a navigator step adds its frame to the map only when the base has been still for `still_s` (no
   command sent, odometry under `still_v` / `still_w`; core: `Navigator::set_mapping`, on by default so the
   goldens are unchanged); while it drives it plans on that map and checks its commands against it and its
-  scan. Every `every_m` driven or `every_deg` turned, and at each START, it holds still and looks ahead, then
-  `yaw_deg` to each side with the head (`Head::look_yaw`), `n_frames` frames each into the map
-  (`Navigator::observe`). The navigator's clock leaves the surveys out, so an explorer is not "blocked" by one.
-  A head that is there for the survey alone says so (`Head::glances` false) and no glance runs.
+  scan. `map_moving = true` maps while it drives too (a gait that steadies the head); the surveys still
+  happen. Every `every_m` driven or `every_deg` turned, and at each START (never in teleop; a STOP cancels a
+  survey and sends the head back), it holds still and looks around,
+  every look's frame into the map only (`Navigator::observe`):
+  - `yaw_rate_dps = 0` (default): ahead, then `yaw_deg` to each side with the head (`Head::look_yaw`),
+    `n_frames` frames each;
+  - `yaw_rate_dps > 0` (the microduck's, ported from its Python runtime): ahead for `settle_s`, then a
+    continuous sweep ahead -> left -> right -> ahead at `yaw_rate_dps`, every still frame mapped, the head
+    back (checked, one retry);
+  - `turn_deg > 0` (default 0): then a turn in place, left, through the controller (up to `turn_w`, slower
+    over the last 30°, done within 5°, a timeout with a note), its frames on the page but not in the map,
+    and a second look once still.
+
+  The navigator's clock leaves the surveys out, so an explorer is not "blocked" by one. A head that is there
+  for the survey alone says so (`Head::glances` false) and no glance runs. `n_frames`, `yaw_rate_dps`,
+  `turn_deg`, `turn_w` and `map_moving` may be left out (their defaults are the survey of before).
 - **Goto without SLAM**: offered without a SLAM shadow, the goal in the navigator's odometry frame
   (`Goto::update_odometry`); Python offers goto with a SLAM shadow only.
 - **`config::parse`**: a config's text, for a daemon that carries its robot config in its binary.

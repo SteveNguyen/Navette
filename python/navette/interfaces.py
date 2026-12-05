@@ -145,6 +145,14 @@ class Head(Protocol):
     def is_back(self) -> bool:
         """Measured: the head is at the navigation pose."""
 
+    # Optional (looked up with getattr, so an adapter without them is unchanged; the runtime's Head trait):
+    #   glances: bool = True        False: the head cannot look down at the blind zone; no glance (the [survey]
+    #                               may still turn it). look_down is then never called.
+    #   look_yaw(yaw: float)        Start turning the camera to yaw rad (positive: left) from the navigation
+    #                               pose, without blocking; called every frame of a [survey] sweep with a slowly
+    #                               moving target. Returns None (done) or False (this head cannot turn).
+    #                               look_back() returns it ahead, is_back() measures it.
+
 
 class Robot(Protocol):
     """What an adapter module's open(...) returns."""
