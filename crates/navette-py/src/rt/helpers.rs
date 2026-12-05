@@ -9,8 +9,8 @@ use pyo3::prelude::*;
 use pyo3::types::PyList;
 
 use navette_runtime::{
-    glance as rg, handling as rh, keyframes as rk, localization as rl, pitch_check as rp, rays as rr,
-    stuck_check as rs, up as ru,
+    glance as rg, handling as rh, keyframes as rk, localization as rl, page as rpage, pitch_check as rp,
+    rays as rr, stuck_check as rs, up as ru,
 };
 
 use super::interfaces::{image_from_py, imu_samples_from_py, odometry_from_py};
@@ -556,7 +556,30 @@ impl PyLiveUp {
     }
 }
 
+// ---------------------------------------------------------------------------------------------- page
+
+/// The status page for a config's page.timeout_s and page.preview_s, as served (navette-runtime `page`: the
+/// one source of the page, assets/page.html).
+#[pyfunction]
+#[pyo3(signature = (timeout_s=2.0, preview_s=2.0))]
+fn page_html(timeout_s: f64, preview_s: f64) -> String {
+    rpage::page_html(timeout_s, preview_s)
+}
+
+/// Poll period (s) of the page for a page dead-man of timeout_s.
+#[pyfunction]
+fn page_poll_period(timeout_s: f64) -> f64 {
+    rpage::poll_period(timeout_s)
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(page_html, m)?)?;
+    m.add_function(wrap_pyfunction!(page_poll_period, m)?)?;
+    m.add("page_TEMPLATE", rpage::TEMPLATE)?;
+    m.add("page_POLL_S", rpage::POLL_S)?;
+    m.add("page_JOY_MS", rpage::JOY_MS)?;
+    m.add("page_STOP_RETRY_MS", rpage::STOP_RETRY_MS)?;
+    m.add("page_STOP_TRY_MS", rpage::STOP_TRY_MS)?;
     m.add("MASK_W", rr::MASK_W)?;
     m.add("MASK_H", rr::MASK_H)?;
     m.add_function(wrap_pyfunction!(mask_rays, m)?)?;

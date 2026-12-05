@@ -16,8 +16,9 @@
 //! Differences in form only (behaviour is Python's):
 //!   - the navigator is a trait object ([`Nav`]): the core's Navigator, a test double, or a wrapper
 //!     (RelocLook), as Python duck-types them;
-//!   - the status page's preview picture (OpenCV, preview.py) is not drawn: the status keeps the data it was
-//!     drawn from ([`View`]), refreshed at the same moments (every page.preview_s);
+//!   - the status page's preview picture (OpenCV, preview.py) is not drawn here: the status keeps the data it
+//!     is drawn from ([`View`]), refreshed at the same moments (every page.preview_s); [`crate::preview`]
+//!     draws it (on demand: `page::PageServer`);
 //!   - time comes from a [`LoopTime`] (system by default): a deterministic harness steps it, as the Python
 //!     harness (tools/differential) swaps `loop.time`.
 
@@ -494,6 +495,15 @@ pub struct View {
     pub pitch: f64,
     /// the preview's caption: "<state> sent v .. w .. <hz> Hz"
     pub text: String,
+    // Rust: the rest of what preview.py draws (crate::preview), added to the data Python's loop handed over
+    /// the step's scan (the map's scan ends)
+    pub scan: Option<ScanView>,
+    /// the planner's frontier cells and path at the step (map frame)
+    pub frontier: Vec<Point2>,
+    pub path: Option<Vec<Point2>>,
+    /// the frame's picture (Frame::image), None for an adapter without one (the preview: the mask on grey)
+    #[serde(skip)]
+    pub image: Option<itf::Image>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -2095,6 +2105,10 @@ pub fn run(
                         hz,
                         if dry_run { " DRY" } else { "" }
                     ),
+                    scan: Some(ScanView::from(&scan)),
+                    frontier: nav.frontier_vec().unwrap_or_default(),
+                    path: nav.path_vec(),
+                    image: frame.image.clone(),
                 };
                 if let Some(h) = on_view.as_mut() {
                     h(&view, nav.as_ref(), &scan);

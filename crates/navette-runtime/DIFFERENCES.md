@@ -148,3 +148,22 @@ frames, published corrections, votes.json / refine.json, matches.csv (byte-equal
   build_landmarks, refine_agree, refine, locate, reloc_worker factory) and `ShadowCore::trim` (TRIM). A test
   helper's PlaceDB landmarks must have one row per XFeat keypoint (the Python saves a mismatched array as is;
   the npz writer refuses it).
+
+## Status page (`src/page.rs`, `src/preview.rs`)
+
+Ports of `navette/runtime/page.py` (its routes, `add_routes`) and `navette/runtime/preview.py`.
+
+- **The page itself is shared**, not ported: `assets/page.html` is the one source, and page.py serves it from the
+  bindings (`_rt.page_html`). `tests/test_runtime_page.py` checks its sha256 against the page.py of before the
+  move for several configs (byte-identical).
+- **Routes** (`PageServer::handle`): the same codes and JSON bodies, with these differences on bodies the two
+  JSON parsers read differently: Python's json takes NaN / Infinity literals (then "must be finite numbers",
+  400), serde_json refuses them (then the "expected {...}" 400); a "mode" that is neither a string nor null is
+  refused as not offered with a Python-like repr of the JSON value. The 503 bodies say `text/plain` (Starlette
+  sends none). A NaN in the status is `null` (Starlette's JSON refuses NaN: a 500).
+- **The preview picture**: drawn from the `View` (scan, frontier, path and the frame's picture added to it) on
+  demand, once per View, in the thread that serves GET /api/preview.jpg, where the Python loop draws it in the
+  perception thread every page.preview_s. A frame without a picture gets the floor mask on grey 60, as the
+  microduck branch's preview.py (this branch's Python skips the preview then). On a synthetic View (picture
+  with both masks, and no picture) the picture was pixel-identical to preview.py under OpenCV 5.1, caption
+  included; the JPEG bytes are navette-vision's encoder's (see navette-vision DIFFERENCES.md).
