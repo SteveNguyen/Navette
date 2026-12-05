@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/navette-core", "crates/navette-py", "crates/navette-runtime"]
+members = ["crates/navette-core", "crates/navette-py", "crates/navette-runtime", "crates/navette-vision"]
 # `cargo test` / `cargo build` at the root act on the pure-Rust crates only (the core and the Rust runtime): the
 # bindings crate is an extension module (needs a Python interpreter to link) and is built by maturin.
-default-members = ["crates/navette-core", "crates/navette-runtime"]
+default-members = ["crates/navette-core", "crates/navette-runtime", "crates/navette-vision"]
 
 [workspace.package]
 version = "0.1.0"

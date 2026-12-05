@@ -1,8 +1,9 @@
 # Navette
 
 A small navigation stack for robots with one camera: from a floor mask to a safe base command. A Rust core
-with Python bindings, light enough for a Raspberry Pi CM4; a Python runtime around it (loop, START / STOP,
-watchdogs, logs, replay, phone page); one adapter and one config file per robot. First robot: Reachy Mini on
+and runtime (loop, START / STOP, watchdogs, logs, replay, SLAM shadow) with Python bindings, light enough for a
+Raspberry Pi CM4; a Python package around them (robot adapters, command line, phone page); one adapter and one
+config file per robot. First robot: Reachy Mini on
 the Poussah self-balancing base. Plan and decisions: [docs/PLAN.md](docs/PLAN.md).
 
 What it does each frame: floor mask -> per-bearing scan (a virtual laser scan) -> occupancy grid ->
@@ -14,12 +15,16 @@ velocity smoother -> (v, w).
     crates/navette-core/     the core: pure Rust, no dependency (scan, occupancy grid, collision monitor,
                              velocity smoother, attitude, tilt trust, frontier exploration, arc controller,
                              navigator)
-    crates/navette-py/       PyO3 bindings (abi3 wheel): module navette._core, re-exported by navette
-    python/navette/          Python package
+    crates/navette-runtime/  the runtime in Rust: loop, controller, replay, config, SLAM (src/slam)
+    crates/navette-vision/   the image functions the runtime and SLAM need (pure Rust, OpenCV-equal)
+    crates/navette-py/       PyO3 bindings (abi3 wheel): module navette._core (core), _core._rt (runtime),
+                             _core._slam (SLAM), re-exported by the python/navette modules
+    python/navette/          Python package: re-exports of the bindings, adapters, command line, phone page
       interfaces.py            the robot contract: Camera, Imu, Base, optional Head
       config.py                robot config (TOML) -> typed parameters
       rays.py                  viewing rays of an OpenCV-calibrated camera (the core takes rays, not a lens model)
-      runtime/                 generic loop, controller, replay, status page, command line
+      runtime/                 generic loop, controller, replay, SLAM shadow (bindings), status page, command line
+      slam/                    SLAM front end, maps, relocalisation (bindings) and their command-line tools
       robots/reachy_poussah/   the adapter of the first robot
       testing/                 fake robot, conformance checks for an adapter
     robots/reachy_poussah.toml  the first robot's config

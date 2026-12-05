@@ -765,7 +765,7 @@ fn simulate(
     let mut nav = nav_loop::new_navigator(cfg, behaviour, cfg.behaviour.forward_v, true).unwrap();
     let (mut outs, mut t_prev): (Vec<NavOut>, Option<f64>) = (Vec::new(), None);
     let t_end = clock.now() + seconds;
-    while clock.now() < t_end && !(!outs.is_empty() && ctrl.state() == CtrlState::Idle) {
+    while clock.now() < t_end && (outs.is_empty() || ctrl.state() != CtrlState::Idle) {
         clock.advance(0.05);
         if let Some(mut frame) = camera.read().unwrap() {
             loc.update(base.odometry().as_ref(), None);

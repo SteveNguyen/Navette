@@ -1,7 +1,10 @@
 # Navette: notes for coding agents
 
-Navette is a navigation stack for small robots with one camera: a Rust core (`crates/navette-core`), PyO3
-bindings (`crates/navette-py`, module `navette._core`) and a Python runtime (`python/navette`). First robot:
+Navette is a navigation stack for small robots with one camera, in Rust: the core (`crates/navette-core`), the
+runtime and its SLAM (`crates/navette-runtime`, pure-Rust image functions in `crates/navette-vision`), and PyO3
+bindings of all three (`crates/navette-py`, module `navette._core`, runtime `navette._core._rt`, SLAM
+`navette._core._slam`). The Python package (`python/navette`) re-exports the bindings and holds the robot
+adapters, the command line, the phone page (FastAPI) and the CLI tools' glue. First robot:
 Reachy Mini on the Poussah self-balancing base. Start with `README.md`, then `docs/PLAN.md` (design, decisions,
 deliberate behaviour choices) and `docs/INSTALL.md` (laptop, robot, running, troubleshooting).
 
@@ -21,7 +24,7 @@ deliberate behaviour choices) and `docs/INSTALL.md` (laptop, robot, running, tro
 ```bash
 uv sync                                   # builds the extension (rebuilds when Rust sources change)
 uv run pytest -q tests                    # ~1.5 min, no hardware; must stay green
-cargo test                                # core unit tests
+cargo test --release --workspace --exclude navette-py   # core, runtime, SLAM, vision tests
 cargo clippy --workspace --all-targets -- -D warnings && cargo fmt --check
 uv tool run --with ziglang maturin build --release --target aarch64-unknown-linux-gnu --zig \
     -m crates/navette-py/Cargo.toml       # the robot's wheel (see docs/INSTALL.md)
@@ -36,6 +39,9 @@ uv tool run --with ziglang maturin build --release --target aarch64-unknown-linu
   `navette.testing.conformance`.
 - Names follow Nav2 where it has an equivalent (scan, occupancy grid, collision monitor, velocity smoother,
   controller, navigator).
+- An algorithm goes in Rust (`navette-runtime` / `navette-core`), bound in `crates/navette-py`; a
+  `python/navette` module re-exports it. `tests/equivalence/` compares the Rust with the Python it replaced
+  (kept in `tests/equivalence/legacy/navette_legacy`); `crates/navette-*/DIFFERENCES.md` lists what differs.
 - Comment the why of non-obvious code (frames, units, measured facts). Keep changes minimal.
 - Frames: x forward, y left, theta counter-clockwise; metres, seconds, radians; `time.monotonic` clock.
 

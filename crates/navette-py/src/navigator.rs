@@ -117,16 +117,16 @@ impl PyNavOut {
 /// during such a call raises RuntimeError.
 #[pyclass(name = "Navigator", module = "navette")]
 pub struct PyNavigator {
-    inner: Navigator,
+    pub(crate) inner: Navigator,
     /// The map as a Python object. It holds the grid between calls; `with` lends it to `inner`, which keeps
     /// a one-cell grid meanwhile.
-    grid: Py<PyOccupancyGrid>,
+    pub(crate) grid: Py<PyOccupancyGrid>,
 }
 
 impl PyNavigator {
     /// Run `f` on the navigator, its grid in place, without the GIL (see lib.rs). The grid object stays
     /// mutably borrowed meanwhile: it holds the stand-in grid, which nobody must read.
-    fn with<R: Send>(&mut self, py: Python<'_>, f: impl FnOnce(&mut Navigator) -> R + Send) -> R {
+    pub(crate) fn with<R: Send>(&mut self, py: Python<'_>, f: impl FnOnce(&mut Navigator) -> R + Send) -> R {
         let mut grid = self.grid.borrow_mut(py);
         std::mem::swap(self.inner.grid_mut(), &mut grid.inner);
         let inner = &mut self.inner;

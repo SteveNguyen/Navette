@@ -8,6 +8,22 @@
 //! turn, a navigator wrapper) and the pose helpers `compose` / `inverse` / `wrap` (slam/metrics.py) that
 //! `loop.Goto` uses.
 
+pub mod data;
+pub mod extract;
+pub mod frontend;
+pub mod georeloc;
+pub mod live;
+pub mod mapstore;
+pub mod maptools;
+pub mod metrics;
+pub mod npz;
+pub mod places;
+pub mod reloc;
+pub mod reloc_worker;
+pub mod shadow;
+pub mod view;
+pub mod xfeat;
+
 use std::f64::consts::PI;
 use std::sync::{Arc, Mutex};
 
@@ -18,7 +34,7 @@ use navette_core::scan::Scan;
 use crate::config::Slam as SlamCfg;
 use crate::interfaces::ImuSample;
 use crate::nav_loop::{Nav, NavOut};
-use crate::numpy::py_mod;
+use crate::numpy::{cos_sin, py_mod};
 
 /// A pose (x, y, theta) as slam/metrics.py's arrays (..., 3).
 pub type Pose3 = [f64; 3];
@@ -30,7 +46,7 @@ pub fn wrap(a: f64) -> f64 {
 
 /// a o b: b expressed in a's frame, put in a's parent frame (slam/metrics.py `compose`).
 pub fn compose(a: Pose3, b: Pose3) -> Pose3 {
-    let (c, s) = (a[2].cos(), a[2].sin());
+    let (c, s) = cos_sin(a[2]);
     [
         a[0] + c * b[0] - s * b[1],
         a[1] + s * b[0] + c * b[1],
@@ -40,7 +56,7 @@ pub fn compose(a: Pose3, b: Pose3) -> Pose3 {
 
 /// slam/metrics.py `inverse`.
 pub fn inverse(a: Pose3) -> Pose3 {
-    let (c, s) = (a[2].cos(), a[2].sin());
+    let (c, s) = cos_sin(a[2]);
     [-c * a[0] - s * a[1], s * a[0] - c * a[1], wrap(-a[2])]
 }
 
@@ -103,7 +119,7 @@ pub trait Slam: Send {
 /// The SLAM shared between the loop and a RelocLook (Python shares the object).
 pub type SharedSlam = Arc<Mutex<Box<dyn Slam>>>;
 
-/// The calls the loop makes on Python's `SlamLive` (slam_live.py): not ported.
+/// The calls the loop makes on Python's `SlamLive` (slam_live.py; the port: live::Live).
 pub trait SlamLive: Send {
     /// A START (keep: the new navigator keeps the map).
     fn start(&mut self, keep: bool);
@@ -239,6 +255,18 @@ impl Nav for RelocLook {
     }
     fn grid_mut(&mut self) -> Option<&mut OccupancyGrid> {
         self.nav.grid_mut()
+    }
+    fn with_grid(&self, f: &mut dyn FnMut(Option<&OccupancyGrid>)) {
+        self.nav.with_grid(f)
+    }
+    fn with_grid_mut(&mut self, f: &mut dyn FnMut(Option<&mut OccupancyGrid>)) {
+        self.nav.with_grid_mut(f)
+    }
+    fn frontier_vec(&self) -> Option<Vec<Point2>> {
+        self.nav.frontier_vec()
+    }
+    fn path_vec(&self) -> Option<Vec<Point2>> {
+        self.nav.path_vec()
     }
     fn target(&self) -> Option<Point2> {
         self.nav.target()

@@ -20,10 +20,17 @@ mod geometry;
 mod navigator;
 mod occupancy_grid;
 mod pose_graph;
+mod rt;
 mod scan;
 mod scan_matcher;
+mod slam_image;
+mod slam_scan;
+mod slam_shadow_py;
+mod slamrt;
 mod state_estimation;
 mod velocity_smoother;
+mod vision;
+mod vision_b;
 
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -38,5 +45,37 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     navigator::register(m)?;
     pose_graph::register(m)?;
     scan_matcher::register(m)?;
+    // the runtime and its SLAM, as submodules (not re-exported by navette/__init__.py's `import *`: their names
+    // start with "_"); the python/navette modules re-export from them
+    let rtm = PyModule::new(m.py(), "_rt")?;
+    rt::register(&rtm)?;
+    m.add_submodule(&rtm)?;
+    let slm = PyModule::new(m.py(), "_slam")?;
+    slamrt::register(&slm)?;
+    m.add_submodule(&slm)?;
+    // hidden: the image relocalisation's port, for its equivalence tests (tests/equivalence/test_image_reloc.py)
+    let sim = PyModule::new(m.py(), "_slam_image")?;
+    slam_image::register(&sim)?;
+    m.add_submodule(&sim)?;
+    // hidden: navette-vision's geometry estimators, for the equivalence tests against cv2
+    let vbm = PyModule::new(m.py(), "_vision_b")?;
+    vision_b::register(&vbm)?;
+    m.add_submodule(&vbm)?;
+    // hidden: the floor-scan SLAM port's equivalence-test bindings (tests/equivalence/test_scan_slam.py)
+    let ssm = PyModule::new(m.py(), "_slam_scan")?;
+    slam_scan::register(&ssm)?;
+    m.add_submodule(&ssm)?;
+    // hidden: the SLAM shadow's port, for its equivalence test (tests/equivalence/test_shadow.py)
+    let shm = PyModule::new(m.py(), "_slam_shadow")?;
+    slam_shadow_py::register(&shm)?;
+    m.add_submodule(&shm)?;
+    // navette-vision, hidden: for the equivalence tests against cv2 (tests/equivalence/test_vision_a.py)
+    let vim = PyModule::new(m.py(), "_vision")?;
+    vision::register(&vim)?;
+    m.add_submodule(&vim)?;
+    // importable as navette._core._rt (`from navette._core._rt import ...`)
+    let modules = m.py().import("sys")?.getattr("modules")?;
+    modules.set_item("navette._core._rt", &rtm)?;
+    modules.set_item("navette._core._slam", &slm)?;
     Ok(())
 }

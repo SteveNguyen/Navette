@@ -30,6 +30,8 @@ use crate::controller::{Controller, CtrlState, Log, Snapshot};
 use crate::interfaces::Robot;
 use crate::keyframes::KeyframeSelector;
 use crate::nav_loop::{self, locked, Joystick, RunArgs, RunError, SharedStatus, StatusSnapshot, View};
+use crate::slam::shadow::{ShadowOptions, SlamShadow};
+use crate::slam::SharedSlam;
 use crate::up::default_up_filter;
 
 /// cli.py `SESSION_RE`: a session name the dataset import can use as is.
@@ -63,9 +65,15 @@ pub struct Options {
     pub session: Option<String>,
     /// `--record`
     pub record: Record,
-    /// `--slam`, `--slam-live`: the SLAM shadow is not ported; refused when set
+    /// `--slam`, `--slam-live`: the SLAM shadow for this run (as load_config; `[slam]` enabled in the config
+    /// does the same)
     pub slam: bool,
     pub slam_live: bool,
+    /// `--home`: the map's name (with [slam]): `<maps_dir>/<home>.npz`
+    pub home: String,
+    /// The onnxruntime library for [slam] reloc = "geo" (XFeat), loaded before the shadow is made; None:
+    /// `ORT_DYLIB_PATH` or the system's (without one, the ORB votes, logged)
+    pub ort_dylib: Option<PathBuf>,
     /// `--dry-run`: nothing moves the base. The adapter must also be opened so (its base only reads), as
     /// cli.py passes dry_run to the adapter's open.
     pub dry_run: bool,
@@ -92,6 +100,8 @@ impl Options {
             record: Record::All,
             slam: false,
             slam_live: false,
+            home: "home".into(),
+            ort_dylib: None,
             dry_run: false,
             no_base: false,
             v_max: None,
@@ -350,11 +360,19 @@ impl Runtime {
     /// `cfg`: from [`load_config`] (or [`config::load`] + [`apply_overrides`]). Returns once the controller
     /// exists (IDLE: nothing moves before a START), or the error that ended the run before that.
     pub fn spawn(robot: Robot, cfg: &Config, options: Options) -> Result<RuntimeHandle, RuntimeError> {
-        if options.slam || options.slam_live || cfg.slam.enabled {
-            return Err(RuntimeError::Config(
-                "[slam]: the SLAM shadow is not ported to the Rust runtime (run the Python one)".into(),
-            ));
+        let mut cfg = cfg.clone();
+        if options.slam || options.slam_live {
+            if cfg.slam.vocab.is_empty() {
+                return Err(RuntimeError::Config(
+                    "--slam: the config has no [slam] table (vocab)".into(),
+                ));
+            }
+            cfg.slam.enabled = true;
         }
+        if options.slam_live {
+            cfg.slam.live = true;
+        }
+        let cfg = &cfg;
         if options.no_base && robot.base.is_some() {
             return Err(RuntimeError::Config(
                 "--no-base: open the robot without its base".into(),
@@ -398,6 +416,30 @@ impl Runtime {
         std::fs::create_dir(&out_dir).map_err(RuntimeError::Io)?; // os.makedirs: refuses an existing folder
         log(&format!("run folder {}", out_dir.display()));
 
+        // cli.py run_robot: the SLAM shadow of --home (threaded, its relocalisations in their own low-priority
+        // thread, inspection files in the run folder; saved at the loop's exit)
+        let mut slam: Option<SharedSlam> = None;
+        if cfg.slam.enabled {
+            #[cfg(feature = "xfeat")]
+            if let Some(d) = &options.ort_dylib {
+                if let Err(e) = crate::slam::xfeat::init_onnxruntime(d) {
+                    log(&format!("slam: onnxruntime not loaded: {e}"));
+                }
+            }
+            let run = out_dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let opts = ShadowOptions {
+                run,
+                threaded: true,
+                out_dir: Some(out_dir.clone()),
+                reloc_process: true,
+                ..ShadowOptions::default()
+            };
+            let sh = SlamShadow::new(cfg, &options.home, log.clone(), opts).map_err(RuntimeError::Config)?;
+            slam = Some(Arc::new(Mutex::new(Box::new(sh) as Box<dyn crate::slam::Slam>)));
+        }
         let stop = Arc::new(AtomicBool::new(false));
         let (page_tx, page_rx) = mpsc::channel::<Page>();
         let cfg = cfg.clone();
@@ -417,6 +459,7 @@ impl Runtime {
             log: log.clone(),
             session: options.session.clone(),
             keyframes,
+            slam,
             ..Default::default()
         };
         let thread = thread::Builder::new()

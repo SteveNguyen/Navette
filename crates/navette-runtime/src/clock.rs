@@ -1,4 +1,4 @@
-//! The runtime's clock: Python's `time.monotonic()` (CLOCK_MONOTONIC, seconds), so that an adapter in another
+//! The runtime's clock: Python's `time.monotonic()` (CLOCK_MONOTONIC on Linux, CLOCK_UPTIME_RAW on macOS; seconds), so that an adapter in another
 //! process (a daemon stamping IMU samples or frames) can be on the same clock as the loop. `perf_counter` is
 //! Python's `time.perf_counter()` (timings only).
 
@@ -16,8 +16,10 @@ mod sys {
 
     #[cfg(target_os = "linux")]
     const CLOCK_MONOTONIC: i32 = 1;
+    // Python's time.monotonic() on macOS is mach_absolute_time(), which is CLOCK_UPTIME_RAW (8), not
+    // CLOCK_MONOTONIC (6): the two differ by the time the machine slept
     #[cfg(target_os = "macos")]
-    const CLOCK_MONOTONIC: i32 = 6;
+    const CLOCK_MONOTONIC: i32 = 8;
 
     pub fn monotonic() -> f64 {
         let mut ts = Timespec {

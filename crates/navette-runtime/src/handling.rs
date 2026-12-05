@@ -1,6 +1,6 @@
 //! Handling detection: was the robot lifted (and maybe carried) while it sat? Port of
 //! `python/navette/runtime/handling.py` (read it for the measurements behind the thresholds). Used by the
-//! SLAM (not ported yet) to decide that the next START relocalises.
+//! SLAM shadow (slam::shadow) to decide that the next START relocalises.
 //!
 //! Use: add_accel(t, norm) per head IMU sample, add_tilt(t, deg) per base tilt reading, set_balancing(bool);
 //! handled says whether a handling was seen since the last clear(); events lists (start, end) times.

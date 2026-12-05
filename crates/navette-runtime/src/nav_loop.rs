@@ -24,6 +24,7 @@
 use std::any::Any;
 use std::fs::File;
 use std::io::{BufWriter, Write};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -203,6 +204,23 @@ pub trait Nav: Send {
     fn path(&self) -> Option<&[Point2]> {
         None
     }
+    /// The map lent to `f` (None: none). The loop reads the map through this, not [`Nav::grid`]: a
+    /// navigator that cannot hand out a reference (one shared with another owner behind a lock, as the
+    /// Python bindings' wrapper of a Python navigator) overrides this pair and the two `_vec` methods.
+    fn with_grid(&self, f: &mut dyn FnMut(Option<&OccupancyGrid>)) {
+        f(self.grid())
+    }
+    fn with_grid_mut(&mut self, f: &mut dyn FnMut(Option<&mut OccupancyGrid>)) {
+        f(self.grid_mut())
+    }
+    /// [`Nav::frontier`], owned.
+    fn frontier_vec(&self) -> Option<Vec<Point2>> {
+        self.frontier().map(<[Point2]>::to_vec)
+    }
+    /// [`Nav::path`], owned.
+    fn path_vec(&self) -> Option<Vec<Point2>> {
+        self.path().map(<[Point2]>::to_vec)
+    }
     /// Some(done) for a RelocLook (Python: the loop's `reloc_look` variable), None otherwise.
     fn reloc_done(&self) -> Option<bool> {
         None
@@ -213,6 +231,39 @@ pub trait Nav: Send {
 
 fn pose2(p: [f64; 3]) -> Pose2 {
     Pose2::new(p[0], p[1], p[2])
+}
+
+/// `f` on the navigator's map ([`Nav::with_grid`]), its result returned.
+pub fn grid_map<R>(nav: &dyn Nav, f: impl FnOnce(Option<&OccupancyGrid>) -> R) -> R {
+    let (mut f, mut r) = (Some(f), None);
+    nav.with_grid(&mut |g| {
+        if let Some(f) = f.take() {
+            r = Some(f(g));
+        }
+    });
+    match r {
+        Some(r) => r,
+        None => f.expect("with_grid called f, or not")(None), // a with_grid that did not call f: no map
+    }
+}
+
+/// `f` on the navigator's map, mutably ([`Nav::with_grid_mut`]), its result returned.
+pub fn grid_map_mut<R>(nav: &mut dyn Nav, f: impl FnOnce(Option<&mut OccupancyGrid>) -> R) -> R {
+    let (mut f, mut r) = (Some(f), None);
+    nav.with_grid_mut(&mut |g| {
+        if let Some(f) = f.take() {
+            r = Some(f(g));
+        }
+    });
+    match r {
+        Some(r) => r,
+        None => f.expect("with_grid_mut called f, or not")(None),
+    }
+}
+
+/// The navigator has a map with an origin (Python: `nav.grid is not None and nav.grid.x0 is not None`).
+fn has_map(nav: &dyn Nav) -> bool {
+    grid_map(nav, |g| g.is_some_and(|g| g.origin().is_some()))
 }
 
 impl Nav for Navigator {
@@ -289,7 +340,7 @@ pub fn target_row(nav: &dyn Nav) -> Vec<String> {
         None => (String::new(), String::new()),
         Some(t) => (ff(t[0], 3), ff(t[1], 3)),
     };
-    let n = nav.frontier().map_or(String::new(), |f| f.len().to_string());
+    let n = nav.frontier_vec().map_or(String::new(), |f| f.len().to_string());
     vec![tx, ty, n]
 }
 
@@ -800,10 +851,15 @@ pub fn default_navigator(cfg: &Config, behaviour: &str, forward_v: f64) -> Resul
 /// without one in the navigator's odometry frame ([`Goto::update_odometry`]; Rust runtime only, Python offers
 /// goto with a SLAM shadow only).
 pub fn run_modes(behaviour: &str, slam: bool) -> Vec<String> {
+    run_modes_with(behaviour, slam, true)
+}
+
+/// [`run_modes`]; goto_without_slam false: goto only with a SLAM shadow too (Python's `run_modes`).
+pub fn run_modes_with(behaviour: &str, slam: bool, goto_without_slam: bool) -> Vec<String> {
     let modes: Vec<&str> = MODES
         .iter()
         .copied()
-        .filter(|m| *m != "relocalise" || slam)
+        .filter(|m| (*m != "relocalise" && (*m != "goto" || goto_without_slam)) || slam)
         .collect();
     let mut out = vec![behaviour.to_owned()];
     out.extend(modes.into_iter().filter(|m| *m != behaviour).map(str::to_owned));
@@ -886,7 +942,7 @@ impl Goto {
                         > GOTO_PRIOR_DEG
             }
         };
-        if moved && nav.grid().is_some_and(|g| g.origin().is_some()) {
+        if moved && has_map(nav) {
             // map-frame points -> this navigator's odometry frame
             let odom = |p: &[Point2]| -> Vec<Point2> {
                 p.iter()
@@ -897,10 +953,8 @@ impl Goto {
                     .collect()
             };
             let (walls, seen) = slam.prior_points();
-            let n = nav
-                .grid_mut()
-                .expect("checked")
-                .set_prior(&odom(&walls), &odom(&seen));
+            let (walls, seen) = (odom(&walls), odom(&seen));
+            let n = grid_map_mut(nav, |g| g.map_or(0, |g| g.set_prior(&walls, &seen)));
             self.prior_t = Some(t);
             (self.log)(&format!(
                 "goto: goal x {:.2} y {:.2} (odometry), {n} prior wall cells",
@@ -927,7 +981,7 @@ impl Goto {
             (self.log)(&format!("goto: {state}"));
             if state == "unreachable" {
                 if let Some(pose) = pose {
-                    if nav.grid().is_some_and(|g| g.origin().is_some()) {
+                    if has_map(nav) {
                         self.unreachable(nav, pose, g);
                     }
                 }
@@ -937,7 +991,7 @@ impl Goto {
 
     /// [`Self::path_map`] without a SLAM shadow: the path in the navigator's (odometry) frame, the goal's.
     pub fn path_odometry(nav: &dyn Nav, max_points: usize) -> Option<Vec<[f64; 2]>> {
-        let path = nav.path()?;
+        let path = nav.path_vec()?;
         if path.is_empty() {
             return None;
         }
@@ -954,11 +1008,18 @@ impl Goto {
         )
     }
 
-    /// Why no path: the obstacle cells near the robot and the goal, logged. (Python also saves the grid to
-    /// goto_unreachable_<n>.npz in the run folder: not ported, no npz writer here.)
+    /// Why no path: the obstacle cells near the robot and the goal, logged; with an output folder, the grid
+    /// saved to goto_unreachable_<n>.npz in it (obst, free, forbidden, log_odds, x0, y0, res, pose, goal).
     pub fn unreachable(&mut self, nav: &dyn Nav, pose: [f64; 3], g: Pose3) {
-        let grid = nav.grid().expect("checked by the caller");
-        let (obst, _free) = grid.masks();
+        grid_map(nav, |grid| {
+            if let Some(grid) = grid {
+                self.unreachable_grid(grid, pose, g);
+            }
+        })
+    }
+
+    fn unreachable_grid(&mut self, grid: &OccupancyGrid, pose: [f64; 3], g: Pose3) {
+        let (obst, free) = grid.masks();
         let (n, res) = (grid.n(), grid.params().res);
         let [x0, y0] = grid.origin().expect("checked by the caller");
         let centres: Vec<Point2> = obst
@@ -993,7 +1054,23 @@ impl Goto {
             ff(dr, 2),
             ff(dg, 2)
         ));
-        if self.out_dir.is_some() {
+        if let Some(dir) = &self.out_dir {
+            let path = dir.join(format!("goto_unreachable_{}.npz", self.n_unreachable));
+            let shape = [n, n];
+            let arrays = [
+                ("obst", NpyArray::Bool(&obst, &shape)),
+                ("free", NpyArray::Bool(&free, &shape)),
+                ("forbidden", NpyArray::Bool(grid.forbidden(), &shape)),
+                ("log_odds", NpyArray::F32(grid.log_odds(), &shape)),
+                ("x0", NpyArray::F64(&[x0], &[])),
+                ("y0", NpyArray::F64(&[y0], &[])),
+                ("res", NpyArray::F64(&[res], &[])),
+                ("pose", NpyArray::F64(&pose, &[3])),
+                ("goal", NpyArray::F64(&g, &[3])),
+            ];
+            if let Err(e) = write_npz(&path, &arrays) {
+                (self.log)(&format!("goto: grid not saved: {e}"));
+            }
             self.n_unreachable += 1;
         }
     }
@@ -1006,7 +1083,7 @@ impl Goto {
         held: Option<Pose3>,
         max_points: usize,
     ) -> Option<Vec<[f64; 2]>> {
-        let path = nav.path()?;
+        let path = nav.path_vec()?;
         let t = self.map_from_nav(slam, held)?;
         if path.is_empty() {
             return None;
@@ -1037,7 +1114,11 @@ pub fn np_round(x: f64, decimals: i32) -> f64 {
 /// Goto or explore START: the new navigator's grid takes the previous one's map (log-odds and costly cells,
 /// and the driven cells) instead of starting empty. Only valid in the same odometry frame.
 pub fn keep_map(prev: &dyn Nav, nav: &mut dyn Nav, log: &Log) {
-    let (Some(old), Some(new)) = (prev.grid(), nav.grid_mut()) else {
+    grid_map(prev, |old| grid_map_mut(nav, |new| keep_grid(old, new, log)))
+}
+
+fn keep_grid(old: Option<&OccupancyGrid>, new: Option<&mut OccupancyGrid>, log: &Log) {
+    let (Some(old), Some(new)) = (old, new) else {
         return;
     };
     let Some([x0, y0]) = old.origin() else {
@@ -1077,21 +1158,27 @@ pub fn keep_map(prev: &dyn Nav, nav: &mut dyn Nav, log: &Log) {
 /// keep_map with [slam] live: the new navigator's grid takes the previous one's whole content (map,
 /// keyframes, costly and driven cells).
 pub fn keep_live_map(prev: &mut dyn Nav, nav: &mut dyn Nav, log: &Log) {
-    if prev.grid().and_then(OccupancyGrid::origin).is_none() || nav.grid().is_none() {
+    if !has_map(prev) || grid_map(nav, |g| g.is_none()) {
         return;
     }
-    std::mem::swap(
-        prev.grid_mut().expect("checked"),
-        nav.grid_mut().expect("checked"),
-    );
-    let new = nav.grid().expect("checked");
-    let thr = new.params().thr;
-    let known = new.log_odds().iter().filter(|l| (l.abs() as f64) > thr).count();
-    log(&format!(
-        "START: keeps this session's map ({known} cells known, {} keyframes, {} costly)",
-        new.keyframes().len(),
-        new.forbidden().iter().filter(|b| **b).count()
-    ));
+    let msg = grid_map_mut(prev, |old| {
+        grid_map_mut(nav, |new| {
+            let (Some(old), Some(new)) = (old, new) else {
+                return None;
+            };
+            std::mem::swap(old, new);
+            let thr = new.params().thr;
+            let known = new.log_odds().iter().filter(|l| (l.abs() as f64) > thr).count();
+            Some(format!(
+                "START: keeps this session's map ({known} cells known, {} keyframes, {} costly)",
+                new.keyframes().len(),
+                new.forbidden().iter().filter(|b| **b).count()
+            ))
+        })
+    });
+    if let Some(m) = msg {
+        log(&m);
+    }
 }
 
 /// The core's FreeSpace on the camera's rays, the core's scan parameters.
@@ -1193,7 +1280,7 @@ pub struct RunArgs {
     pub on_joystick: Option<Box<dyn FnOnce(Arc<Joystick>) + Send>>,
     /// Some: only the frames it keeps are saved (Camera::save)
     pub keyframes: Option<KeyframeSelector>,
-    /// the SLAM shadow (not ported: None)
+    /// the SLAM shadow (slam::shadow::SlamShadow; Runtime::spawn builds it with --slam), None: off
     pub slam: Option<SharedSlam>,
     /// the loop's time (system by default)
     pub time: Arc<dyn LoopTime>,
@@ -1201,7 +1288,19 @@ pub struct RunArgs {
     pub command_thread: bool,
     /// IDLE_SAVE_S (a test shortens it, as Python's monkeypatch)
     pub idle_save_s: f64,
+    /// Called with each preview view (every `page.preview_s`), the navigator and the step's scan, before
+    /// the view is published: the Python bindings render Python's preview picture from it.
+    pub on_view: Option<OnView>,
+    /// A keyframe selector the caller keeps (it reads `n` during or after the run); used when `keyframes`
+    /// is None.
+    pub keyframes_shared: Option<Arc<Mutex<KeyframeSelector>>>,
+    /// The page offers goto without a SLAM shadow (the goal in the odometry frame; Rust only). False: as
+    /// Python, goto only with a shadow.
+    pub goto_without_slam: bool,
 }
+
+/// [`RunArgs::on_view`].
+pub type OnView = Box<dyn FnMut(&View, &dyn Nav, &Scan) + Send>;
 
 impl Default for RunArgs {
     fn default() -> Self {
@@ -1219,6 +1318,9 @@ impl Default for RunArgs {
             time: Arc::new(SystemTime),
             command_thread: true,
             idle_save_s: IDLE_SAVE_S,
+            on_view: None,
+            keyframes_shared: None,
+            goto_without_slam: true,
         }
     }
 }
@@ -1229,6 +1331,8 @@ pub enum RunError {
     Camera(itf::CameraError),
     Io(std::io::Error),
     Setup(String),
+    /// a panic in the loop's body (its message), caught so the exit path still ran
+    Panic(String),
 }
 
 impl std::fmt::Display for RunError {
@@ -1237,6 +1341,7 @@ impl std::fmt::Display for RunError {
             RunError::Camera(e) => write!(f, "camera: {e}"),
             RunError::Io(e) => write!(f, "{e}"),
             RunError::Setup(e) => f.write_str(e),
+            RunError::Panic(m) => write!(f, "panic in the loop: {m}"),
         }
     }
 }
@@ -1290,6 +1395,9 @@ pub fn run(
         time,
         command_thread,
         idle_save_s,
+        mut on_view,
+        keyframes_shared,
+        goto_without_slam,
     } = args;
     let base = robot.base.clone();
     let mut fs = free_space(robot.camera.as_ref()).map_err(RunError::Setup)?;
@@ -1306,12 +1414,12 @@ pub fn run(
         },
         "session": session,
         "robot": robot.hooks.meta(),
-        "record": if keyframes.is_none() { "all" } else { "keyframes" },
+        "record": if keyframes.is_none() && keyframes_shared.is_none() { "all" } else { "keyframes" },
     });
     write_meta(out_dir, &meta)?;
     let status: SharedStatus = Arc::new(Mutex::new(Status::new(
         &behaviour,
-        run_modes(&behaviour, slam.is_some()),
+        run_modes_with(&behaviour, slam.is_some(), goto_without_slam),
     )));
     let mono_time = time.clone();
     let joystick = Arc::new(Joystick::new(Arc::new(move || mono_time.monotonic())));
@@ -1322,7 +1430,9 @@ pub fn run(
     let mut ctrl: Option<Arc<Controller>> = None;
     let mut n_steps: u64 = 0;
     let mut command_handle = None;
-    let result = (|| -> Result<(), RunError> {
+    // A panic in the body (core navigator, inline SLAM, an index error) must still run the exit path below:
+    // stop + park, the command thread, the map save, meta.json (Python's `finally` ran on any exception).
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<(), RunError> {
         let mut cmd_f = CsvFile::create(&out_dir.join("commands.csv"))?;
         cmd_f.row(&["t", "ctrl", "cmd", "v", "w", "seq", "dry", "reason"]);
         let cmd_f = Arc::new(Mutex::new(cmd_f));
@@ -1800,11 +1910,9 @@ pub fn run(
             }
             // a step the base cannot climb (runtime.pitch_check): the strip ahead costly before this step
             if pitch_check.update(t, pitch_down_deg(&up_c), ctrl.state() == CtrlState::Driving) {
-                let n = match nav.grid_mut() {
-                    // (a test double may have none)
-                    Some(grid) => grid.forbid(&zone_ahead(x, y, th, cfg.footprint.radius, ZONE_RES)),
-                    None => 0,
-                };
+                // (a test double may have none)
+                let zone = zone_ahead(x, y, th, cfg.footprint.radius, ZONE_RES);
+                let n = grid_map_mut(nav.as_mut(), |g| g.map_or(0, |g| g.forbid(&zone)));
                 log(&format!(
                     "pitch {:+.1} deg above normal while driving (a step the base cannot climb?): {n} cells \
                      ahead costly",
@@ -1904,6 +2012,10 @@ pub fn run(
                 if ctrl.state() == CtrlState::Driving && k.want(t, pose) {
                     robot.camera.save(&frame)?;
                 }
+            } else if let Some(k) = &keyframes_shared {
+                if ctrl.state() == CtrlState::Driving && locked(k).want(t, pose) {
+                    robot.camera.save(&frame)?;
+                }
             }
             n_steps += 1;
             {
@@ -1937,8 +2049,8 @@ pub fn run(
                 st.pose = Some(pose);
                 st.scan = Some(scan.clone());
                 st.target = nav.target();
-                st.frontier = nav.frontier().map(<[Point2]>::to_vec).unwrap_or_default();
-                st.path = nav.path().map(<[Point2]>::to_vec);
+                st.frontier = nav.frontier_vec().unwrap_or_default();
+                st.path = nav.path_vec();
                 st.ms = StepTimes {
                     seg_ms: (c1 - c0) * 1e3,
                     scan_ms: (c2 - c1) * 1e3,
@@ -1957,7 +2069,8 @@ pub fn run(
                 let p0 = time.perf_counter();
                 let snap = ctrl.snapshot();
                 let hz = locked(&status).hz;
-                let grid = nav.grid().and_then(|g| {
+                let grid = grid_map(nav.as_ref(), |g| {
+                    let g = g?;
                     let [x0, y0] = g.origin()?;
                     let (obstacle, free) = g.masks();
                     Some(GridView {
@@ -1989,13 +2102,20 @@ pub fn run(
                         if dry_run { " DRY" } else { "" }
                     ),
                 };
+                if let Some(h) = on_view.as_mut() {
+                    h(&view, nav.as_ref(), &scan);
+                }
                 locked(&status).view = Some(Arc::new(view));
                 preview_ms = (time.perf_counter() - p0) * 1e3; // logged with the next step
             }
         }
         Ok(())
-    })();
+    }))
+    .unwrap_or_else(|p| Err(RunError::Panic(ctl::panic_message(&p))));
     // finally
+    if let Err(RunError::Panic(m)) = &result {
+        log(&format!("loop panicked: {m}"));
+    }
     log("exit: stopping");
     if let Some(c) = &ctrl {
         c.stop("exit");
@@ -2020,6 +2140,8 @@ pub fn run(
         m.insert("robot".into(), robot.hooks.meta());
         if let Some(k) = &keyframes {
             m.insert("keyframes".into(), json!(k.n));
+        } else if let Some(k) = &keyframes_shared {
+            m.insert("keyframes".into(), json!(locked(k).n));
         }
     }
     let meta_written = write_meta(out_dir, &meta);
@@ -2067,4 +2189,49 @@ impl Nav for Placeholder {
 /// numpy::median re-exported for the replay's summary.
 pub fn median(v: &[f64]) -> f64 {
     numpy::median(v)
+}
+
+/// One array of [`write_npz`]: its data and shape (C order).
+enum NpyArray<'a> {
+    Bool(&'a [bool], &'a [usize]),
+    F32(&'a [f32], &'a [usize]),
+    F64(&'a [f64], &'a [usize]),
+}
+
+/// numpy's `np.savez_compressed` for the few arrays the loop saves (goto_unreachable_<n>.npz): a zip of
+/// `<name>.npy` files (format 1.0, little-endian, C order), deflated.
+fn write_npz(path: &Path, arrays: &[(&str, NpyArray<'_>)]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let f = std::fs::File::create(path)?;
+    let mut z = zip::ZipWriter::new(f);
+    let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    for (name, a) in arrays {
+        let (descr, shape, data): (&str, &[usize], Vec<u8>) = match a {
+            NpyArray::Bool(d, s) => ("|b1", s, d.iter().map(|b| *b as u8).collect()),
+            NpyArray::F32(d, s) => ("<f4", s, d.iter().flat_map(|x| x.to_le_bytes()).collect()),
+            NpyArray::F64(d, s) => ("<f8", s, d.iter().flat_map(|x| x.to_le_bytes()).collect()),
+        };
+        let shape = match shape.len() {
+            0 => "()".to_owned(),
+            1 => format!("({},)", shape[0]),
+            _ => format!(
+                "({})",
+                shape.iter().map(usize::to_string).collect::<Vec<_>>().join(", ")
+            ),
+        };
+        let mut header = format!("{{'descr': '{descr}', 'fortran_order': False, 'shape': {shape}, }}");
+        // magic (6) + version (2) + length (2) + header + '\n': a multiple of 64
+        while (10 + header.len() + 1) % 64 != 0 {
+            header.push(' ');
+        }
+        header.push('\n');
+        z.start_file(format!("{name}.npy"), opts)
+            .map_err(std::io::Error::other)?;
+        z.write_all(b"\x93NUMPY\x01\x00")?;
+        z.write_all(&(header.len() as u16).to_le_bytes())?;
+        z.write_all(header.as_bytes())?;
+        z.write_all(&data)?;
+    }
+    z.finish().map_err(std::io::Error::other)?;
+    Ok(())
 }

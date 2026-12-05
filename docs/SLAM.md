@@ -4,6 +4,10 @@ Status (2026-11-20): approach decided (section 3) and version 1 built on the `sl
 in the robot runtime); see "Status and roadmap" at the end. "Measured" numbers are ours (robot
 runs); "[src]" items are from the cited sources; the rest is inference, marked as such where it matters.
 
+Where the code is (2026-12-04): the SLAM is Rust, `crates/navette-runtime/src/slam/` (one file per Python module
+named below); `python/navette/slam/*.py` and `runtime/slam_*.py`, `reloc_worker.py` re-export its bindings
+(`navette._core._slam`). The module names in this document are those modules.
+
 ## 1. Problem and constraints
 
 Goal: a pose in a `map` frame that does not drift over a home-sized run, so that the occupancy grid stays

@@ -423,6 +423,33 @@ def test_loop_base_fault_halts(tmp_path):
     r.end()
 
 
+def test_an_old_base_exception_does_not_fail_a_later_start_or_stop(tmp_path):
+    """A base command that raises (not a BaseError) while the loop's command thread drives halts the run
+    (Python's controller: logged, halted, forgotten); the next START and STOP from the page succeed and do not
+    raise that old exception."""
+    world = FakeWorld()
+    r = Run(tmp_path, world)
+    base, failed = r.robot.base, []
+    command = base.command
+
+    def command_once_broken(v, w):
+        if not failed:
+            failed.append(True)
+            raise RuntimeError("driver glitch")
+        return command(v, w)
+
+    r.ctrl.start()
+    r.wait(lambda: world.v > 0, "driving")
+    base.command = command_once_broken
+    r.wait(lambda: failed and r.ctrl.state == ctl.IDLE, "the halt")
+    base.command = command
+    assert r.ctrl.start() == (True, "starting")  # raised the old RuntimeError before the fix
+    r.wait(lambda: r.ctrl.state == ctl.DRIVING, "driving again")
+    r.ctrl.stop()
+    r.wait(lambda: r.ctrl.state == ctl.IDLE, "idle after STOP")
+    r.end()
+
+
 def test_loop_pauses_frame_saving_after_a_long_idle_and_resumes_at_start(tmp_path, monkeypatch):
     """A camera with pause_saving: paused once IDLE for longer than IDLE_SAVE_S (logged once), saving again from
     START."""

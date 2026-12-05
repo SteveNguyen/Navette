@@ -7,10 +7,24 @@ license.workspace = true
 
 [dependencies]
 navette-core = { path = "../navette-core" }
+navette-vision = { path = "../navette-vision" }
+nalgebra = "0.34"
+# npz maps (numpy's zip of .npy files; compressed ones still load)
+zip = { version = "2", default-features = false, features = ["deflate"] }
+# XFeat (slam::xfeat): onnxruntime loaded at run time (libonnxruntime, as the microduck's daemon)
+ort = { version = "=2.0.0-rc.11", default-features = false, features = ["load-dynamic", "ndarray"], optional = true }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }  # float_roundtrip: maps' JSON meta reads back exact
 toml = { version = "0.8", features = ["preserve_order"] }
+# reloc_worker: the relocalisation thread at the lowest priority (setpriority on its own thread)
+libc = "0.2"
+
+[features]
+default = ["xfeat"]
+xfeat = ["dep:ort"]
 
 [dev-dependencies]
 # tests/config.rs: the Python test edits the TOML and matches messages with regular expressions
 regex = "1"
+# tests/slam_shadow.rs: the page picture decoded in colour (cv2.imdecode)
+zune-jpeg = "0.5"

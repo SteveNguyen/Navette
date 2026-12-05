@@ -31,7 +31,9 @@ navette/
                                look-around, recovery when blocked
     src/controller/dwa.rs      arc sampling and scoring
     src/navigator.rs           one step: grid -> behaviour -> collision monitor -> smoother
-  crates/navette-py/         PyO3 bindings (abi3 wheel), module navette._core
+  crates/navette-runtime/    runtime and SLAM in Rust (the Python modules below re-export its bindings)
+  crates/navette-vision/     image functions for the runtime and SLAM (pure Rust ports of the OpenCV calls)
+  crates/navette-py/         PyO3 bindings (abi3 wheel), module navette._core (+ _core._rt, _core._slam)
   python/navette/            Python package
     __init__.py                re-exports the core classes
     config.py                  robot config (TOML) -> parameter objects
@@ -235,8 +237,8 @@ live loop. The planner's search stops once every frontier cell is settled: same 
 
 ## Rust runtime only (for now)
 
-`crates/navette-runtime` is a port of the Python runtime; these are in it and not (yet) in Python. Each is off
-unless a robot's config asks for it, and the Python runtime refuses none of the files it reads today.
+`crates/navette-runtime` is the runtime the Python package binds (`navette._core._rt`); these options are for
+robots that run it without Python. Each is off unless a robot's config asks for it.
 
 - **Survey** (`survey.rs`, optional table `[survey]`): a legged robot (the Pollen microduck) shakes ±7° at
   ~1.5 Hz while it walks, and a frame taken mid-step puts the floor at the wrong distance. With `[survey]

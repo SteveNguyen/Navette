@@ -129,8 +129,8 @@ pub struct Glance {
     pub retries: i64,
 }
 
-/// SLAM shadow mode. Optional table: absent = off ([`SLAM_OFF`]). The SLAM itself is not ported yet; the
-/// table is read and checked as Python does so that the same files load.
+/// SLAM shadow mode (slam::shadow). Optional table: absent = off ([`SLAM_OFF`]); read and checked as Python
+/// does so that the same files load.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Slam {
     pub enabled: bool,
@@ -244,9 +244,16 @@ impl Config {
         }
     }
 
-    /// Python's `dataclasses.asdict(cfg)`, for meta.json.
+    /// Python's `dataclasses.asdict(cfg)`, for meta.json. `survey` (Rust only) is left out when off and as
+    /// an absent table leaves it, so that a config without one gives Python's dict.
     pub fn as_dict(&self) -> serde_json::Value {
-        serde_json::to_value(self).expect("a config serialises")
+        let mut v = serde_json::to_value(self).expect("a config serialises");
+        if self.survey == survey_off() {
+            if let serde_json::Value::Object(m) = &mut v {
+                m.shift_remove("survey");
+            }
+        }
+        v
     }
 }
 
