@@ -1922,6 +1922,10 @@ pub fn run(
                                     snap.w,
                                     if dry_run { " DRY" } else { "" }
                                 ),
+                                scan: Some(ScanView::from(&scan)),
+                                frontier: nav.frontier_vec().unwrap_or_default(),
+                                path: nav.path_vec(),
+                                image: frame.image.clone(),
                             };
                             if let Some(h) = on_view.as_mut() {
                                 h(&view, nav.as_ref(), &scan);
