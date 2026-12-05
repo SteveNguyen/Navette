@@ -464,8 +464,9 @@ fn test_replace_and_command_line_overrides() {
     assert_eq!(cfg.as_dict()["safety"]["decel"], 0.64);
 }
 
-/// `[survey]` (Rust runtime only): optional, off when absent; every key required when present; parse() reads a
-/// config's text as load() reads its file.
+/// `[survey]`: optional, off when absent; when present its keys are required but n_frames, yaw_rate_dps,
+/// turn_deg, turn_w and map_moving (their defaults: the discrete survey of before); parse() reads a config's
+/// text as load() reads its file.
 #[test]
 fn test_survey_is_optional_and_checked() {
     let text = std::fs::read_to_string(robot_toml()).unwrap();
@@ -486,4 +487,43 @@ fn test_survey_is_optional_and_checked() {
         .unwrap_err()
         .0;
     assert!(e.contains("yaw_deg"), "{e}");
+    // the new keys left out: their defaults (survey_off's)
+    let off = config::survey_off();
+    assert_eq!(
+        (
+            cfg.survey.yaw_rate_dps,
+            cfg.survey.turn_deg,
+            cfg.survey.turn_w,
+            cfg.survey.map_moving
+        ),
+        (0.0, 0.0, 0.5, false)
+    );
+    assert_eq!(
+        (off.yaw_rate_dps, off.turn_deg, off.turn_w, off.map_moving),
+        (0.0, 0.0, 0.5, false)
+    );
+    // the microduck's table (microduck-python robots/microduck.toml): a sweep and a half turn, no n_frames
+    let duck = "\n[survey]\nenabled = true\nstill_s = 1.0\nstill_v = 0.02\nstill_w = 0.05\nevery_m = 1.5\n\
+                every_deg = 0.0\nyaw_deg = 90.0\nyaw_rate_dps = 60.0\nsettle_s = 0.5\nturn_deg = 180.0\n\
+                turn_w = 0.6\nmap_moving = true\n";
+    let d = config::parse(&format!("{text}{duck}"), robot_toml())
+        .unwrap()
+        .survey;
+    assert!(d.enabled && d.yaw_rate_dps == 60.0 && d.turn_deg == 180.0 && d.turn_w == 0.6 && d.map_moving);
+    assert_eq!(d.n_frames, off.n_frames);
+    let bad = duck.replace("turn_w = 0.6", "turn_w = 0.0");
+    let e = config::parse(&format!("{text}{bad}"), robot_toml())
+        .unwrap_err()
+        .0;
+    assert!(e.contains("turn_w"), "{e}");
+    let bad = duck.replace("map_moving = true", "map_moving = 1");
+    let e = config::parse(&format!("{text}{bad}"), robot_toml())
+        .unwrap_err()
+        .0;
+    assert!(e.contains("map_moving"), "{e}");
+    let bad = duck.replace("map_moving = true", "map_movin = true");
+    let e = config::parse(&format!("{text}{bad}"), robot_toml())
+        .unwrap_err()
+        .0;
+    assert!(e.contains("unknown ['map_movin']"), "{e}");
 }

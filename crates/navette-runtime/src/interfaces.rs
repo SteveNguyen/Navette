@@ -330,14 +330,17 @@ pub trait Head: Send {
     fn look_back(&mut self);
     /// Measured: the head is at the navigation pose.
     fn is_back(&mut self) -> bool;
-    /// Whether the runtime may glance with this head (`[glance]`). Rust runtime only: a head that is there for
-    /// `[survey]` alone says false (Python: an adapter without a glance gives no head at all).
+    /// Whether the runtime may glance with this head (`[glance]`): false for a head that cannot look down at
+    /// the blind zone but can turn (the microduck's), there for `[survey]` alone; look_down is then never
+    /// called. Python: `getattr(head, "glances", True)`.
     fn glances(&self) -> bool {
         true
     }
-    /// Rust runtime only, for `[survey]`: start turning the camera to `yaw` (rad, counter-clockwise seen from
-    /// above, 0 = the navigation pose), at the navigation pitch. Must not block; the runtime waits move_s plus
-    /// a settling time, as for a glance. False: this head cannot (the survey then looks straight ahead only).
+    /// For `[survey]`: start turning the camera to `yaw` (rad, counter-clockwise seen from above, 0 = the
+    /// navigation pose), at the navigation pitch. Must not block. The discrete survey calls it once per pose and
+    /// waits move_s plus a settling time; the continuous sweep (`yaw_rate_dps` > 0) calls it every frame with a
+    /// slowly moving target. look_back returns the head ahead, is_back measures it. False: this head cannot
+    /// turn (the continuous survey then maps straight ahead only).
     fn look_yaw(&mut self, _yaw: f64) -> bool {
         false
     }

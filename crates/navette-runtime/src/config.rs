@@ -161,12 +161,15 @@ pub fn slam_off() -> Slam {
     }
 }
 
-/// Map only standing still, looking around with the head (`[survey]`; Rust runtime only, the Python runtime
-/// has no such table). For a robot whose camera shakes while it moves (a legged robot): its frames are only put
-/// into the map while the base has been still for `still_s`; while it drives it plans and checks its commands
-/// against that map and its current scan. Every `every_m` driven or `every_deg` turned (and at each START) it
-/// stops, waits to be still, and looks straight ahead, then to `yaw_deg` left and right with the head, `n_frames`
-/// frames each, into the map. Optional table: absent = off ([`survey_off`]), and nothing changes.
+/// Map only standing still, looking around with the head (`[survey]`; runtime::survey). For a robot whose
+/// camera shakes while it moves (a legged robot): its frames are only put into the map while the base has been
+/// still for `still_s` (unless `map_moving`); while it drives it plans and checks its commands against that map
+/// and its current scan. Every `every_m` driven or `every_deg` turned (and at each START) it stops, waits to be
+/// still, and looks around: straight ahead, then to `yaw_deg` left and right with the head, either at discrete
+/// poses (`n_frames` frames each) or in a continuous sweep at `yaw_rate_dps`; then, with `turn_deg`, it turns
+/// in place that much and looks again. Optional table: absent = off ([`survey_off`]), and nothing changes.
+/// Within it, n_frames, yaw_rate_dps, turn_deg, turn_w and map_moving may be left out: their defaults are the
+/// discrete survey of before.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Survey {
     pub enabled: bool,
@@ -183,8 +186,19 @@ pub struct Survey {
     pub yaw_deg: f64,
     /// frames into the map at each head pose
     pub n_frames: i64,
-    /// s after each head move, on top of the head's move_s
+    /// s after each head move, on top of the head's move_s (continuous: also mapped straight ahead before the
+    /// sweep)
     pub settle_s: f64,
+    /// deg/s of a continuous head sweep, ahead -> yaw_deg left -> yaw_deg right -> ahead, every still frame
+    /// into the map; 0 (default): the discrete poses, n_frames each
+    pub yaw_rate_dps: f64,
+    /// deg turned in place (left) after a look, then a second look (default 0: one look, no turn)
+    pub turn_deg: f64,
+    /// rad/s of that turn, at most (it slows down over its last 30 deg; default 0.5)
+    pub turn_w: f64,
+    /// true: a navigator step maps its frame while the base moves too (a gait that steadies the head); the
+    /// surveys still happen. Default false: only once still for still_s
+    pub map_moving: bool,
 }
 
 /// `[survey]` absent: off.
@@ -199,6 +213,10 @@ pub fn survey_off() -> Survey {
         yaw_deg: 0.0,
         n_frames: 1,
         settle_s: 0.0,
+        yaw_rate_dps: 0.0,
+        turn_deg: 0.0,
+        turn_w: 0.5,
+        map_moving: false,
     }
 }
 
@@ -402,7 +420,36 @@ const SURVEY_FIELDS: &[(&str, Kind)] = &[
     ("yaw_deg", Float),
     ("n_frames", Int),
     ("settle_s", Float),
+    ("yaw_rate_dps", Float),
+    ("turn_deg", Float),
+    ("turn_w", Float),
+    ("map_moving", Bool),
 ];
+
+/// `[survey]` keys that may be left out: [`survey_off`]'s value then (the behaviour of before they existed).
+const SURVEY_OPTIONAL: &[&str] = &["n_frames", "yaw_rate_dps", "turn_deg", "turn_w", "map_moving"];
+
+/// `[survey]` as given, its optional keys that are left out set to [`survey_off`]'s values.
+fn survey_defaults(raw: &Value) -> Value {
+    let mut v = raw.clone();
+    if let Value::Table(t) = &mut v {
+        let off = survey_off();
+        for key in SURVEY_OPTIONAL {
+            if !t.contains_key(*key) {
+                let d = match *key {
+                    "n_frames" => Value::Integer(off.n_frames),
+                    "yaw_rate_dps" => Value::Float(off.yaw_rate_dps),
+                    "turn_deg" => Value::Float(off.turn_deg),
+                    "turn_w" => Value::Float(off.turn_w),
+                    "map_moving" => Value::Boolean(off.map_moving),
+                    _ => unreachable!(),
+                };
+                t.insert((*key).to_owned(), d);
+            }
+        }
+    }
+    v
+}
 
 /// Ranges: every number is finite and >= 0; these are > 0 (`_POSITIVE`).
 fn positive(section: &str, key: &str) -> bool {
@@ -416,7 +463,7 @@ fn positive(section: &str, key: &str) -> bool {
         "controller" => &["v_max", "w_max", "cmd_hz", "start_timeout_s"],
         "page" => &["port"],
         "glance" => &["n_frames"],
-        "survey" => &["still_v", "still_w", "n_frames"],
+        "survey" => &["still_v", "still_w", "n_frames", "turn_w"],
         _ => &[],
     };
     keys.contains(&key)
@@ -664,7 +711,8 @@ pub fn parse(text: &str, path: impl AsRef<Path>) -> Result<Config, ConfigError> 
     }
     let survey = match raw.get("survey") {
         Some(v) => {
-            let t = section("survey", SURVEY_FIELDS, v).map_err(err)?;
+            let filled = survey_defaults(v);
+            let t = section("survey", SURVEY_FIELDS, &filled).map_err(err)?;
             Survey {
                 enabled: b(t, "enabled"),
                 still_s: f(t, "still_s"),
@@ -675,6 +723,10 @@ pub fn parse(text: &str, path: impl AsRef<Path>) -> Result<Config, ConfigError> 
                 yaw_deg: f(t, "yaw_deg"),
                 n_frames: i(t, "n_frames"),
                 settle_s: f(t, "settle_s"),
+                yaw_rate_dps: f(t, "yaw_rate_dps"),
+                turn_deg: f(t, "turn_deg"),
+                turn_w: f(t, "turn_w"),
+                map_moving: b(t, "map_moving"),
             }
         }
         None => survey_off(),

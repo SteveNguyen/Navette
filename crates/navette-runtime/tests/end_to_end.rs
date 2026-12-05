@@ -39,7 +39,7 @@ use navette_core::occupancy_grid::OccupancyGrid;
 use navette_core::scan::Scan;
 use navette_runtime::config::{self, Config};
 use navette_runtime::controller::{Controller, ControllerParams, CtrlState};
-use navette_runtime::interfaces::{Base, Robot};
+use navette_runtime::interfaces::{Base, Head, Robot};
 use navette_runtime::localization::OdometryLocalization;
 use navette_runtime::nav_loop::{self, Nav, NavOut, RunArgs};
 use navette_runtime::runtime::{Control, Options, Runtime};
@@ -133,6 +133,9 @@ impl Nav for Probed {
         Nav::observe(&mut self.nav, t, pose, scan, cam_h);
         self.run_probes();
     }
+    fn set_mapping(&mut self, on: bool) {
+        Nav::set_mapping(&mut self.nav, on)
+    }
     fn set_request(&mut self, v: f64, w: f64, t: f64) {
         Nav::set_request(&mut self.nav, v, w, t)
     }
@@ -184,6 +187,8 @@ struct LiveOpts {
     behaviour: &'static str,
     patch: Option<Patch>,
     pitch_down_deg: f64,
+    /// the robot's head (the fake robot has none)
+    head: Option<Box<dyn Head>>,
 }
 
 impl Default for LiveOpts {
@@ -192,6 +197,7 @@ impl Default for LiveOpts {
             behaviour: "explore",
             patch: None,
             pitch_down_deg: 20.0,
+            head: None,
         }
     }
 }
@@ -224,6 +230,7 @@ impl Live {
             p(&fake);
         }
         let mut robot = fake.robot();
+        robot.head = o.head;
         let behaviour = o.behaviour.to_owned();
         let forward_v = cfg.behaviour.forward_v;
         // loop.default_navigator: a bad parameter fails here, before the loop starts
@@ -874,6 +881,7 @@ fn test_survey_maps_standing_still_and_holds_while_it_looks() {
         yaw_deg: 0.0,
         n_frames: 3,
         settle_s: 0.0,
+        ..config::survey_off()
     };
     let r = Live::new(&tmp_dir("e2e-survey"), &world, cfg, LiveOpts::default());
     r.start();
@@ -894,6 +902,156 @@ fn test_survey_maps_standing_still_and_holds_while_it_looks() {
         "no survey after every_m / every_deg: {states:?}"
     );
     assert!(world.min_clearance() > r.cfg.footprint.radius); // no collision
+}
+
+/// What a [`TurnHead`] was asked: its yaws, its moves back, its yaw now.
+#[derive(Default)]
+struct TurnLog {
+    yaws: Vec<f64>,
+    backs: usize,
+    yaw: f64,
+}
+
+/// A head that turns and does not glance (the microduck's), its moves instant.
+struct TurnHead(Arc<Mutex<TurnLog>>);
+
+impl Head for TurnHead {
+    fn move_s(&self) -> f64 {
+        0.2
+    }
+    fn look_down(&mut self) {
+        panic!("never called: glances false");
+    }
+    fn look_back(&mut self) {
+        let mut l = self.0.lock().unwrap();
+        l.backs += 1;
+        l.yaw = 0.0;
+    }
+    fn is_back(&mut self) -> bool {
+        self.0.lock().unwrap().yaw == 0.0
+    }
+    fn glances(&self) -> bool {
+        false
+    }
+    fn look_yaw(&mut self, yaw: f64) -> bool {
+        let mut l = self.0.lock().unwrap();
+        l.yaws.push(yaw);
+        l.yaw = yaw;
+        true
+    }
+}
+
+/// microduck-python's tests/test_survey.py ON, surveying at START only: a 30 deg sweep at 20 deg/s.
+fn sweep_cfg() -> Config {
+    let mut cfg = fake_config(None, 0.0);
+    cfg.survey = config::Survey {
+        enabled: true,
+        still_s: 0.5,
+        yaw_deg: 30.0,
+        yaw_rate_dps: 20.0,
+        settle_s: 0.5,
+        ..config::survey_off()
+    };
+    cfg
+}
+
+fn known(nav: &Navigator) -> usize {
+    let (obstacle, free) = nav.grid().masks();
+    obstacle.iter().chain(free.iter()).filter(|b| **b).count()
+}
+
+/// Surveys at START (sweep), then explores for 3 s: (the cells known after the survey, how many more after).
+fn sweep_then_drive(name: &str, map_moving: bool) -> (usize, usize) {
+    let world = realtime(Some(room()), None);
+    let mut cfg = sweep_cfg();
+    cfg.survey.map_moving = map_moving;
+    let head = Arc::new(Mutex::new(TurnLog::default()));
+    let opts = LiveOpts {
+        head: Some(Box::new(TurnHead(head.clone()))),
+        ..Default::default()
+    };
+    let r = Live::new(&tmp_dir(name), &world, cfg, opts);
+    r.start();
+    let t_start = Instant::now();
+    r.wait(|| r.moving(), "the first motion", 15.0);
+    assert!(
+        t_start.elapsed().as_secs_f64() > 0.5 + 0.5 + 6.0 * 0.9,
+        "held through the survey"
+    );
+    {
+        let h = head.lock().unwrap();
+        let max = h.yaws.iter().cloned().fold(f64::MIN, f64::max);
+        let min = h.yaws.iter().cloned().fold(f64::MAX, f64::min);
+        assert!(max > 25f64.to_radians() && min < -25f64.to_radians());
+        assert_eq!(h.backs, 1);
+    }
+    let after_survey = read(&r.nav(), known);
+    assert!(after_survey > 0);
+    sleep(3.0);
+    let grew = read(&r.nav(), known) - after_survey;
+    assert_eq!(r.ctrl().state(), CtrlState::Driving, "{}", r.ctrl().reason());
+    let steps = r.end();
+    let states: Vec<&str> = steps
+        .iter()
+        .filter(|s| s["ctrl"] == "DRIVING")
+        .map(|s| s["state"].as_str())
+        .collect();
+    assert_eq!(states[0], "SURVEY");
+    assert!(states.iter().any(|s| *s != "SURVEY"), "it drove");
+    assert!(world.min_clearance() > r.cfg.footprint.radius);
+    (after_survey, grew)
+}
+
+/// `[survey] yaw_rate_dps`: the START survey holds, maps ahead and through a continuous head sweep, sends the
+/// head back; then explore drives on that map and adds nothing to it while it moves.
+#[test]
+fn test_explore_sweeps_first_then_drives_without_adding_to_the_map() {
+    let (_, grew) = sweep_then_drive("e2e-sweep", false);
+    assert_eq!(grew, 0, "mapped while moving");
+}
+
+/// `[survey] map_moving`: the same, and the frames taken while it drives go into the map too.
+#[test]
+fn test_map_moving_maps_while_it_drives() {
+    let (_, grew) = sweep_then_drive("e2e-map-moving", true);
+    assert!(grew > 0, "nothing mapped while moving");
+}
+
+/// `[survey] turn_deg`: a sweep, a half turn in place through the controller, a second sweep.
+#[test]
+fn test_explore_turns_by_half_between_its_two_sweeps() {
+    let world = realtime(Some(room()), None);
+    let mut cfg = sweep_cfg();
+    cfg.survey.turn_deg = 180.0;
+    cfg.survey.turn_w = 0.6;
+    let head = Arc::new(Mutex::new(TurnLog::default()));
+    let opts = LiveOpts {
+        head: Some(Box::new(TurnHead(head.clone()))),
+        ..Default::default()
+    };
+    let r = Live::new(&tmp_dir("e2e-survey-turn"), &world, cfg, opts);
+    r.start();
+    r.wait(|| head.lock().unwrap().backs == 1, "the first sweep", 15.0);
+    r.wait(|| head.lock().unwrap().backs == 2, "the second sweep", 30.0);
+    world.advance();
+    let th = world.theta().to_degrees();
+    let wrapped = th - 360.0 * (th / 360.0).round();
+    assert!((wrapped.abs() - 180.0).abs() < 15.0, "{th}");
+    assert!(world.x().abs() < 0.02 && world.y().abs() < 0.02, "in place");
+    let steps = r.end();
+    let turning: Vec<_> = steps
+        .iter()
+        .filter(|s| s["state"] == "SURVEY" && f(s, "w") > 0.0)
+        .collect();
+    assert!(!turning.is_empty(), "the turn's frames are logged");
+    assert!(turning
+        .iter()
+        .all(|s| f(s, "v") == 0.0 && f(s, "w") <= 0.6 + 1e-9));
+    assert!(
+        !r.logs().iter().any(|m| m.contains("looking from there")),
+        "{:?}",
+        r.logs()
+    );
 }
 
 /// Goto without a SLAM shadow (Rust runtime only): the goal in the navigator's odometry frame, reached.

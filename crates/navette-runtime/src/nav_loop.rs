@@ -246,6 +246,24 @@ pub fn grid_map<R>(nav: &dyn Nav, f: impl FnOnce(Option<&OccupancyGrid>) -> R) -
     }
 }
 
+/// The navigator's map for the page's preview (None before the first update or without a map).
+fn grid_view(nav: &dyn Nav) -> Option<GridView> {
+    grid_map(nav, |g| {
+        let g = g?;
+        let [x0, y0] = g.origin()?;
+        let (obstacle, free) = g.masks();
+        Some(GridView {
+            x0,
+            y0,
+            res: g.params().res,
+            n: g.n(),
+            obstacle,
+            free,
+            forbidden: g.forbidden().to_vec(),
+        })
+    })
+}
+
 /// `f` on the navigator's map, mutably ([`Nav::with_grid_mut`]), its result returned.
 pub fn grid_map_mut<R>(nav: &mut dyn Nav, f: impl FnOnce(Option<&mut OccupancyGrid>) -> R) -> R {
     let (mut f, mut r) = (Some(f), None);
@@ -1532,8 +1550,9 @@ pub fn run(
                 g.retries,
             ));
         }
-        let hold = NavOut::new(0.0, 0.0, 0.0, 0.0, "GLANCE", false); // zero velocity while the head glances
-                                                                     // [survey] (Rust runtime only): map standing still, and stop to look around now and then
+        // zero velocity while the head glances
+        let hold = NavOut::new(0.0, 0.0, 0.0, 0.0, "GLANCE", false);
+        // [survey]: map standing still, and stop to look around now and then
         let mut survey: Option<Survey> = cfg
             .survey
             .enabled
@@ -1674,10 +1693,12 @@ pub fn run(
                     }
                 }
                 nav_chunk = slam.as_ref().map(|s| locked(s).chunk_id());
-                glance_pending = glance.is_some(); // the map is empty: look at the blind zone before moving
-                survey_pending = survey.is_some(); // and look around before the first move
-                                                   // turn in place and relocalise first: always in the relocalise mode (then stop), when the pose
-                                                   // is unsure when exploring; never in teleop
+                // the map is empty: look at the blind zone before moving, and look around before the first move
+                // (not in teleop: the operator drives, as Python's)
+                glance_pending = glance.is_some();
+                survey_pending = survey.is_some() && mode != "teleop";
+                // turn in place and relocalise first: always in the relocalise mode (then stop), when the pose
+                // is unsure when exploring; never in teleop
                 if let Some(s) = &slam {
                     let needs = mode == "relocalise" || (mode != "teleop" && locked(s).needs_reloc());
                     if needs {
@@ -1788,12 +1809,21 @@ pub fn run(
             };
             if let Some(sv) = survey.as_mut() {
                 let state = ctrl.state();
-                if !sv.active() && state == CtrlState::Driving && (survey_pending || sv.due([x, y, th])) {
+                if !matches!(state, CtrlState::Starting | CtrlState::Driving) {
+                    // stopped: no survey (the head back ahead; the next START surveys)
+                    survey_pending = false;
+                    if sv.active() {
+                        sv.cancel(robot.head.as_deref_mut());
+                        paused += t - pause_from.take().unwrap_or(t);
+                        t_prev = None;
+                    }
+                } else if !sv.active()
+                    && state == CtrlState::Driving
+                    && (survey_pending || (mode != "teleop" && sv.due([x, y, th])))
+                {
                     sv.begin(t);
                     survey_pending = false;
                     pause_from = Some(t);
-                } else if survey_pending && !matches!(state, CtrlState::Starting | CtrlState::Driving) {
-                    survey_pending = false; // stopped meanwhile
                 }
                 let f = if sv.active() {
                     let f = sv.frame(robot.head.as_deref_mut(), t, is_still, [x, y, th]);
@@ -1801,10 +1831,13 @@ pub fn run(
                         // ended on this frame: the navigator's clock skips it, its dt starts afresh
                         paused += t - pause_from.take().unwrap_or(t);
                         t_prev = None;
-                        if sv.failed {
-                            log("survey: head not back at the navigation pose");
-                            sv.failed = false;
-                        }
+                    }
+                    if sv.failed {
+                        log("survey: head not back at the navigation pose");
+                        sv.failed = false;
+                    }
+                    for note in sv.notes.drain(..) {
+                        log(&note);
                     }
                     f
                 } else if survey_pending {
@@ -1814,26 +1847,36 @@ pub fn run(
                 };
                 if let Some(f) = f {
                     t0.get_or_insert(t);
-                    if f == SurveyFrame::Look {
+                    // a turn in place goes through the controller as a navigator's output would
+                    let sv_out = if f == SurveyFrame::Turn {
+                        NavOut::new(0.0, sv.w, 0.0, sv.w, "SURVEY", false)
+                    } else {
+                        survey_hold.clone()
+                    };
+                    if f != SurveyFrame::Hold {
+                        // a look's frames into the map; a turn's on the page only (into the map with map_moving)
                         let c0 = time.perf_counter();
                         let floor = robot.camera.segment(&mut frame)?;
                         let c1 = time.perf_counter();
                         let scan = fs.scan(&floor, &up_c, cam_h).map_err(|e| RunError::Setup(e.0))?;
                         let c2 = time.perf_counter();
-                        nav.observe(t - paused, pose, &scan, cam_h);
+                        if f == SurveyFrame::Look || cfg.survey.map_moving {
+                            nav.observe(t - paused, pose, &scan, cam_h);
+                        }
+                        let pitch = pitch_down_deg(&up_c);
                         let mut row = step_row(
                             t - t0.expect("set"),
                             frame.index,
                             pose,
                             cam_h,
-                            pitch_down_deg(&up_c),
-                            &survey_hold,
+                            pitch,
+                            &sv_out,
                             ((c1 - c0) * 1e3, (c2 - c1) * 1e3, (time.perf_counter() - c2) * 1e3),
                         );
                         row.extend([
                             ctrl.state().as_str().to_owned(),
                             nav_run.to_string(),
-                            "0.0000".to_owned(),
+                            ff(ctrl.sent().0, 4),
                             imu_name.clone(),
                             String::new(),
                         ]);
@@ -1843,15 +1886,45 @@ pub fn run(
                         row.push(mode.clone());
                         row.extend(target_row(nav.as_ref()));
                         steps_f.row(&row);
-                        let mut st = locked(&status);
-                        st.pose = Some(pose);
-                        st.scan = Some(scan);
+                        {
+                            let mut st = locked(&status);
+                            st.pose = Some(pose);
+                            st.scan = Some(scan.clone());
+                        }
+                        // the survey on the page too, every page.preview_s
+                        if t - t_preview > cfg.page.preview_s {
+                            t_preview = t;
+                            let snap = ctrl.snapshot();
+                            let view = View {
+                                t,
+                                mask_shape: robot.camera.mask_shape(),
+                                floor,
+                                under: frame.under.clone(),
+                                grid: grid_view(nav.as_ref()),
+                                pose,
+                                out: sv_out.clone(),
+                                cam_h,
+                                pitch,
+                                text: format!(
+                                    "SURVEY{} sent v {:.2} w {:+.2}{}",
+                                    if f == SurveyFrame::Turn { " turn" } else { "" },
+                                    snap.v,
+                                    snap.w,
+                                    if dry_run { " DRY" } else { "" }
+                                ),
+                            };
+                            if let Some(h) = on_view.as_mut() {
+                                h(&view, nav.as_ref(), &scan);
+                            }
+                            locked(&status).view = Some(Arc::new(view));
+                        }
                     }
-                    ctrl.set_nav(&survey_hold, t, nav_run);
+                    ctrl.set_nav(&sv_out, t, nav_run);
                     locked(&status).nav_state = "SURVEY".into();
                     continue;
                 }
-                nav.set_mapping(is_still); // driving: plan on the map, add to it only standing still
+                // driving: plan on the map, add to it only standing still (or always, with map_moving)
+                nav.set_mapping(is_still || cfg.survey.map_moving);
             }
             let c0 = time.perf_counter();
             let floor = robot.camera.segment(&mut frame)?;
@@ -2063,20 +2136,7 @@ pub fn run(
                 let p0 = time.perf_counter();
                 let snap = ctrl.snapshot();
                 let hz = locked(&status).hz;
-                let grid = grid_map(nav.as_ref(), |g| {
-                    let g = g?;
-                    let [x0, y0] = g.origin()?;
-                    let (obstacle, free) = g.masks();
-                    Some(GridView {
-                        x0,
-                        y0,
-                        res: g.params().res,
-                        n: g.n(),
-                        obstacle,
-                        free,
-                        forbidden: g.forbidden().to_vec(),
-                    })
-                });
+                let grid = grid_view(nav.as_ref());
                 let view = View {
                     t,
                     mask_shape: robot.camera.mask_shape(),
